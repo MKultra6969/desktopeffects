@@ -8,6 +8,7 @@ mod kwin_bridge;
 pub mod power;
 mod services;
 pub mod tray;
+pub mod wallpaper;
 mod wayland_common;
 pub mod wayland_kde;
 pub mod x11;

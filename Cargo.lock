@@ -661,6 +661,7 @@ dependencies = [
  "futures-util",
  "ksni",
  "notify-rust",
+ "png",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -698,6 +699,7 @@ dependencies = [
  "glam 0.30.10",
  "libc",
  "naga",
+ "pollster",
  "tracing",
  "wgpu",
 ]

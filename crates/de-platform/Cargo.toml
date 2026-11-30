@@ -18,6 +18,7 @@ tracing.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 futures-util.workspace = true
 ksni.workspace = true
+png = "0.18"
 smithay-client-toolkit.workspace = true
 tokio.workspace = true
 wayland-client.workspace = true

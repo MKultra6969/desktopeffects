@@ -77,6 +77,14 @@ export default class DesktopEffectsExtension extends Extension {
             })
         );
 
+        if (global.workspace_manager) {
+            this._displaySignals.push(
+                global.workspace_manager.connect('active-workspace-changed', () => {
+                    this._scheduleBridgeUpdate();
+                })
+            );
+        }
+
         for (const actor of global.get_window_actors()) {
             const win = actor.meta_window ?? actor.get_meta_window?.();
             if (win) {
@@ -232,6 +240,7 @@ export default class DesktopEffectsExtension extends Extension {
         ids.push(win.connect('size-changed', () => this._scheduleBridgeUpdate()));
         ids.push(win.connect('notify::minimized', () => this._scheduleBridgeUpdate()));
         ids.push(win.connect('notify::fullscreen', () => this._scheduleBridgeUpdate()));
+        ids.push(win.connect('workspace-changed', () => this._scheduleBridgeUpdate()));
         this._trackedWindowSignals.set(win, ids);
     }
 
@@ -294,6 +303,18 @@ export default class DesktopEffectsExtension extends Extension {
                 ''
             );
 
+            const isMaximized = Boolean(
+                (win.is_fullscreen?.() ?? win.fullscreen) ||
+                (win.get_maximized?.() === Meta.MaximizeFlags.BOTH)
+            );
+            const activeWorkspace = global.workspace_manager?.get_active_workspace?.();
+            const isOnOtherDesktop = Boolean(
+                activeWorkspace &&
+                !(win.is_on_all_workspaces?.() ?? false) &&
+                win.located_on_workspace &&
+                !win.located_on_workspace(activeWorkspace)
+            );
+
             windows.push({
                 id: String(win.get_id?.() ?? i),
                 x: Math.round(rect.x),
@@ -304,6 +325,8 @@ export default class DesktopEffectsExtension extends Extension {
                 is_minimized: Boolean(win.minimized),
                 is_fullscreen: Boolean(win.is_fullscreen?.() ?? win.fullscreen),
                 is_desktop_or_panel: isDesktopOrPanel,
+                is_maximized: isMaximized,
+                is_on_other_desktop: isOnOtherDesktop,
                 app_class: appClass,
             });
         }
@@ -342,6 +365,16 @@ export default class DesktopEffectsExtension extends Extension {
 
         button.menu.addAction('Пауза / Возобновить', () => {
             this._sendCommand('toggle_pause', '');
+        });
+
+        const sceneItem = new PopupMenu.PopupSubMenuMenuItem('Режим эффекта');
+        sceneItem.menu.addAction('Снег', () => this._sendCommand('set_scene', 'snow'));
+        sceneItem.menu.addAction('Дождь', () => this._sendCommand('set_scene', 'rain'));
+        sceneItem.menu.addAction('Микс (Снег + Дождь)', () => this._sendCommand('toggle_mix', ''));
+        button.menu.addMenuItem(sceneItem);
+
+        button.menu.addAction('Сдуть порывом ветра', () => {
+            this._sendCommand('blow_away', '');
         });
 
         const presetsItem = new PopupMenu.PopupSubMenuMenuItem('Пресет качества');

@@ -40,6 +40,7 @@ pub enum IpcRequest {
     ReloadConfig,
     GetOpenWindows,
     FocusSettingsWindow,
+    BlowAway,
     Shutdown,
 }
 

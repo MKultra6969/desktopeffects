@@ -17,3 +17,4 @@ libc.workspace = true
 
 [dev-dependencies]
 naga = "30"
+pollster.workspace = true

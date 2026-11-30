@@ -201,9 +201,16 @@ fn build_runtime_status(
     let mut active_monitors: Vec<_> = workers.values().map(|w| w.monitor_info().clone()).collect();
     active_monitors.sort_by(|a, b| a.name.cmp(&b.name));
 
+    let current_pace = workers
+        .values()
+        .next()
+        .map(|w| w.current_pace_label().to_string())
+        .unwrap_or_default();
+
     RuntimeStatus {
         backend: backend.backend_kind(),
         paused,
+        screen_locked: policy.is_screen_locked(),
         on_battery: policy.is_on_battery(),
         effective_preset: config.active_preset,
         average_fps,
@@ -211,6 +218,7 @@ fn build_runtime_status(
         active_monitors,
         gnome_extension_status: backend.gnome_extension_status(),
         fullscreen_paused_by: fullscreen_paused_by.clone(),
+        current_pace,
     }
 }
 
@@ -258,6 +266,8 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
     let mut backend: Box<dyn OverlayBackend> =
         create_platform_overlay_backend(cli.backend_override, config.active_preset)
             .context("failed to initialize platform overlay backend")?;
+    backend.set_show_in_screenshots(config.performance.show_in_screenshots);
+    backend.sync_tray_scene(&config.scene);
 
     tracing::info!(
         backend = backend.backend_kind().display_name(),
@@ -270,7 +280,10 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
     let shared_state = Arc::new(RwLock::new(SharedSceneState {
         config: config.clone(),
         windows: Arc::new(Vec::new()),
+        monitor_layout: Arc::new(Vec::new()),
         cursor: Default::default(),
+        wallpaper_tint: [0.76, 0.87, 0.98],
+        blow_away_seq: 0,
         debug_visual: cli.debug,
         revision: 1,
     }));
@@ -287,6 +300,9 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
             &shared_state,
             &mut workers,
         );
+    }
+    if let Ok(mut guard) = shared_state.write() {
+        guard.monitor_layout = Arc::new(workers.values().map(|w| w.monitor_info().clone()).collect());
     }
 
     let mut policy = RuntimePolicyController::new();
@@ -316,6 +332,11 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                                 &shared_state,
                                 &mut workers,
                             );
+                            if let Ok(mut guard) = shared_state.write() {
+                                guard.monitor_layout = Arc::new(
+                                    workers.values().map(|w| w.monitor_info().clone()).collect(),
+                                );
+                            }
                         }
                         OverlayEvent::SurfaceResized {
                             monitor_id,
@@ -332,6 +353,11 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                             tracing::info!(monitor_id, "Monitor overlay removed");
                             if let Some(mut worker) = workers.remove(&monitor_id) {
                                 worker.stop_and_join();
+                            }
+                            if let Ok(mut guard) = shared_state.write() {
+                                guard.monitor_layout = Arc::new(
+                                    workers.values().map(|w| w.monitor_info().clone()).collect(),
+                                );
                             }
                             backend.ack_surface_destroyed(monitor_id);
                         }
@@ -386,6 +412,16 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                                 BatteryTransition::None => {}
                             }
                         }
+                        OverlayEvent::ScreenLockedChanged(locked) => {
+                            tracing::info!(locked, "Desktop screen lock state changed");
+                            policy.set_screen_locked(locked);
+                            policy_dirty = true;
+                        }
+                        OverlayEvent::WallpaperTintUpdated(tint) => {
+                            if let Ok(mut guard) = shared_state.write() {
+                                guard.wallpaper_tint = tint;
+                            }
+                        }
                         OverlayEvent::TrayCommand(cmd) => match cmd {
                             TrayCommand::TogglePaused => {
                                 policy.toggle_user_paused();
@@ -401,6 +437,25 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                                 backend.sync_tray_state(applied_paused, config.active_preset);
                                 config_dirty = true;
                                 caps_dirty = true;
+                            }
+                            TrayCommand::SelectScene(mode) => {
+                                tracing::info!(scene = mode.label(), "Scene selected from tray/panel");
+                                config.scene.primary = mode;
+                                config.scene.mix_enabled = false;
+                                config.scene.secondary = mode.other();
+                                config_dirty = true;
+                            }
+                            TrayCommand::ToggleMix => {
+                                config.scene.mix_enabled = !config.scene.mix_enabled;
+                                config.scene.secondary = config.scene.primary.other();
+                                tracing::info!(mix = config.scene.mix_enabled, "Scene mix toggled from tray/panel");
+                                config_dirty = true;
+                            }
+                            TrayCommand::BlowAway => {
+                                tracing::info!("Blow-away wind gust triggered from tray/panel");
+                                if let Ok(mut guard) = shared_state.write() {
+                                    guard.blow_away_seq = guard.blow_away_seq.wrapping_add(1);
+                                }
                             }
                             TrayCommand::OpenSettings => {
                                 spawn_settings_process();
@@ -518,6 +573,12 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                     spawn_settings_process();
                     IpcResponse::Ok
                 }
+                IpcRequest::BlowAway => {
+                    if let Ok(mut guard) = shared_state.write() {
+                        guard.blow_away_seq = guard.blow_away_seq.wrapping_add(1);
+                    }
+                    IpcResponse::Ok
+                }
                 IpcRequest::Shutdown => {
                     shutdown.store(true, Ordering::Relaxed);
                     IpcResponse::Ok
@@ -547,9 +608,13 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
             }
         }
 
-        if config_dirty && let Ok(mut guard) = shared_state.write() {
-            guard.config = config.clone();
-            guard.revision = guard.revision.wrapping_add(1);
+        if config_dirty {
+            backend.set_show_in_screenshots(config.performance.show_in_screenshots);
+            backend.sync_tray_scene(&config.scene);
+            if let Ok(mut guard) = shared_state.write() {
+                guard.config = config.clone();
+                guard.revision = guard.revision.wrapping_add(1);
+            }
         }
 
         if policy_dirty {

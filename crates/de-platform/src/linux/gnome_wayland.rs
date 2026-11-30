@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc;
 
+use de_core::config::SceneConfig;
 use de_core::presets::PresetKind;
 use de_core::types::{GnomeExtensionStatus, MonitorInfo, SessionBackend};
 use directories::BaseDirs;
@@ -308,6 +309,10 @@ impl OverlayBackend for GnomeWaylandOverlayBackend {
 
     fn sync_tray_state(&self, paused: bool, preset: PresetKind) {
         self.services.sync_tray(paused, preset);
+    }
+
+    fn sync_tray_scene(&self, scene: &SceneConfig) {
+        self.services.sync_tray_scene(scene);
     }
 
     fn ack_surface_destroyed(&mut self, monitor_id: u64) {

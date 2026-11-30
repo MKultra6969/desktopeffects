@@ -1,5 +1,6 @@
-// Pass 6 (Milestone 4): Final compositing of snow drifts (with Z-order occlusion),
-// instanced snowflakes / ice shards, blizzard mist/fog, and time-of-day color tinting.
+// Pass 5: Final compositing of 1D window/floor snowdrifts (subpixel continuous tracking,
+// rounded corner beds, wallpaper shadow tint, crystal sparkles), instanced snowflakes / jagged clumps /
+// dust bursts, blizzard mist/fog, rain mist, and time-of-day color tinting.
 
 struct SimUniforms {
     screen_size: vec2<f32>,
@@ -43,7 +44,13 @@ struct SimUniforms {
     wind_gust_enabled: u32,
     prev_cursor_pos: vec2<f32>,
     snow_opacity: f32,
-    _pad_u1: u32,
+    sparkles_enabled: u32,
+    shadow_tint: vec3<f32>,
+    blow_gust_active: u32,
+    blow_gust_x: f32,
+    blow_gust_dir: f32,
+    snow_enabled: u32,
+    rain_mist_intensity: f32,
 };
 
 struct Particle {
@@ -62,26 +69,49 @@ struct Particle {
 struct MaskCell {
     owner_id: u32,
     flags: u32,
+    slot_idx: u32,
+    _pad0: u32,
 };
 
-struct SnowCell {
+struct GpuLedgeMeta {
+    origin_x: f32,
+    origin_y: f32,
+    width_px: f32,
+    col_width_px: f32,
+    offset_x: f32,
+    offset_y: f32,
+    vel_x: f32,
+    vel_y: f32,
+    col_count: u32,
+    col_shift: i32,
+    agitation: f32,
+    regrowth_alpha: f32,
+    corner_radius_px: f32,
+    scrape_cols: u32,
+    flags: u32,
+    max_drift_px: f32,
+};
+
+struct LedgeCell {
     mass: f32,
     wetness: f32,
-    owner_id: u32,
-    flags: u32,
 };
 
+const MAX_LEDGE_COLS: u32 = 1024u;
 const MASK_IS_SURFACE: u32 = 1u;
 const MASK_IS_PANEL: u32 = 4u;
 const FLOOR_OWNER_ID: u32 = 0xFFFFFFFFu;
-const TOP_EDGE_OWNER_ID: u32 = 0xFFFFFFFEu;
+const FLOOR_LEDGE_SLOT: u32 = 255u;
+const LEDGE_FLAG_IS_FLOOR: u32 = 16u;
 const PARTICLE_IS_SHARD: u32 = 2u;
 const PARTICLE_IS_CLUMP: u32 = 4u;
+const PARTICLE_IS_DUST: u32 = 8u;
 
 @group(0) @binding(0) var<uniform> u: SimUniforms;
 @group(0) @binding(1) var<storage, read> particles: array<Particle>;
 @group(0) @binding(2) var<storage, read> mask_grid: array<MaskCell>;
-@group(0) @binding(3) var<storage, read> snow_grid: array<SnowCell>;
+@group(0) @binding(3) var<storage, read> ledge_metas: array<GpuLedgeMeta>;
+@group(0) @binding(4) var<storage, read> ledge_grid: array<LedgeCell>;
 
 fn time_of_day_color() -> vec3<f32> {
     if (u.time_of_day_tint <= 0.01) {
@@ -90,14 +120,11 @@ fn time_of_day_color() -> vec3<f32> {
     let h = u.time_of_day_hour;
     var tint = vec3<f32>(1.0, 1.0, 1.0);
     if (h < 5.5 || h >= 21.0) {
-        // Cool moonlit night tint
         tint = vec3<f32>(0.76, 0.87, 1.0);
     } else if (h < 8.5) {
-        // Dawn warm rose-amber
         let t = smoothstep(5.5, 8.5, h);
         tint = mix(vec3<f32>(1.0, 0.86, 0.78), vec3<f32>(1.0, 1.0, 1.0), t);
     } else if (h >= 17.0 && h < 21.0) {
-        // Dusk golden hour -> twilight blue
         let t = smoothstep(17.0, 21.0, h);
         let dusk = vec3<f32>(1.0, 0.85, 0.74);
         let night = vec3<f32>(0.76, 0.87, 1.0);
@@ -134,41 +161,61 @@ fn vs_drifts(@builtin(vertex_index) idx: u32) -> DriftVsOut {
     return out;
 }
 
-fn sample_cell_mass(ix: i32, sy: u32, expected_owner: u32) -> f32 {
-    let cx = u32(clamp(ix, 0, i32(u.grid_size.x - 1u)));
-    let c = snow_grid[sy * u.grid_size.x + cx];
-    return select(0.0, c.mass, c.owner_id == expected_owner);
+fn sample_ledge_col(slot: u32, col_i: i32, col_count: u32) -> f32 {
+    if (col_i < 0 || col_i >= i32(col_count)) {
+        return 0.0;
+    }
+    return ledge_grid[slot * MAX_LEDGE_COLS + u32(col_i)].mass;
 }
 
-fn sample_drift_height(fx: f32, sy: u32, expected_owner: u32) -> f32 {
-    let gx0 = i32(clamp(floor(fx), 0.0, f32(u.grid_size.x - 1u)));
+fn sample_ledge_height(fx: f32, slot: u32, col_count: u32) -> f32 {
+    if (fx < -0.5 || fx > f32(col_count) - 0.5) {
+        return 0.0;
+    }
+    let gx0 = i32(floor(fx));
     let tx = clamp(fx - f32(gx0), 0.0, 1.0);
 
     if (u.drift_smoothing == 0u) {
-        return sample_cell_mass(gx0, sy, expected_owner);
+        return sample_ledge_col(slot, gx0, col_count);
     }
 
-    // 5-tap Gaussian curve per grid column + linear interpolation gives silky smooth snowdrifts at any DPI/grid step
-    let s0 = sample_cell_mass(gx0 - 2, sy, expected_owner) * 0.12
-        + sample_cell_mass(gx0 - 1, sy, expected_owner) * 0.22
-        + sample_cell_mass(gx0, sy, expected_owner) * 0.32
-        + sample_cell_mass(gx0 + 1, sy, expected_owner) * 0.22
-        + sample_cell_mass(gx0 + 2, sy, expected_owner) * 0.12;
+    let s0 = sample_ledge_col(slot, gx0 - 2, col_count) * 0.12
+        + sample_ledge_col(slot, gx0 - 1, col_count) * 0.22
+        + sample_ledge_col(slot, gx0, col_count) * 0.32
+        + sample_ledge_col(slot, gx0 + 1, col_count) * 0.22
+        + sample_ledge_col(slot, gx0 + 2, col_count) * 0.12;
 
     let gx1 = gx0 + 1;
-    let s1 = sample_cell_mass(gx1 - 2, sy, expected_owner) * 0.12
-        + sample_cell_mass(gx1 - 1, sy, expected_owner) * 0.22
-        + sample_cell_mass(gx1, sy, expected_owner) * 0.32
-        + sample_cell_mass(gx1 + 1, sy, expected_owner) * 0.22
-        + sample_cell_mass(gx1 + 2, sy, expected_owner) * 0.12;
+    let s1 = sample_ledge_col(slot, gx1 - 2, col_count) * 0.12
+        + sample_ledge_col(slot, gx1 - 1, col_count) * 0.22
+        + sample_ledge_col(slot, gx1, col_count) * 0.32
+        + sample_ledge_col(slot, gx1 + 1, col_count) * 0.22
+        + sample_ledge_col(slot, gx1 + 2, col_count) * 0.12;
 
     return mix(s0, s1, tx);
+}
+
+fn corner_bed_drop_px(local_x: f32, width_px: f32, r: f32) -> f32 {
+    if (r <= 0.5) {
+        return 0.0;
+    }
+    let dist_edge = min(local_x, width_px - local_x);
+    if (dist_edge < 0.0 || dist_edge >= r) {
+        return 0.0;
+    }
+    let dx = r - dist_edge;
+    let y = sqrt(max(0.0, r * r - dx * dx));
+    return max(0.0, r - y);
+}
+
+fn sparkle_hash(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
 }
 
 @fragment
 fn fs_drifts(in: DriftVsOut) -> @location(0) vec4<f32> {
     let snow_alpha = clamp(u.snow_opacity, 0.0, 1.0);
-    if (snow_alpha <= 0.001 || u.max_drift_px <= 0.1 || u.grid_size.x == 0u || u.grid_size.y == 0u) {
+    if (u.snow_enabled == 0u || snow_alpha <= 0.001 || u.max_drift_px <= 0.1 || u.grid_size.x == 0u || u.grid_size.y == 0u) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
 
@@ -177,9 +224,8 @@ fn fs_drifts(in: DriftVsOut) -> @location(0) vec4<f32> {
     let here = mask_grid[gy * u.grid_size.x + gx];
     let here_z = (here.flags >> 8u) & 0xFFFFu;
 
-    let max_scan_cells = u32(ceil((u.max_drift_px * u.scale_factor) / u.cell_px)) + 3u;
+    let max_scan_cells = u32(ceil((u.max_drift_px * u.scale_factor) / u.cell_px)) + 5u;
     let end_y = min(gy + max_scan_cells, u.grid_size.y - 1u);
-    let fx = clamp(in.px.x / u.cell_px - 0.5, 0.0, f32(u.grid_size.x - 1u));
 
     for (var sy: u32 = gy; sy <= end_y; sy = sy + 1u) {
         let idx = sy * u.grid_size.x + gx;
@@ -190,10 +236,21 @@ fn fs_drifts(in: DriftVsOut) -> @location(0) vec4<f32> {
             if (here_z > surf_z && !is_panel_or_floor) {
                 return vec4<f32>(0.0, 0.0, 0.0, 0.0);
             }
-            let drift_h = sample_drift_height(fx, sy, m.owner_id);
+
+            let slot = min(m.slot_idx, FLOOR_LEDGE_SLOT);
+            let lm = ledge_metas[slot];
+            let col_count = clamp(lm.col_count, 1u, 1024u);
+            let col_w = max(lm.col_width_px, 1.0);
+            let local_x = in.px.x - lm.origin_x - lm.offset_x;
+            let fx = local_x / col_w - 0.5;
+            let drift_h = sample_ledge_height(fx, slot, col_count) * lm.regrowth_alpha;
+
             if (drift_h > 0.35) {
-                let surface_top_px = f32(sy) * u.cell_px;
+                let is_floor = (lm.flags & LEDGE_FLAG_IS_FLOOR) != 0u;
+                let bed_drop = select(corner_bed_drop_px(in.px.x - lm.origin_x, lm.width_px, lm.corner_radius_px), 0.0, is_floor);
+                let surface_top_px = select(lm.origin_y - lm.offset_y + bed_drop, f32(sy) * u.cell_px, is_floor);
                 let dist_above = surface_top_px - in.px.y;
+
                 if (dist_above >= -1.5 * u.scale_factor && dist_above <= drift_h) {
                     let edge_soft = select(
                         1.0,
@@ -202,14 +259,25 @@ fn fs_drifts(in: DriftVsOut) -> @location(0) vec4<f32> {
                     );
                     let bottom_lip = smoothstep(-1.5 * u.scale_factor, 0.8 * u.scale_factor, dist_above);
                     let crest = clamp(dist_above / max(drift_h, 1.0), 0.0, 1.0);
-                    // Cool blue shadow at the base + crisp snow highlight near the top crest
-                    var shade = mix(vec3<f32>(0.76, 0.87, 0.98), vec3<f32>(0.97, 0.99, 1.0), smoothstep(0.0, 0.75, crest));
+
+                    // Wallpaper-harmonized shadow tint at base + crisp snow highlight near crest
+                    var shade = mix(u.shadow_tint, vec3<f32>(0.97, 0.99, 1.0), smoothstep(0.0, 0.72, crest));
                     if (u.drift_smoothing >= 3u) {
-                        shade = shade + vec3<f32>(0.06, 0.07, 0.09) * pow(crest, 2.5);
+                        shade = shade + vec3<f32>(0.05, 0.06, 0.08) * pow(crest, 2.4);
                     }
-                    // Subtle top-contour darkening on bright wallpapers/windows
-                    let outline = select(1.0, 0.90, dist_above > drift_h - 1.4 * u.scale_factor);
-                    return format_output(shade * outline, edge_soft * bottom_lip * 0.94 * snow_alpha);
+
+                    // Shimmering crystal sparkles near the sunlit upper half of snowdrifts
+                    if (u.sparkles_enabled != 0u && crest > 0.25) {
+                        let cell_coord = floor(vec2<f32>(local_x, dist_above) / (2.5 * u.scale_factor));
+                        let sp_seed = sparkle_hash(cell_coord + vec2<f32>(f32(slot) * 13.7, 0.0));
+                        if (sp_seed > 0.992) {
+                            let twinkle = pow(max(0.0, sin(u.time * (2.6 + sp_seed * 4.0) + sp_seed * 62.83)), 28.0);
+                            shade = shade + vec3<f32>(0.32, 0.35, 0.42) * twinkle * smoothstep(0.25, 0.85, crest);
+                        }
+                    }
+
+                    let outline = select(1.0, 0.91, dist_above > drift_h - 1.4 * u.scale_factor);
+                    return format_output(shade * outline, edge_soft * bottom_lip * 0.94 * snow_alpha * lm.regrowth_alpha);
                 }
             }
             break;
@@ -240,26 +308,30 @@ fn fog_noise(p: vec2<f32>) -> f32 {
 
 @fragment
 fn fs_atmosphere(in: DriftVsOut) -> @location(0) vec4<f32> {
-    if (u.fog_level == 0u || u.fog_intensity <= 0.005) {
+    let snow_fog = select(0.0, clamp(u.fog_intensity, 0.0, 1.0), u.snow_enabled != 0u && u.fog_level > 0u);
+    let rain_fog = clamp(u.rain_mist_intensity, 0.0, 1.0);
+    let total_fog = max(snow_fog, rain_fog * 0.75);
+    if (total_fog <= 0.005) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
 
     let drift = vec2<f32>(-u.wind_vec.x * 0.004 * u.time, -u.time * 0.08);
     let p = (in.px / max(u.scale_factor, 0.25)) * 0.0022 + drift;
     var mist = fog_noise(p);
-    if (u.fog_level >= 2u) {
+    if (u.fog_level >= 2u || rain_fog > 0.05) {
         mist = mist * 0.65 + fog_noise(p * 2.3 + vec2<f32>(u.time * 0.15, 0.0)) * 0.35;
     }
     if (u.fog_level >= 3u) {
         mist = mist * 0.78 + fog_noise(p * 4.8 - vec2<f32>(0.0, u.time * 0.25)) * 0.22;
     }
 
-    let v_grad = mix(0.45, 1.0, in.uv.y);
-    let alpha = smoothstep(0.25, 0.95, mist) * clamp(u.fog_intensity, 0.0, 1.0) * 0.14 * v_grad;
-    return format_output(vec3<f32>(0.88, 0.93, 0.99), alpha);
+    let v_grad = mix(0.42, 1.0, in.uv.y);
+    let alpha = smoothstep(0.25, 0.95, mist) * total_fog * 0.14 * v_grad;
+    let tint = mix(vec3<f32>(0.88, 0.93, 0.99), vec3<f32>(0.76, 0.84, 0.92), rain_fog / max(total_fog, 0.01));
+    return format_output(tint, alpha);
 }
 
-// ---------- Instanced Snowflake & Ice Shard Particle Pass ----------
+// ---------- Instanced Snowflake, Ice Shard, Jagged Clump & Burst Dust Pass ----------
 
 struct FlakeVsOut {
     @builtin(position) pos: vec4<f32>,
@@ -268,6 +340,7 @@ struct FlakeVsOut {
     @location(2) rotation: f32,
     @location(3) style_id: f32,
     @location(4) @interpolate(flat) flags: u32,
+    @location(5) life: f32,
 };
 
 @vertex
@@ -303,6 +376,7 @@ fn vs_flakes(
     out.rotation = p.rotation;
     out.style_id = p.style_id;
     out.flags = p.flags;
+    out.life = p.life;
     return out;
 }
 
@@ -323,7 +397,7 @@ fn snowflake_sdf(p: vec2<f32>) -> f32 {
 @fragment
 fn fs_flakes(in: FlakeVsOut) -> @location(0) vec4<f32> {
     let snow_alpha = clamp(u.snow_opacity, 0.0, 1.0);
-    if (snow_alpha <= 0.001) {
+    if (u.snow_enabled == 0u || snow_alpha <= 0.001) {
         discard;
     }
 
@@ -343,10 +417,25 @@ fn fs_flakes(in: FlakeVsOut) -> @location(0) vec4<f32> {
         return format_output(vec3<f32>(0.80, 0.93, 1.0), shard_a * 0.85 * snow_alpha);
     }
 
-    // Shed snow clump from window corner avalanche or cursor sweep
+    // Burst dust cloud particle from clump collision
+    if ((in.flags & PARTICLE_IS_DUST) != 0u) {
+        let fade = 1.0 - smoothstep(0.25, 0.85, in.life);
+        let dust_a = exp(-r * r * 3.8) * 0.65 * fade;
+        return format_output(vec3<f32>(0.95, 0.98, 1.0), dust_a * snow_alpha);
+    }
+
+    // Shed snow clump with jagged noisy contour
     if ((in.flags & PARTICLE_IS_CLUMP) != 0u) {
-        let clump_a = smoothstep(1.0, 0.22, r) * 0.78 + exp(-r * r * 2.6) * 0.25;
-        return format_output(vec3<f32>(0.93, 0.97, 1.0), clump_a * 0.92 * snow_alpha);
+        let ang = atan2(rot_uv.y, rot_uv.x);
+        let ph = in.style_id * 6.2831;
+        let jagged = 0.72
+            + 0.16 * sin(ang * 5.0 + ph)
+            + 0.10 * cos(ang * 9.0 - ph * 1.7)
+            + 0.06 * sin(ang * 13.0 + ph * 0.5);
+        let d = r - jagged;
+        let clump_a = smoothstep(0.10, -0.14, d);
+        let shade = mix(u.shadow_tint, vec3<f32>(0.98, 0.99, 1.0), clamp(0.5 - rot_uv.y * 0.45, 0.0, 1.0));
+        return format_output(shade, clump_a * 0.93 * snow_alpha);
     }
 
     let bokeh_softness = mix(0.45, 0.85, in.z_depth);

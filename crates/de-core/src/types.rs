@@ -48,7 +48,8 @@ impl MonitorInfo {
 }
 
 /// Visible or tracked desktop window geometry and stacking order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WindowRect {
     /// Stable platform window identifier (XID on X11, internalId/uuid on KWin/GNOME, HWND on Windows).
     pub id: u64,
@@ -62,8 +63,59 @@ pub struct WindowRect {
     pub is_fullscreen: bool,
     /// Excludes desktop background / shell panels from fullscreen pause triggers.
     pub is_desktop_or_panel: bool,
+    /// True when the window is maximized (suppresses rounded corner cap on window top).
+    pub is_maximized: bool,
+    /// True when the window currently lives on a different virtual desktop/workspace.
+    pub is_on_other_desktop: bool,
     /// Window class / app identifier (`WM_CLASS`, `resourceClass`, `wm_class`) for rules.
     pub app_class: String,
+}
+
+/// Active visual weather/particle scene mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SceneMode {
+    #[default]
+    Snow,
+    Rain,
+}
+
+impl SceneMode {
+    pub const ALL: [SceneMode; 2] = [SceneMode::Snow, SceneMode::Rain];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Snow => "Снег",
+            Self::Rain => "Дождь",
+        }
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            Self::Snow => Self::Rain,
+            Self::Rain => Self::Snow,
+        }
+    }
+}
+
+/// Frame pacing strategy for power and smoothness balance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PaceMode {
+    /// Adapts dynamically between Calm (24-30 FPS), Lively (<=60 FPS), and Interactive (native/cap).
+    #[default]
+    Adaptive,
+    /// Always runs at the configured preset/monitor FPS cap.
+    Fixed,
+}
+
+impl PaceMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Adaptive => "Адаптивный (Pace)",
+            Self::Fixed => "Фиксированный",
+        }
+    }
 }
 
 /// Global desktop cursor coordinates and velocity in logical pixels/sec.
@@ -131,9 +183,11 @@ pub enum GnomeExtensionStatus {
 
 /// Live daemon status snapshot returned to `--settings` UI over IPC.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RuntimeStatus {
     pub backend: SessionBackend,
     pub paused: bool,
+    pub screen_locked: bool,
     pub on_battery: bool,
     pub effective_preset: PresetKind,
     pub average_fps: f32,
@@ -141,4 +195,5 @@ pub struct RuntimeStatus {
     pub active_monitors: Vec<MonitorInfo>,
     pub gnome_extension_status: GnomeExtensionStatus,
     pub fullscreen_paused_by: Option<String>,
+    pub current_pace: String,
 }

@@ -24,7 +24,7 @@ use de_core::icon::generate_snowflake_rgba;
 use de_core::ipc::{ipc_endpoint_path, read_message, write_message};
 use de_core::ipc::{IpcRequest, IpcResponse};
 use de_core::presets::{PresetKind, PresetTable};
-use de_core::types::{GnomeExtensionStatus, MonitorInfo, RuntimeStatus};
+use de_core::types::{GnomeExtensionStatus, MonitorInfo, PaceMode, RuntimeStatus, SceneMode};
 use iced::theme::Palette;
 use iced::widget::{
     button, checkbox, column, container, pick_list, progress_bar, row, rule, scrollable, slider,
@@ -512,6 +512,7 @@ pub enum Tab {
     General,
     SnowPhysics,
     DriftsAndInput,
+    Rain,
     Atmosphere,
     Performance,
 }
@@ -522,8 +523,13 @@ pub enum Message {
     PollDaemon,
     ApplyPreset(PresetKind),
     ResetToPreset,
+    DiscardChanges,
     TogglePaused,
+    BlowAway,
     SaveConfig,
+    // Scene selection & mixing
+    SceneSelected(SceneMode),
+    MixToggled(bool),
     // Snowfall & wind
     IntensityChanged(f32),
     FlakeSizeChanged(f32),
@@ -540,6 +546,19 @@ pub enum Message {
     CursorRadiusChanged(f32),
     CursorForceChanged(f32),
     ShakeSensitivityChanged(f32),
+    RoundedCornersToggled(bool),
+    CornerRadiusChanged(f32),
+    DriftSparklesToggled(bool),
+    WallpaperShadowTintToggled(bool),
+    // Rain & liquid glass
+    RainIntensityChanged(f32),
+    RainDropSizeChanged(f32),
+    RainOpacityChanged(f32),
+    RainWindSensitivityChanged(f32),
+    RainGlassDropsToggled(bool),
+    RainSplashesToggled(bool),
+    RainCursorWiperToggled(bool),
+    RainMistChanged(f32),
     // Atmosphere
     IciclesToggled(bool),
     IcicleLengthChanged(f32),
@@ -548,14 +567,21 @@ pub enum Message {
     FogIntensityChanged(f32),
     TimeOfDayToggled(bool),
     // Performance & rules
+    PaceModeSelected(PaceMode),
+    ShowInScreenshotsToggled(bool),
+    PauseOnScreenLockToggled(bool),
     FpsCapChanged(u32),
     FullscreenModeSelected(FullscreenChoice),
     FullscreenReduceFpsChanged(u32),
     BlacklistInputChanged(String),
     AddBlacklistEntry,
     RemoveBlacklistEntry(usize),
+    WhitelistInputChanged(String),
+    AddWhitelistEntry,
+    RemoveWhitelistEntry(usize),
     FetchOpenWindows,
     AddWindowClassFromPicker(String),
+    AddWindowClassToWhitelist(String),
     BatterySaverToggled(bool),
     BatteryPresetSelected(PresetKind),
     BatteryNotifyToggled(bool),
@@ -596,6 +622,7 @@ struct SettingsApp {
     daemon_connected: bool,
     status_banner: String,
     blacklist_input: String,
+    whitelist_input: String,
     open_window_classes: Vec<String>,
     dirty_unsaved: bool,
     focus_rx: Arc<Mutex<mpsc::Receiver<()>>>,
@@ -627,6 +654,7 @@ impl SettingsApp {
             daemon_connected,
             status_banner,
             blacklist_input: String::new(),
+            whitelist_input: String::new(),
             open_window_classes: Vec::new(),
             dirty_unsaved: false,
             focus_rx,
@@ -698,11 +726,14 @@ impl SettingsApp {
                     }
                 }
 
-                if let Ok(IpcResponse::State { status, .. }) =
+                if let Ok(IpcResponse::State { config, status }) =
                     send_daemon_request(IpcRequest::GetState)
                 {
                     self.daemon_connected = true;
                     self.status = *status;
+                    if !self.dirty_unsaved {
+                        self.config = *config;
+                    }
                 } else {
                     self.daemon_connected = false;
                 }
@@ -728,17 +759,40 @@ impl SettingsApp {
                     self.config.active_preset
                 };
                 self.config.snow = Default::default();
+                self.config.rain = Default::default();
                 self.config.atmosphere = Default::default();
                 self.config.apply_preset(target);
                 self.push_live_config(true);
+            }
+            Message::DiscardChanges => {
+                if let Ok(disk_cfg) = Config::load_or_default() {
+                    self.config = disk_cfg;
+                    self.dirty_unsaved = false;
+                    self.push_live_config(true);
+                    self.status_banner = "Изменения отменены".to_string();
+                }
             }
             Message::TogglePaused => {
                 if let Ok(IpcResponse::Ok) = send_daemon_request(IpcRequest::TogglePaused) {
                     self.status.paused = !self.status.paused;
                 }
             }
+            Message::BlowAway => {
+                let _ = send_daemon_request(IpcRequest::BlowAway);
+                self.status_banner = "Порыв ветра запущен".to_string();
+            }
             Message::SaveConfig => {
                 self.push_live_config(true);
+            }
+            Message::SceneSelected(mode) => {
+                self.config.scene.primary = mode;
+                self.config.scene.secondary = mode.other();
+                self.push_live_config(false);
+            }
+            Message::MixToggled(mix) => {
+                self.config.scene.mix_enabled = mix;
+                self.config.scene.secondary = self.config.scene.primary.other();
+                self.push_live_config(false);
             }
             Message::IntensityChanged(v) => {
                 self.config.snow.intensity = v;
@@ -796,6 +850,54 @@ impl SettingsApp {
                 self.config.snow.window_shake_sensitivity = v;
                 self.push_live_config(false);
             }
+            Message::RoundedCornersToggled(v) => {
+                self.config.snow.rounded_corners = v;
+                self.push_live_config(false);
+            }
+            Message::CornerRadiusChanged(v) => {
+                self.config.snow.corner_radius_px = v;
+                self.push_live_config(false);
+            }
+            Message::DriftSparklesToggled(v) => {
+                self.config.snow.drift_sparkles = v;
+                self.push_live_config(false);
+            }
+            Message::WallpaperShadowTintToggled(v) => {
+                self.config.snow.wallpaper_shadow_tint = v;
+                self.push_live_config(false);
+            }
+            Message::RainIntensityChanged(v) => {
+                self.config.rain.intensity = v;
+                self.push_live_config(false);
+            }
+            Message::RainDropSizeChanged(v) => {
+                self.config.rain.drop_size = v;
+                self.push_live_config(false);
+            }
+            Message::RainOpacityChanged(v) => {
+                self.config.rain.opacity = v;
+                self.push_live_config(false);
+            }
+            Message::RainWindSensitivityChanged(v) => {
+                self.config.rain.wind_sensitivity = v;
+                self.push_live_config(false);
+            }
+            Message::RainGlassDropsToggled(v) => {
+                self.config.rain.glass_drops_enabled = v;
+                self.push_live_config(false);
+            }
+            Message::RainSplashesToggled(v) => {
+                self.config.rain.splashes_enabled = v;
+                self.push_live_config(false);
+            }
+            Message::RainCursorWiperToggled(v) => {
+                self.config.rain.cursor_wiper_enabled = v;
+                self.push_live_config(false);
+            }
+            Message::RainMistChanged(v) => {
+                self.config.rain.mist_intensity = v;
+                self.push_live_config(false);
+            }
             Message::IciclesToggled(v) => {
                 self.config.atmosphere.icicles_enabled = v;
                 self.config.quality.icicles_enabled = v;
@@ -832,14 +934,30 @@ impl SettingsApp {
                 self.config.quality.time_of_day_tint_enabled = v;
                 self.push_live_config(false);
             }
+            Message::PaceModeSelected(mode) => {
+                self.config.performance.pace_mode = mode;
+                self.push_live_config(false);
+            }
+            Message::ShowInScreenshotsToggled(v) => {
+                self.config.performance.show_in_screenshots = v;
+                self.push_live_config(false);
+            }
+            Message::PauseOnScreenLockToggled(v) => {
+                self.config.performance.pause_on_screen_lock = v;
+                self.push_live_config(false);
+            }
             Message::FpsCapChanged(v) => {
                 self.config.performance.fps_cap = v;
                 self.push_live_config(false);
             }
             Message::FullscreenModeSelected(choice) => {
+                let prev_reduce = match self.config.performance.fullscreen_action {
+                    FullscreenAction::ReduceFps(fps) => fps,
+                    _ => 15,
+                };
                 self.config.performance.fullscreen_action = match choice {
                     FullscreenChoice::Pause => FullscreenAction::Pause,
-                    FullscreenChoice::ReduceFps => FullscreenAction::ReduceFps(15),
+                    FullscreenChoice::ReduceFps => FullscreenAction::ReduceFps(prev_reduce),
                     FullscreenChoice::Ignore => FullscreenAction::Ignore,
                 };
                 self.push_live_config(false);
@@ -872,6 +990,30 @@ impl SettingsApp {
                     self.push_live_config(false);
                 }
             }
+            Message::WhitelistInputChanged(val) => {
+                self.whitelist_input = val;
+            }
+            Message::AddWhitelistEntry => {
+                let trimmed = self.whitelist_input.trim().to_string();
+                if !trimmed.is_empty()
+                    && !self
+                        .config
+                        .performance
+                        .fullscreen_whitelist
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(&trimmed))
+                {
+                    self.config.performance.fullscreen_whitelist.push(trimmed);
+                    self.whitelist_input.clear();
+                    self.push_live_config(false);
+                }
+            }
+            Message::RemoveWhitelistEntry(idx) => {
+                if idx < self.config.performance.fullscreen_whitelist.len() {
+                    self.config.performance.fullscreen_whitelist.remove(idx);
+                    self.push_live_config(false);
+                }
+            }
             Message::FetchOpenWindows => {
                 if let Ok(IpcResponse::OpenWindows(windows)) =
                     send_daemon_request(IpcRequest::GetOpenWindows)
@@ -894,6 +1036,18 @@ impl SettingsApp {
                     .any(|x| x.eq_ignore_ascii_case(&app_class))
                 {
                     self.config.performance.fullscreen_blacklist.push(app_class);
+                    self.push_live_config(false);
+                }
+            }
+            Message::AddWindowClassToWhitelist(app_class) => {
+                if !self
+                    .config
+                    .performance
+                    .fullscreen_whitelist
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(&app_class))
+                {
+                    self.config.performance.fullscreen_whitelist.push(app_class);
                     self.push_live_config(false);
                 }
             }
@@ -939,7 +1093,12 @@ impl SettingsApp {
             ),
             Tab::DriftsAndInput => (
                 "Сугробы и интерактив",
-                "Накопление снега на окнах, лавины с краёв и реакция на курсор",
+                "Накопление снега на окнах, скругление, инерция и реакция на курсор",
+                true,
+            ),
+            Tab::Rain => (
+                "Дождь и жидкое стекло",
+                "Дождевые струи, брызги, стекающие капли на окнах и дворник-курсор",
                 true,
             ),
             Tab::Atmosphere => (
@@ -977,6 +1136,7 @@ impl SettingsApp {
             Tab::General => self.view_general(),
             Tab::SnowPhysics => self.view_snow_physics(),
             Tab::DriftsAndInput => self.view_drifts_and_input(),
+            Tab::Rain => self.view_rain(),
             Tab::Atmosphere => self.view_atmosphere(),
             Tab::Performance => self.view_performance(),
         };
@@ -1032,27 +1192,47 @@ impl SettingsApp {
             .style(value_pill_style);
 
         let pause_label = if self.status.paused {
-            "Возобновить снег"
+            "Возобновить эффект"
         } else {
             "Поставить на паузу"
         };
 
+        let mode_subtitle = if self.config.scene.mix_enabled {
+            "SNOW + RAIN MIX"
+        } else if self.config.scene.primary == SceneMode::Rain {
+            "RAIN & LIQUID GLASS"
+        } else {
+            "WINTER OVERLAY"
+        };
+
         let brand = column![
             text("DesktopEffects").size(20).color(TEXT_PRIMARY),
-            text("WINTER OVERLAY").size(10).color(TEXT_MUTED),
+            text(mode_subtitle).size(10).color(TEXT_MUTED),
         ]
         .spacing(4);
+
+        let pace_caption = if self.status.current_pace.is_empty() {
+            self.config.performance.pace_mode.label().to_string()
+        } else {
+            format!("Pace: {}", self.status.current_pace)
+        };
 
         let live_panel = container(
             column![
                 row![status_pill, space::horizontal(), fps_pill].align_y(Alignment::Center),
+                text(pace_caption).size(10).color(TEXT_MUTED),
                 button(text(pause_label).size(12).width(Length::Fill).center())
                     .on_press(Message::TogglePaused)
                     .padding([7, 10])
                     .width(Length::Fill)
                     .style(action_button_style(self.status.paused)),
+                button(text("Сдуть порывом ветра").size(12).width(Length::Fill).center())
+                    .on_press(Message::BlowAway)
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(action_button_style(false)),
             ]
-            .spacing(9),
+            .spacing(8),
         )
         .padding(11)
         .style(recessed_box_style)
@@ -1063,16 +1243,35 @@ impl SettingsApp {
             nav_item("Обзор и пресеты", Tab::General, self.tab),
             nav_item("Снегопад и ветер", Tab::SnowPhysics, self.tab),
             nav_item("Сугробы и мышь", Tab::DriftsAndInput, self.tab),
+            nav_item("Дождь и стекло", Tab::Rain, self.tab),
             nav_item("Атмосфера", Tab::Atmosphere, self.tab),
             nav_item("Экраны и правила", Tab::Performance, self.tab),
         ]
         .spacing(5);
 
         let save_label = if self.dirty_unsaved {
-            "Сохранить изменения *"
+            "Сохранить *"
         } else {
             "Сохранить конфиг"
         };
+
+        let mut dock_actions = row![
+            button(text(save_label).size(13).width(Length::Fill).center())
+                .on_press(Message::SaveConfig)
+                .padding([9, 10])
+                .width(Length::Fill)
+                .style(action_button_style(self.dirty_unsaved)),
+        ]
+        .spacing(6);
+
+        if self.dirty_unsaved {
+            dock_actions = dock_actions.push(
+                button(text("Сброс").size(12))
+                    .on_press(Message::DiscardChanges)
+                    .padding([9, 10])
+                    .style(action_button_style(false)),
+            );
+        }
 
         let save_dock = container(
             column![
@@ -1094,11 +1293,7 @@ impl SettingsApp {
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
-                button(text(save_label).size(13).width(Length::Fill).center())
-                    .on_press(Message::SaveConfig)
-                    .padding([9, 12])
-                    .width(Length::Fill)
-                    .style(action_button_style(self.dirty_unsaved)),
+                dock_actions,
             ]
             .spacing(8),
         )
@@ -1265,8 +1460,37 @@ impl SettingsApp {
             }
         }
 
+        let scene_rail = container(
+            row![
+                segment_btn(
+                    "❄ Снег",
+                    !self.config.scene.mix_enabled && self.config.scene.primary == SceneMode::Snow,
+                    Message::SceneSelected(SceneMode::Snow),
+                ),
+                segment_btn(
+                    "🌧 Дождь",
+                    !self.config.scene.mix_enabled && self.config.scene.primary == SceneMode::Rain,
+                    Message::SceneSelected(SceneMode::Rain),
+                ),
+                segment_btn(
+                    "❄ + 🌧 Микс (Снег и Дождь)",
+                    self.config.scene.mix_enabled,
+                    Message::MixToggled(!self.config.scene.mix_enabled),
+                ),
+            ]
+            .spacing(4),
+        )
+        .padding(4)
+        .style(segmented_rail_style)
+        .width(Length::Fill);
+
         column![
             telemetry_row,
+            section_card(
+                "Режим погодного эффекта",
+                "Переключайте снег, дождь с каплями «жидкого стекла» или одновременный микс обоих режимов",
+                scene_rail,
+            ),
             section_card(
                 "Профиль графики",
                 "Определяет бюджет частиц, шаг сетки симуляции и набор визуальных эффектов",
@@ -1367,7 +1591,7 @@ impl SettingsApp {
                 segment_btn("↙ Косой", (s.wind_direction_deg - 135.0).abs() < 12.0, Message::WindDirectionChanged(135.0)),
                 segment_btn("↓ Отвес", (s.wind_direction_deg - 90.0).abs() < 12.0, Message::WindDirectionChanged(90.0)),
                 segment_btn("↘ Косой", (s.wind_direction_deg - 45.0).abs() < 12.0, Message::WindDirectionChanged(45.0)),
-                segment_btn("→ Справа", s.wind_direction_deg < 12.0 || s.wind_direction_deg > 348.0, Message::WindDirectionChanged(15.0)),
+                segment_btn("→ Справа", s.wind_direction_deg < 12.0 || s.wind_direction_deg > 348.0, Message::WindDirectionChanged(0.0)),
             ]
             .spacing(4),
         )
@@ -1546,6 +1770,216 @@ impl SettingsApp {
                 ]
                 .spacing(14),
             ),
+            section_card(
+                "Скругление углов и визуал сугробов",
+                "Физика шапок снега на скруглённых окнах, блеск кристаллов и тинт теней от обоев",
+                column![
+                    row![
+                        column![
+                            text("Скруглённые углы окон").size(13).color(TEXT_PRIMARY),
+                            text("Снег естественно обтекает закругления заголовков окон")
+                                .size(11)
+                                .color(TEXT_MUTED),
+                        ]
+                        .spacing(2),
+                        space::horizontal(),
+                        toggler(s.rounded_corners)
+                            .style(styled_toggler)
+                            .on_toggle(Message::RoundedCornersToggled),
+                    ]
+                    .align_y(Alignment::Center),
+                    slider_row(
+                        "Радиус скругления углов",
+                        format!("{:.0} px", s.corner_radius_px),
+                        0.0..=18.0,
+                        s.corner_radius_px,
+                        1.0,
+                        Message::CornerRadiusChanged,
+                    ),
+                    subtle_divider(),
+                    row![
+                        column![
+                            text("Мерцающие блики на сугробах").size(13).color(TEXT_PRIMARY),
+                            text("Редкие искры снежинок на освещённых гребнях")
+                                .size(11)
+                                .color(TEXT_MUTED),
+                        ]
+                        .spacing(2),
+                        space::horizontal(),
+                        toggler(s.drift_sparkles)
+                            .style(styled_toggler)
+                            .on_toggle(Message::DriftSparklesToggled),
+                    ]
+                    .align_y(Alignment::Center),
+                    row![
+                        column![
+                            text("Тинт теней от обоев").size(13).color(TEXT_PRIMARY),
+                            text("Подкрашивает тени сугробов оттенком нижней части обоев")
+                                .size(11)
+                                .color(TEXT_MUTED),
+                        ]
+                        .spacing(2),
+                        space::horizontal(),
+                        toggler(s.wallpaper_shadow_tint)
+                            .style(styled_toggler)
+                            .on_toggle(Message::WallpaperShadowTintToggled),
+                    ]
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(12),
+            ),
+        ]
+        .spacing(16)
+        .into()
+    }
+
+    fn view_rain(&self) -> Element<'_, Message> {
+        let r = &self.config.rain;
+
+        let enable_banner: Element<'_, Message> = if !self.config.scene.has_rain() {
+            container(
+                row![
+                    column![
+                        text("Режим дождя сейчас не активен").size(13).color(TEXT_PRIMARY),
+                        text("Включите «Дождь» или «Микс (Снег + Дождь)», чтобы увидеть эффект на экране")
+                            .size(11)
+                            .color(TEXT_MUTED),
+                    ]
+                    .spacing(2),
+                    space::horizontal(),
+                    button(text("Включить дождь").size(12))
+                        .on_press(Message::SceneSelected(SceneMode::Rain))
+                        .padding([7, 12])
+                        .style(action_button_style(true)),
+                    button(text("Микс со снегом").size(12))
+                        .on_press(Message::MixToggled(true))
+                        .padding([7, 12])
+                        .style(action_button_style(false)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([12, 14])
+            .style(card_box_style)
+            .width(Length::Fill)
+            .into()
+        } else {
+            space::horizontal().width(Length::Shrink).height(Length::Shrink).into()
+        };
+
+        column![
+            enable_banner,
+            section_card(
+                "Поток дождя и ветер",
+                "Двухслойные струи (тёмная оболочка + яркое ядро), читаемые на любом фоне",
+                column![
+                    row![
+                        slider_tile(
+                            "Интенсивность ливня",
+                            format!("{:.2}×", r.intensity),
+                            0.0..=2.5,
+                            r.intensity,
+                            0.05,
+                            Message::RainIntensityChanged,
+                        ),
+                        slider_tile(
+                            "Размер капель и струй",
+                            format!("{:.2}×", r.drop_size),
+                            0.5..=2.2,
+                            r.drop_size,
+                            0.05,
+                            Message::RainDropSizeChanged,
+                        ),
+                    ]
+                    .spacing(12),
+                    row![
+                        slider_tile(
+                            "Прозрачность дождя",
+                            format!("{:.0}%", r.opacity * 100.0),
+                            0.0..=1.0,
+                            r.opacity,
+                            0.02,
+                            Message::RainOpacityChanged,
+                        ),
+                        slider_tile(
+                            "Снос ветром (множитель)",
+                            format!("{:.1}×", r.wind_sensitivity),
+                            0.0..=5.0,
+                            r.wind_sensitivity,
+                            0.1,
+                            Message::RainWindSensitivityChanged,
+                        ),
+                    ]
+                    .spacing(12),
+                    subtle_divider(),
+                    slider_row(
+                        "Дождевая дымка",
+                        format!("{:.0}%", r.mist_intensity * 100.0),
+                        0.0..=1.0,
+                        r.mist_intensity,
+                        0.02,
+                        Message::RainMistChanged,
+                    ),
+                ]
+                .spacing(14),
+            ),
+            section_card(
+                "«Жидкое стекло» на окнах и брызги",
+                "Стекающие капли с бликами и преломлением, свисание под нижней гранью, стирание курсором",
+                column![
+                    row![
+                        column![
+                            text("Капли воды на окнах (Liquid Glass)")
+                                .size(13)
+                                .color(TEXT_PRIMARY),
+                            text("Метабольное скалярное поле, слияние, мокрый след и свисание снизу")
+                                .size(11)
+                                .color(TEXT_MUTED),
+                        ]
+                        .spacing(2),
+                        space::horizontal(),
+                        toggler(r.glass_drops_enabled)
+                            .style(styled_toggler)
+                            .on_toggle(Message::RainGlassDropsToggled),
+                    ]
+                    .align_y(Alignment::Center),
+                    subtle_divider(),
+                    row![
+                        column![
+                            text("Баллистические брызги")
+                                .size(13)
+                                .color(TEXT_PRIMARY),
+                            text("Отскакивающие капельки при ударе о верхнюю кромку окон и низ экрана")
+                                .size(11)
+                                .color(TEXT_MUTED),
+                        ]
+                        .spacing(2),
+                        space::horizontal(),
+                        toggler(r.splashes_enabled)
+                            .style(styled_toggler)
+                            .on_toggle(Message::RainSplashesToggled),
+                    ]
+                    .align_y(Alignment::Center),
+                    subtle_divider(),
+                    row![
+                        column![
+                            text("Курсор-«дворник»")
+                                .size(13)
+                                .color(TEXT_PRIMARY),
+                            text("Быстрое движение мыши стирает плёнку, размазывает капли и сбивает свисающие")
+                                .size(11)
+                                .color(TEXT_MUTED),
+                        ]
+                        .spacing(2),
+                        space::horizontal(),
+                        toggler(r.cursor_wiper_enabled)
+                            .style(styled_toggler)
+                            .on_toggle(Message::RainCursorWiperToggled),
+                    ]
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(12),
+            ),
         ]
         .spacing(16)
         .into()
@@ -1684,7 +2118,35 @@ impl SettingsApp {
         .style(segmented_rail_style)
         .width(Length::Fill);
 
+        let pace_segmented = container(
+            row![
+                segment_btn(
+                    "Адаптивный (Pace)",
+                    p.pace_mode == PaceMode::Adaptive,
+                    Message::PaceModeSelected(PaceMode::Adaptive),
+                ),
+                segment_btn(
+                    "Фиксированный (Макс.)",
+                    p.pace_mode == PaceMode::Fixed,
+                    Message::PaceModeSelected(PaceMode::Fixed),
+                ),
+            ]
+            .spacing(4),
+        )
+        .padding(4)
+        .style(segmented_rail_style)
+        .width(Length::Fill);
+
         let mut fs_col = column![
+            column![
+                text("Режим частоты кадров (Pace)").size(13).color(TEXT_PRIMARY),
+                text("Calm (24-30 FPS в покое) · Lively (до 60) · Interactive (полная герцовка при движении)")
+                    .size(11)
+                    .color(TEXT_MUTED),
+                pace_segmented,
+            ]
+            .spacing(6),
+            subtle_divider(),
             slider_u32_row(
                 "Глобальный лимит FPS (0 = герцовка монитора)",
                 if p.fps_cap == 0 {
@@ -1696,6 +2158,39 @@ impl SettingsApp {
                 p.fps_cap,
                 Message::FpsCapChanged,
             ),
+            subtle_divider(),
+            row![
+                column![
+                    text("Показывать на скриншотах и записи экрана")
+                        .size(13)
+                        .color(TEXT_PRIMARY),
+                    text("Когда выключено, скрывает оверлей от захватов экрана на KWin/Windows")
+                        .size(11)
+                        .color(TEXT_MUTED),
+                ]
+                .spacing(2),
+                space::horizontal(),
+                toggler(p.show_in_screenshots)
+                    .style(styled_toggler)
+                    .on_toggle(Message::ShowInScreenshotsToggled),
+            ]
+            .align_y(Alignment::Center),
+            row![
+                column![
+                    text("Ставить на паузу при блокировке экрана")
+                        .size(13)
+                        .color(TEXT_PRIMARY),
+                    text("Отслеживает org.freedesktop.ScreenSaver и экономит GPU на заблокированном ПК")
+                        .size(11)
+                        .color(TEXT_MUTED),
+                ]
+                .spacing(2),
+                space::horizontal(),
+                toggler(p.pause_on_screen_lock)
+                    .style(styled_toggler)
+                    .on_toggle(Message::PauseOnScreenLockToggled),
+            ]
+            .align_y(Alignment::Center),
             subtle_divider(),
             column![
                 text("Поведение при полноэкранном приложении")
@@ -1758,6 +2253,50 @@ impl SettingsApp {
                     );
                 }
                 blacklist_col = blacklist_col.push(r);
+            }
+        }
+
+        let mut whitelist_picker_col = column![].spacing(6);
+        if !self.open_window_classes.is_empty() {
+            whitelist_picker_col = whitelist_picker_col.push(
+                text("Открытые окна (нажмите, чтобы добавить в принудительную паузу):")
+                    .size(11)
+                    .color(TEXT_MUTED),
+            );
+            for chunk in self.open_window_classes.chunks(4) {
+                let mut r = row![].spacing(6);
+                for win_class in chunk {
+                    r = r.push(
+                        button(text(format!("+ {win_class}")).size(11))
+                            .on_press(Message::AddWindowClassToWhitelist(win_class.clone()))
+                            .padding([5, 10])
+                            .style(chip_button_style(false)),
+                    );
+                }
+                whitelist_picker_col = whitelist_picker_col.push(r);
+            }
+        }
+
+        let mut whitelist_col = column![].spacing(6);
+        if p.fullscreen_whitelist.is_empty() {
+            whitelist_col = whitelist_col.push(
+                text("Список принудительной паузы пуст")
+                    .size(12)
+                    .color(TEXT_MUTED),
+            );
+        } else {
+            let indexed: Vec<(usize, &String)> = p.fullscreen_whitelist.iter().enumerate().collect();
+            for chunk in indexed.chunks(4) {
+                let mut r = row![].spacing(6);
+                for &(idx, item) in chunk {
+                    r = r.push(
+                        button(text(format!("{item}  ×")).size(12))
+                            .on_press(Message::RemoveWhitelistEntry(idx))
+                            .padding([5, 11])
+                            .style(chip_button_style(true)),
+                    );
+                }
+                whitelist_col = whitelist_col.push(r);
             }
         }
 
@@ -1868,6 +2407,29 @@ impl SettingsApp {
                     picker_col,
                     subtle_divider(),
                     blacklist_col,
+                ]
+                .spacing(10),
+            ),
+            section_card(
+                "Принудительная пауза для приложений",
+                "Укажите app_class окон (например, borderless-игр), при появлении которых эффект всегда ставится на паузу",
+                column![
+                    row![
+                        text_input("Например: steam_app_1234", &self.whitelist_input)
+                            .style(styled_text_input)
+                            .padding([8, 11])
+                            .on_input(Message::WhitelistInputChanged)
+                            .on_submit(Message::AddWhitelistEntry),
+                        button(text("Добавить").size(12))
+                            .on_press(Message::AddWhitelistEntry)
+                            .padding([8, 14])
+                            .style(action_button_style(true)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    whitelist_picker_col,
+                    subtle_divider(),
+                    whitelist_col,
                 ]
                 .spacing(10),
             ),
@@ -2243,6 +2805,7 @@ mod tests {
             daemon_connected: false,
             status_banner: String::new(),
             blacklist_input: "  mpv  ".to_string(),
+            whitelist_input: "  steam_app_1  ".to_string(),
             open_window_classes: vec![],
             dirty_unsaved: false,
             focus_rx: Arc::new(Mutex::new(rx)),
@@ -2251,6 +2814,17 @@ mod tests {
         let _ = app.update(Message::IntensityChanged(1.65));
         assert!((app.config.snow.intensity - 1.65).abs() < 1e-4);
         assert!(app.dirty_unsaved);
+
+        let _ = app.update(Message::SceneSelected(SceneMode::Rain));
+        assert_eq!(app.config.scene.primary, SceneMode::Rain);
+        assert!(app.config.scene.has_rain());
+
+        let _ = app.update(Message::MixToggled(true));
+        assert!(app.config.scene.has_snow());
+        assert!(app.config.scene.has_rain());
+
+        let _ = app.update(Message::AddWhitelistEntry);
+        assert_eq!(app.config.performance.fullscreen_whitelist, vec!["steam_app_1"]);
 
         let _ = app.update(Message::OpacityChanged(0.55));
         assert!((app.config.snow.opacity - 0.55).abs() < 1e-4);

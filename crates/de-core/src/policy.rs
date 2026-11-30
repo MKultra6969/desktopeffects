@@ -28,10 +28,11 @@ pub struct EffectiveExecutionPolicy {
     pub effective_preset: PresetKind,
 }
 
-/// Stateful controller tracking user pause, fullscreen triggers, and AC/battery preset switching.
+/// Stateful controller tracking user pause, screen lock, fullscreen triggers, and AC/battery preset switching.
 #[derive(Debug, Default)]
 pub struct RuntimePolicyController {
     user_paused: bool,
+    screen_locked: bool,
     on_battery: bool,
     saved_ac_preset: Option<PresetKind>,
     last_fullscreen_app: Option<String>,
@@ -53,6 +54,14 @@ impl RuntimePolicyController {
 
     pub fn is_user_paused(&self) -> bool {
         self.user_paused
+    }
+
+    pub fn set_screen_locked(&mut self, locked: bool) {
+        self.screen_locked = locked;
+    }
+
+    pub fn is_screen_locked(&self) -> bool {
+        self.screen_locked
     }
 
     pub fn is_on_battery(&self) -> bool {
@@ -107,8 +116,10 @@ impl RuntimePolicyController {
             (_, FullscreenAction::Ignore) | (None, _) => (false, None, None),
         };
 
+        let lock_paused = self.screen_locked && config.performance.pause_on_screen_lock;
+
         EffectiveExecutionPolicy {
-            paused: self.user_paused || fs_paused,
+            paused: self.user_paused || lock_paused || fs_paused,
             fullscreen_paused_by: paused_by,
             fullscreen_fps_cap_override: fs_fps_override,
             effective_preset: config.active_preset,
@@ -142,7 +153,13 @@ pub fn find_fullscreen_trigger(
 
     windows
         .iter()
-        .filter(|w| !w.is_minimized && !w.is_desktop_or_panel && w.width > 0 && w.height > 0)
+        .filter(|w| {
+            !w.is_minimized
+                && !w.is_on_other_desktop
+                && !w.is_desktop_or_panel
+                && w.width > 0
+                && w.height > 0
+        })
         .filter(|w| !is_own_overlay_class(&w.app_class))
         .filter(|w| !matches_rule_list(&w.app_class, &perf.fullscreen_blacklist))
         .filter(|w| w.is_fullscreen || matches_rule_list(&w.app_class, &perf.fullscreen_whitelist))
@@ -154,7 +171,7 @@ pub fn find_fullscreen_trigger(
 pub fn topmost_window_at(windows: &[WindowRect], x: i32, y: i32) -> Option<&WindowRect> {
     windows
         .iter()
-        .filter(|w| !w.is_minimized && !is_own_overlay_class(&w.app_class))
+        .filter(|w| !w.is_minimized && !w.is_on_other_desktop && !is_own_overlay_class(&w.app_class))
         .filter(|w| {
             x >= w.x
                 && y >= w.y
@@ -167,7 +184,7 @@ pub fn topmost_window_at(windows: &[WindowRect], x: i32, y: i32) -> Option<&Wind
 /// Computes horizontal visible segments `[x_start, x_end)` of a window's top edge
 /// after subtracting all higher-Z-order occluding windows.
 pub fn visible_top_edge_segments(windows: &[WindowRect], target: &WindowRect) -> Vec<(i32, i32)> {
-    if target.is_minimized || target.width == 0 || target.height == 0 {
+    if target.is_minimized || target.is_on_other_desktop || target.width == 0 || target.height == 0 {
         return Vec::new();
     }
 
@@ -179,6 +196,7 @@ pub fn visible_top_edge_segments(windows: &[WindowRect], target: &WindowRect) ->
     for other in windows {
         if other.id == target.id
             || other.is_minimized
+            || other.is_on_other_desktop
             || other.z_order <= target.z_order
             || is_own_overlay_class(&other.app_class)
             || other.width == 0
