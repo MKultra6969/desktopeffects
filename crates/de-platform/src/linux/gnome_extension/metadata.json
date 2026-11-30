@@ -1,0 +1,7 @@
+{
+  "uuid": "desktopeffects@desktopeffects.org",
+  "name": "DesktopEffects Bridge",
+  "description": "Manages desktopeffects click-through overlay positioning, window occlusion tracking, and fallback panel controls on GNOME Wayland.",
+  "shell-version": ["45", "46", "47", "48", "49", "50"],
+  "version": 1
+}

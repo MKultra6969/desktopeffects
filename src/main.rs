@@ -1,0 +1,623 @@
+//! Entry point for `desktopeffects`: dispatches either the background overlay daemon
+//! or the on-demand `--settings` `iced` configuration window.
+
+mod ipc_server;
+
+use std::collections::HashMap;
+use std::fs;
+use std::process::Command;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock, mpsc};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::{Context, Result};
+use de_core::config::Config;
+use de_core::ipc::{IpcRequest, IpcResponse, ipc_endpoint_path};
+use de_core::policy::{
+    BatteryTransition, RuntimePolicyController, visible_top_edge_segments,
+};
+use de_core::presets::PresetKind;
+use de_core::types::{RuntimeStatus, SessionBackend, WindowRect};
+use de_platform::{
+    OverlayBackend, OverlayEvent, OverlayTarget, TrayCommand, create_platform_overlay_backend,
+    notify_battery_saver,
+};
+use de_render::{
+    GpuContext, MonitorRenderWorker, SharedSceneState, SurfaceCommand, SurfaceHandles,
+};
+use de_scene_snow::SnowMonitorScene;
+use ipc_server::{IncomingIpcRequest, IpcServerHandle};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CliArgs {
+    settings: bool,
+    debug: bool,
+    backend_override: Option<SessionBackend>,
+    preset_override: Option<PresetKind>,
+}
+
+fn parse_preset_name(s: &str) -> Result<PresetKind> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "pentium" => Ok(PresetKind::Pentium),
+        "low" => Ok(PresetKind::Low),
+        "mid" => Ok(PresetKind::Mid),
+        "high" => Ok(PresetKind::High),
+        "supermegaultra" | "ultra" => Ok(PresetKind::SuperMegaUltra),
+        other => anyhow::bail!("unknown preset '{other}'"),
+    }
+}
+
+fn parse_args<I>(args: I) -> Result<CliArgs>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut parsed = CliArgs {
+        settings: false,
+        debug: false,
+        backend_override: None,
+        preset_override: None,
+    };
+
+    for arg in args {
+        if arg == "--settings" {
+            parsed.settings = true;
+        } else if arg == "--debug" {
+            parsed.debug = true;
+        } else if let Some(value) = arg.strip_prefix("--backend=") {
+            let backend = SessionBackend::from_str(value)
+                .map_err(anyhow::Error::msg)
+                .context("invalid --backend value")?;
+            parsed.backend_override = Some(backend);
+        } else if let Some(value) = arg.strip_prefix("--preset=") {
+            parsed.preset_override = Some(parse_preset_name(value)?);
+        } else if arg == "--help" || arg == "-h" {
+            println!(
+                "desktopeffects\n\nUSAGE:\n  desktopeffects [OPTIONS]\n\nOPTIONS:\n  --settings            Launch the native settings window\n  --backend=<BACKEND>   Force backend (auto|x11|kde-wayland|gnome-wayland|windows)\n  --preset=<PRESET>     Override graphics preset (pentium|low|mid|high|supermegaultra)\n  --debug               Enable verbose debug logging and translucent border\n  -h, --help            Print help"
+            );
+            std::process::exit(0);
+        } else {
+            anyhow::bail!("unknown argument '{arg}' (try --help)");
+        }
+    }
+
+    Ok(parsed)
+}
+
+fn init_tracing(debug: bool) {
+    let default_level = if debug { "debug" } else { "info" };
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
+fn effective_fps_cap(config: &Config, monitor_name: &str, fs_override: Option<u32>) -> u32 {
+    let base = if let Some(ov) = config.monitors.get(monitor_name)
+        && let Some(cap) = ov.fps_cap_override
+    {
+        cap
+    } else if config.performance.fps_cap > 0 {
+        config.performance.fps_cap
+    } else {
+        config.quality.target_max_fps
+    };
+
+    match (base, fs_override) {
+        (0, Some(ovr)) => ovr,
+        (b, Some(ovr)) => b.min(ovr),
+        (b, None) => b,
+    }
+}
+
+fn attach_overlay_worker(
+    gpu: &mut GpuContext,
+    config: &Config,
+    target: OverlayTarget,
+    debug_visual: bool,
+    fs_override: Option<u32>,
+    shared_state: &Arc<RwLock<SharedSceneState>>,
+    workers: &mut HashMap<u64, MonitorRenderWorker>,
+) {
+    let monitor_id = target.monitor.id;
+    let enabled = config.is_monitor_enabled(&target.monitor.name);
+    let fps_cap = effective_fps_cap(config, &target.monitor.name, fs_override);
+    let handles = SurfaceHandles {
+        display_handle: target.display_handle,
+        window_handle: target.window_handle,
+    };
+
+    // SAFETY: `workers` are always stopped and dropped before `backend` drops or acknowledges
+    // `SurfaceRemoved`, keeping native display/window handles alive for the surface lifetime.
+    match unsafe { gpu.create_monitor_surface(target.monitor, handles, debug_visual) } {
+        Ok(mut surface) => {
+            let scene = SnowMonitorScene::new(surface.device(), surface.surface_format());
+            surface.attach_scene(Box::new(scene));
+            let worker = MonitorRenderWorker::spawn(surface, fps_cap, Arc::clone(shared_state));
+            if !enabled {
+                tracing::info!(monitor = %worker.monitor_name(), "Monitor disabled in config; pausing overlay output");
+                worker.send(SurfaceCommand::SetMonitorEnabled(false));
+            }
+            workers.insert(monitor_id, worker);
+        }
+        Err(err) => {
+            tracing::error!(monitor_id, ?err, "Failed to initialize overlay wgpu surface");
+        }
+    }
+}
+
+fn broadcast_fps_caps(
+    workers: &HashMap<u64, MonitorRenderWorker>,
+    config: &Config,
+    fs_override: Option<u32>,
+) {
+    for worker in workers.values() {
+        let enabled = config.is_monitor_enabled(worker.monitor_name());
+        worker.send(SurfaceCommand::SetMonitorEnabled(enabled));
+        let cap = effective_fps_cap(config, worker.monitor_name(), fs_override);
+        worker.send(SurfaceCommand::SetFpsCap(cap));
+    }
+}
+
+fn spawn_settings_process() {
+    match std::env::current_exe() {
+        Ok(exe) => {
+            if let Err(err) = Command::new(exe).arg("--settings").spawn() {
+                tracing::error!(?err, "Failed to launch desktopeffects --settings");
+            }
+        }
+        Err(err) => {
+            tracing::error!(?err, "Could not resolve current_exe for --settings");
+        }
+    }
+}
+
+fn read_config_mtime() -> Option<SystemTime> {
+    let path = Config::default_config_path().ok()?;
+    fs::metadata(path).ok()?.modified().ok()
+}
+
+fn build_runtime_status(
+    backend: &dyn OverlayBackend,
+    policy: &RuntimePolicyController,
+    config: &Config,
+    workers: &HashMap<u64, MonitorRenderWorker>,
+    paused: bool,
+    fullscreen_paused_by: &Option<String>,
+) -> RuntimeStatus {
+    let mut per_monitor_fps: Vec<(String, f32)> = workers
+        .values()
+        .map(|w| (w.monitor_name().to_string(), w.current_fps()))
+        .collect();
+    per_monitor_fps.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let average_fps = if per_monitor_fps.is_empty() {
+        0.0
+    } else {
+        per_monitor_fps.iter().map(|(_, f)| *f).sum::<f32>() / per_monitor_fps.len() as f32
+    };
+
+    let mut active_monitors: Vec<_> = workers.values().map(|w| w.monitor_info().clone()).collect();
+    active_monitors.sort_by(|a, b| a.name.cmp(&b.name));
+
+    RuntimeStatus {
+        backend: backend.backend_kind(),
+        paused,
+        on_battery: policy.is_on_battery(),
+        effective_preset: config.active_preset,
+        average_fps,
+        per_monitor_fps,
+        active_monitors,
+        gnome_extension_status: backend.gnome_extension_status(),
+        fullscreen_paused_by: fullscreen_paused_by.clone(),
+    }
+}
+
+fn log_occlusion_debug(windows: &[WindowRect]) {
+    let visible: Vec<&WindowRect> = windows
+        .iter()
+        .filter(|w| !w.is_minimized && !w.is_desktop_or_panel && w.width > 0 && w.height > 0)
+        .collect();
+    tracing::debug!(
+        total_windows = windows.len(),
+        visible_app_windows = visible.len(),
+        "Window stacking update"
+    );
+    for w in visible.iter().rev().take(4) {
+        let segs = visible_top_edge_segments(windows, w);
+        tracing::debug!(
+            id = w.id,
+            z = w.z_order,
+            class = %w.app_class,
+            rect = ?(w.x, w.y, w.width, w.height),
+            fullscreen = w.is_fullscreen,
+            visible_top_segments = ?segs,
+            "Tracked window occlusion state"
+        );
+    }
+}
+
+fn run_daemon(cli: CliArgs) -> Result<()> {
+    let mut config = Config::load_or_default().context("failed to load configuration")?;
+    if let Some(preset) = cli.preset_override {
+        config.apply_preset(preset);
+    }
+    let mut last_config_mtime = read_config_mtime();
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown))
+        .context("failed to register SIGINT handler")?;
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&shutdown))
+        .context("failed to register SIGTERM handler")?;
+
+    let (ipc_tx, ipc_rx) = mpsc::channel::<IncomingIpcRequest>();
+    let _ipc_server = IpcServerHandle::start(ipc_tx)
+        .context("failed to bind local IPC socket")?;
+
+    let mut backend: Box<dyn OverlayBackend> =
+        create_platform_overlay_backend(cli.backend_override, config.active_preset)
+            .context("failed to initialize platform overlay backend")?;
+
+    tracing::info!(
+        backend = backend.backend_kind().display_name(),
+        gnome_extension = ?backend.gnome_extension_status(),
+        preset = config.active_preset.label(),
+        ipc_endpoint = %ipc_endpoint_path(),
+        "Starting desktopeffects GPU snow overlay daemon"
+    );
+
+    let shared_state = Arc::new(RwLock::new(SharedSceneState {
+        config: config.clone(),
+        windows: Arc::new(Vec::new()),
+        cursor: Default::default(),
+        debug_visual: cli.debug,
+        revision: 1,
+    }));
+
+    let mut gpu = GpuContext::new();
+    let mut workers: HashMap<u64, MonitorRenderWorker> = HashMap::new();
+    for target in backend.overlay_targets() {
+        attach_overlay_worker(
+            &mut gpu,
+            &config,
+            target,
+            cli.debug,
+            None,
+            &shared_state,
+            &mut workers,
+        );
+    }
+
+    let mut policy = RuntimePolicyController::new();
+    let mut latest_windows: Vec<WindowRect> = Vec::new();
+    let mut applied_paused = false;
+    let mut applied_fs_override: Option<u32> = None;
+    let mut applied_fullscreen_by: Option<String> = None;
+    let mut last_cursor_log = Instant::now();
+    let mut last_hotreload_check = Instant::now();
+
+    while !shutdown.load(Ordering::Relaxed) {
+        let mut policy_dirty = false;
+        let mut caps_dirty = false;
+        let mut config_dirty = false;
+
+        match backend.pump_events() {
+            Ok(events) => {
+                for event in events {
+                    match event {
+                        OverlayEvent::SurfaceReady(target) => {
+                            attach_overlay_worker(
+                                &mut gpu,
+                                &config,
+                                target,
+                                cli.debug,
+                                applied_fs_override,
+                                &shared_state,
+                                &mut workers,
+                            );
+                        }
+                        OverlayEvent::SurfaceResized {
+                            monitor_id,
+                            width,
+                            height,
+                            scale_factor,
+                        } => {
+                            tracing::debug!(monitor_id, width, height, scale_factor, "Overlay resized");
+                            if let Some(worker) = workers.get(&monitor_id) {
+                                worker.send(SurfaceCommand::Resize { width, height });
+                            }
+                        }
+                        OverlayEvent::SurfaceRemoved { monitor_id } => {
+                            tracing::info!(monitor_id, "Monitor overlay removed");
+                            if let Some(mut worker) = workers.remove(&monitor_id) {
+                                worker.stop_and_join();
+                            }
+                            backend.ack_surface_destroyed(monitor_id);
+                        }
+                        OverlayEvent::WindowsUpdated(windows) => {
+                            if windows != latest_windows {
+                                if cli.debug {
+                                    log_occlusion_debug(&windows);
+                                }
+                                latest_windows = windows;
+                                if let Ok(mut guard) = shared_state.write() {
+                                    guard.windows = Arc::new(latest_windows.clone());
+                                    guard.revision = guard.revision.wrapping_add(1);
+                                }
+                                policy_dirty = true;
+                            }
+                        }
+                        OverlayEvent::CursorUpdated(cursor) => {
+                            if let Ok(mut guard) = shared_state.write() {
+                                guard.cursor = cursor;
+                            }
+                            if cli.debug && last_cursor_log.elapsed() >= Duration::from_secs(1) {
+                                tracing::debug!(
+                                    x = format_args!("{:.1}", cursor.x),
+                                    y = format_args!("{:.1}", cursor.y),
+                                    vx = format_args!("{:.1}", cursor.vx),
+                                    vy = format_args!("{:.1}", cursor.vy),
+                                    "Cursor state"
+                                );
+                                last_cursor_log = Instant::now();
+                            }
+                        }
+                        OverlayEvent::BatteryChanged(on_battery) => {
+                            match policy.handle_battery_change(on_battery, &mut config) {
+                                BatteryTransition::SwitchedToBattery {
+                                    preset,
+                                    should_notify,
+                                } => {
+                                    tracing::info!(preset = preset.label(), "Battery saver activated");
+                                    if should_notify {
+                                        notify_battery_saver(preset);
+                                    }
+                                    backend.sync_tray_state(applied_paused, config.active_preset);
+                                    config_dirty = true;
+                                    caps_dirty = true;
+                                }
+                                BatteryTransition::RestoredAc { preset } => {
+                                    tracing::info!(preset = preset.label(), "AC power restored; preset restored");
+                                    backend.sync_tray_state(applied_paused, config.active_preset);
+                                    config_dirty = true;
+                                    caps_dirty = true;
+                                }
+                                BatteryTransition::None => {}
+                            }
+                        }
+                        OverlayEvent::TrayCommand(cmd) => match cmd {
+                            TrayCommand::TogglePaused => {
+                                policy.toggle_user_paused();
+                                policy_dirty = true;
+                            }
+                            TrayCommand::SetPaused(p) => {
+                                policy.set_user_paused(p);
+                                policy_dirty = true;
+                            }
+                            TrayCommand::SelectPreset(preset) => {
+                                tracing::info!(preset = preset.label(), "Preset selected from tray/panel");
+                                config.apply_preset(preset);
+                                backend.sync_tray_state(applied_paused, config.active_preset);
+                                config_dirty = true;
+                                caps_dirty = true;
+                            }
+                            TrayCommand::OpenSettings => {
+                                spawn_settings_process();
+                            }
+                            TrayCommand::ReloadConfig => match Config::load_or_default() {
+                                Ok(new_cfg) => {
+                                    tracing::info!(preset = new_cfg.active_preset.label(), "Reloaded config.toml");
+                                    config = new_cfg;
+                                    last_config_mtime = read_config_mtime();
+                                    backend.sync_tray_state(applied_paused, config.active_preset);
+                                    config_dirty = true;
+                                    policy_dirty = true;
+                                    caps_dirty = true;
+                                }
+                                Err(err) => {
+                                    tracing::error!(?err, "Failed to reload configuration");
+                                }
+                            },
+                            TrayCommand::Quit => {
+                                tracing::info!("Quit requested from tray/panel");
+                                shutdown.store(true, Ordering::Relaxed);
+                            }
+                        },
+                        OverlayEvent::GnomeStatusChanged(status) => {
+                            tracing::info!(?status, "GNOME extension status updated");
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::error!(?err, "Platform event pump failed; shutting down");
+                break;
+            }
+        }
+
+        // Drain incoming live IPC requests from `desktopeffects --settings`
+        while let Ok(IncomingIpcRequest { request, reply_tx }) = ipc_rx.try_recv() {
+            let reply = match request {
+                IpcRequest::Ping => IpcResponse::Pong,
+                IpcRequest::GetState => {
+                    let status = build_runtime_status(
+                        backend.as_ref(),
+                        &policy,
+                        &config,
+                        &workers,
+                        applied_paused,
+                        &applied_fullscreen_by,
+                    );
+                    IpcResponse::State {
+                        config: Box::new(config.clone()),
+                        status: Box::new(status),
+                    }
+                }
+                IpcRequest::UpdateConfig {
+                    config: mut new_cfg,
+                    persist,
+                } => {
+                    new_cfg.validate();
+                    config = *new_cfg;
+                    if persist {
+                        match config.save() {
+                            Ok(_) => {
+                                last_config_mtime = read_config_mtime();
+                            }
+                            Err(err) => {
+                                let _ = reply_tx.send(IpcResponse::Error(format!(
+                                    "failed to save config: {err}"
+                                )));
+                                continue;
+                            }
+                        }
+                    }
+                    backend.sync_tray_state(applied_paused, config.active_preset);
+                    config_dirty = true;
+                    policy_dirty = true;
+                    caps_dirty = true;
+                    IpcResponse::Ok
+                }
+                IpcRequest::SetPreset(preset) => {
+                    config.apply_preset(preset);
+                    if let Err(err) = config.save() {
+                        IpcResponse::Error(format!("failed to save config: {err}"))
+                    } else {
+                        last_config_mtime = read_config_mtime();
+                        backend.sync_tray_state(applied_paused, config.active_preset);
+                        config_dirty = true;
+                        caps_dirty = true;
+                        IpcResponse::Ok
+                    }
+                }
+                IpcRequest::SetPaused(p) => {
+                    policy.set_user_paused(p);
+                    policy_dirty = true;
+                    IpcResponse::Ok
+                }
+                IpcRequest::TogglePaused => {
+                    policy.toggle_user_paused();
+                    policy_dirty = true;
+                    IpcResponse::Ok
+                }
+                IpcRequest::ReloadConfig => match Config::load_or_default() {
+                    Ok(new_cfg) => {
+                        config = new_cfg;
+                        last_config_mtime = read_config_mtime();
+                        backend.sync_tray_state(applied_paused, config.active_preset);
+                        config_dirty = true;
+                        policy_dirty = true;
+                        caps_dirty = true;
+                        IpcResponse::Ok
+                    }
+                    Err(err) => IpcResponse::Error(format!("reload failed: {err}")),
+                },
+                IpcRequest::GetOpenWindows => IpcResponse::OpenWindows(latest_windows.clone()),
+                IpcRequest::FocusSettingsWindow => {
+                    spawn_settings_process();
+                    IpcResponse::Ok
+                }
+                IpcRequest::Shutdown => {
+                    shutdown.store(true, Ordering::Relaxed);
+                    IpcResponse::Ok
+                }
+            };
+            let _ = reply_tx.send(reply);
+        }
+
+        // Hot-reload config.toml if modified externally by user
+        if last_hotreload_check.elapsed() >= Duration::from_secs(1) {
+            last_hotreload_check = Instant::now();
+            if let Some(mtime) = read_config_mtime()
+                && last_config_mtime != Some(mtime)
+            {
+                last_config_mtime = Some(mtime);
+                if let Ok(new_cfg) = Config::load_or_default() {
+                    tracing::info!(
+                        preset = new_cfg.active_preset.label(),
+                        "Detected external config.toml edit; hot-reloaded"
+                    );
+                    config = new_cfg;
+                    backend.sync_tray_state(applied_paused, config.active_preset);
+                    config_dirty = true;
+                    policy_dirty = true;
+                    caps_dirty = true;
+                }
+            }
+        }
+
+        if config_dirty && let Ok(mut guard) = shared_state.write() {
+            guard.config = config.clone();
+            guard.revision = guard.revision.wrapping_add(1);
+        }
+
+        if policy_dirty {
+            let eff = policy.evaluate(&latest_windows, &config);
+            if eff.fullscreen_paused_by != applied_fullscreen_by {
+                match &eff.fullscreen_paused_by {
+                    Some(app) => tracing::info!(app = %app, action = ?config.performance.fullscreen_action, "Fullscreen rule triggered"),
+                    None => tracing::info!("Fullscreen trigger cleared"),
+                }
+                applied_fullscreen_by = eff.fullscreen_paused_by;
+            }
+            if eff.paused != applied_paused {
+                applied_paused = eff.paused;
+                for worker in workers.values() {
+                    worker.send(SurfaceCommand::SetPaused(applied_paused));
+                }
+                backend.sync_tray_state(applied_paused, config.active_preset);
+            }
+            if eff.fullscreen_fps_cap_override != applied_fs_override {
+                applied_fs_override = eff.fullscreen_fps_cap_override;
+                caps_dirty = true;
+            }
+        }
+
+        if caps_dirty {
+            broadcast_fps_caps(&workers, &config, applied_fs_override);
+        }
+
+        thread::sleep(Duration::from_millis(16));
+    }
+
+    tracing::info!("Shutting down overlay workers and platform surfaces");
+    for (_, mut worker) in workers.drain() {
+        worker.stop_and_join();
+    }
+    drop(backend);
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let cli = parse_args(std::env::args().skip(1))?;
+    init_tracing(cli.debug);
+
+    if cli.settings {
+        return de_ui::run_settings_ui();
+    }
+
+    run_daemon(cli)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cli_flags() {
+        let args = parse_args([
+            "--debug".to_string(),
+            "--backend=kde-wayland".to_string(),
+            "--preset=high".to_string(),
+        ])
+        .unwrap();
+        assert!(!args.settings);
+        assert!(args.debug);
+        assert_eq!(args.backend_override, Some(SessionBackend::KdeWayland));
+        assert_eq!(args.preset_override, Some(PresetKind::High));
+
+        let settings = parse_args(["--settings".to_string()]).unwrap();
+        assert!(settings.settings);
+    }
+}

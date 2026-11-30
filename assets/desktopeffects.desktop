@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=DesktopEffects
+GenericName=GPU Desktop Snow Overlay
+Comment=GPU-accelerated seasonal desktop snow overlay for Linux and Windows
+Exec=desktopeffects
+Icon=desktopeffects
+Terminal=false
+Categories=Utility;Amusement;
+StartupNotify=false
+Keywords=snow;desktop;effects;overlay;winter;

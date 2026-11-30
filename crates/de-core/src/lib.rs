@@ -1,0 +1,23 @@
+//! Core data models, configuration, graphics presets, math utilities, and local IPC protocol.
+
+pub mod config;
+pub mod icon;
+pub mod ipc;
+pub mod math;
+pub mod policy;
+pub mod presets;
+pub mod types;
+
+pub use config::{
+    AtmosphereConfig, Config, ConfigError, FullscreenAction, MonitorOverride, PerformanceConfig,
+    SnowConfig,
+};
+pub use ipc::{IpcError, IpcRequest, IpcResponse, ipc_endpoint_path};
+pub use policy::{
+    BatteryTransition, EffectiveExecutionPolicy, RuntimePolicyController, find_fullscreen_trigger,
+    is_own_overlay_class, topmost_window_at, update_cursor_velocity, visible_top_edge_segments,
+};
+pub use presets::{DriftSmoothing, PresetKind, PresetTable, SnowQualitySettings};
+pub use types::{
+    CursorState, GnomeExtensionStatus, MonitorInfo, RuntimeStatus, SessionBackend, WindowRect,
+};

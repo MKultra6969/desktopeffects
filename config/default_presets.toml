@@ -1,0 +1,77 @@
+# Default graphics and simulation presets for desktopeffects.
+# Matches the resource targets in docs/ARCHITECTURE_PLAN.md (Section 7).
+
+[presets.Pentium]
+target_max_fps = 30
+max_particles_per_monitor = 1500
+grid_cell_size_px = 8
+depth_layers = 1
+wind_turbulence_octaves = 0
+wind_gusts_enabled = false
+icicles_enabled = false
+icicles_detail_level = 0
+frost_enabled = false
+frost_detail_level = 0
+fog_blizzard_level = 0
+time_of_day_tint_enabled = false
+drift_smoothing = "Nearest"
+
+[presets.Low]
+target_max_fps = 60
+max_particles_per_monitor = 5000
+grid_cell_size_px = 4
+depth_layers = 2
+wind_turbulence_octaves = 1
+wind_gusts_enabled = false
+icicles_enabled = false
+icicles_detail_level = 0
+frost_enabled = true
+frost_detail_level = 1
+fog_blizzard_level = 0
+time_of_day_tint_enabled = false
+drift_smoothing = "Bilinear"
+
+[presets.Mid]
+target_max_fps = 60
+max_particles_per_monitor = 15000
+grid_cell_size_px = 3
+depth_layers = 3
+wind_turbulence_octaves = 2
+wind_gusts_enabled = true
+icicles_enabled = true
+icicles_detail_level = 1
+frost_enabled = true
+frost_detail_level = 2
+fog_blizzard_level = 1
+time_of_day_tint_enabled = false
+drift_smoothing = "SmoothSdf"
+
+[presets.High]
+target_max_fps = 144
+max_particles_per_monitor = 45000
+grid_cell_size_px = 2
+depth_layers = 4
+wind_turbulence_octaves = 3
+wind_gusts_enabled = true
+icicles_enabled = true
+icicles_detail_level = 2
+frost_enabled = true
+frost_detail_level = 2
+fog_blizzard_level = 2
+time_of_day_tint_enabled = true
+drift_smoothing = "SmoothSpecular"
+
+[presets.SUPERMEGAULTRA]
+target_max_fps = 0
+max_particles_per_monitor = 150000
+grid_cell_size_px = 1
+depth_layers = 5
+wind_turbulence_octaves = 4
+wind_gusts_enabled = true
+icicles_enabled = true
+icicles_detail_level = 3
+frost_enabled = true
+frost_detail_level = 3
+fog_blizzard_level = 3
+time_of_day_tint_enabled = true
+drift_smoothing = "SubpixelRim"

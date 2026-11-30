@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/de-core",
+    "crates/de-platform",
+    "crates/de-render",
+    "crates/de-scene-snow",
+    "crates/de-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+directories = "6"
+futures-util = "0.3"
+glam = "0.30"
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "x11", "wayland", "tokio", "crisp", "linux-theme-detection"] }
+ksni = "0.3"
+libc = "0.2"
+notify-rust = "4"
+pollster = "0.4"
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.4"
+smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "net"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl"] }
+x11rb = { version = "0.14", features = ["dl-libxcb", "xfixes", "randr", "xinput", "render", "composite", "shape"] }
+zbus = { version = "6", default-features = false, features = ["tokio", "service"] }
+
+de-core = { path = "crates/de-core" }
+de-platform = { path = "crates/de-platform" }
+de-render = { path = "crates/de-render" }
+de-scene-snow = { path = "crates/de-scene-snow" }
+de-ui = { path = "crates/de-ui" }
+
+[package]
+name = "desktopeffects"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+de-core.workspace = true
+de-platform.workspace = true
+de-render.workspace = true
+de-scene-snow.workspace = true
+de-ui.workspace = true
+signal-hook.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,26 @@
+pkgname=desktopeffects
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="GPU-accelerated click-through desktop snow and winter overlay for X11 and Wayland"
+arch=('x86_64' 'aarch64')
+url="https://github.com/desktopeffects/desktopeffects"
+license=('MIT' 'Apache-2.0')
+depends=('vulkan-icd-loader' 'libxkbcommon')
+makedepends=('cargo')
+optdepends=(
+  'gnome-shell: GNOME Wayland overlay positioning and occlusion extension support'
+  'libxcb: X11 overlay backend'
+)
+source=()
+
+build() {
+  cd "$startdir/.."
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+  cargo build --release --locked
+}
+
+package() {
+  cd "$startdir/.."
+  DESTDIR="$pkgdir" PREFIX=/usr bash packaging/install-linux.sh
+  install -Dm644 config/default_presets.toml "$pkgdir/usr/share/doc/$pkgname/default_presets.toml"
+}

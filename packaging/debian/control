@@ -1,0 +1,16 @@
+Source: desktopeffects
+Section: utils
+Priority: optional
+Maintainer: DesktopEffects Maintainers <maintainers@desktopeffects.org>
+Build-Depends: debhelper-compat (= 13), cargo, rustc
+Standards-Version: 4.6.2
+Homepage: https://github.com/desktopeffects/desktopeffects
+
+Package: desktopeffects
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}, libvulkan1, libxkbcommon0
+Recommends: gnome-shell
+Description: GPU-accelerated click-through desktop snow overlay
+ desktopeffects draws real-time Vulkan/WGPU snowfall, window-top accumulation,
+ icicles, and frost directly on multi-monitor desktops across X11, KDE Plasma
+ Wayland, and GNOME Wayland.

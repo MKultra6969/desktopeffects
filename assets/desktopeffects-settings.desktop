@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=DesktopEffects Settings
+GenericName=DesktopEffects Configuration
+Comment=Configure snow density, physics, quality presets, and per-monitor settings
+Exec=desktopeffects --settings
+Icon=desktopeffects
+Terminal=false
+Categories=Settings;DesktopSettings;
+StartupNotify=true
+Keywords=snow;desktop;effects;settings;preferences;

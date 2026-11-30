@@ -1,0 +1,13 @@
+[package]
+name = "de-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+de-core.workspace = true
+pollster.workspace = true
+raw-window-handle.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+wgpu.workspace = true

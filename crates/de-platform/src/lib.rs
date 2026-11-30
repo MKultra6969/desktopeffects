@@ -1,0 +1,145 @@
+//! Platform abstraction layer for desktop overlays, window tracking, cursor tracking,
+//! power status, system tray, and desktop notifications.
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+pub mod windows;
+
+use de_core::presets::PresetKind;
+use de_core::types::{CursorState, GnomeExtensionStatus, MonitorInfo, SessionBackend, WindowRect};
+use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
+use thiserror::Error;
+
+/// Errors returned by platform backends.
+#[derive(Debug, Error)]
+pub enum PlatformError {
+    #[error("unsupported desktop session: {0}")]
+    UnsupportedSession(String),
+    #[error("platform initialization failed: {0}")]
+    InitFailed(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Snapshot of desktop state provided by a platform backend.
+#[derive(Debug, Clone, Default)]
+pub struct DesktopSnapshot {
+    pub monitors: Vec<MonitorInfo>,
+    pub windows: Vec<WindowRect>,
+    pub cursor: CursorState,
+    pub on_battery: bool,
+    pub gnome_extension_status: GnomeExtensionStatus,
+}
+
+/// Native window + display handle pair for a single monitor's transparent overlay.
+#[derive(Debug, Clone)]
+pub struct OverlayTarget {
+    pub monitor: MonitorInfo,
+    pub display_handle: RawDisplayHandle,
+    pub window_handle: RawWindowHandle,
+}
+
+/// User action triggered from the system tray or GNOME Shell fallback panel button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayCommand {
+    TogglePaused,
+    SetPaused(bool),
+    SelectPreset(PresetKind),
+    OpenSettings,
+    ReloadConfig,
+    Quit,
+}
+
+/// Lifecycle and desktop-tracking events emitted by an active overlay backend.
+#[derive(Debug, Clone)]
+pub enum OverlayEvent {
+    /// A new monitor overlay surface was created and configured.
+    SurfaceReady(OverlayTarget),
+    /// An existing monitor overlay changed physical dimensions or scale.
+    SurfaceResized {
+        monitor_id: u64,
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+    },
+    /// A monitor overlay is closing; caller must drop its `wgpu::Surface` then call `ack_surface_destroyed`.
+    SurfaceRemoved { monitor_id: u64 },
+    /// Updated stacking-ordered window geometry and states.
+    WindowsUpdated(Vec<WindowRect>),
+    /// Updated global cursor position and velocity.
+    CursorUpdated(CursorState),
+    /// System AC/battery status changed (`true` = running on battery).
+    BatteryChanged(bool),
+    /// User clicked an item in the tray or GNOME panel indicator.
+    TrayCommand(TrayCommand),
+    /// GNOME Shell extension state updated.
+    GnomeStatusChanged(GnomeExtensionStatus),
+}
+
+/// Contract implemented by OS-specific transparent overlay backends.
+pub trait OverlayBackend {
+    fn backend_kind(&self) -> SessionBackend;
+
+    fn gnome_extension_status(&self) -> GnomeExtensionStatus {
+        GnomeExtensionStatus::NotApplicable
+    }
+
+    /// Returns all currently ready per-monitor overlay targets.
+    fn overlay_targets(&self) -> Vec<OverlayTarget>;
+
+    /// Pumps pending compositor/display-server events without blocking rendering.
+    fn pump_events(&mut self) -> Result<Vec<OverlayEvent>, PlatformError>;
+
+    /// Updates tray/panel menu state (pause checkmark and active preset radio item).
+    fn sync_tray_state(&self, _paused: bool, _preset: PresetKind) {}
+
+    /// Releases the retired native window/surface once its `wgpu::Surface` has been dropped.
+    fn ack_surface_destroyed(&mut self, monitor_id: u64);
+}
+
+/// Legacy/Milestone 2 window & cursor tracker trait contract.
+pub trait PlatformBackend {
+    fn backend_kind(&self) -> SessionBackend;
+    fn poll_snapshot(&mut self) -> Result<DesktopSnapshot, PlatformError>;
+}
+
+/// Sends a non-fatal desktop notification when Battery Saver lowers the graphics preset.
+pub fn notify_battery_saver(preset: PresetKind) {
+    let body = format!(
+        "Питание от батареи: качество снега автоматически снижено до пресета {}.",
+        preset.label()
+    );
+    if let Err(err) = notify_rust::Notification::new()
+        .summary("DesktopEffects: Режим экономии батареи")
+        .body(&body)
+        .appname("desktopeffects")
+        .show()
+    {
+        tracing::warn!(?err, "Failed to display battery saver notification");
+    }
+}
+
+/// Instantiates the active OS overlay backend (`Linux` or `Windows`).
+pub fn create_platform_overlay_backend(
+    override_backend: Option<SessionBackend>,
+    initial_preset: PresetKind,
+) -> Result<Box<dyn OverlayBackend>, PlatformError> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::create_linux_overlay_backend(override_backend, initial_preset)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = override_backend;
+        Ok(Box::new(windows::WindowsOverlayBackend::connect(
+            initial_preset,
+        )?))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (override_backend, initial_preset);
+        Err(PlatformError::UnsupportedSession(
+            "current OS is not supported".to_string(),
+        ))
+    }
+}

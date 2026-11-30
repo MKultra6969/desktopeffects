@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=DesktopEffects
+Comment=Start the DesktopEffects GPU snow overlay automatically on login
+Exec=desktopeffects
+Icon=desktopeffects
+Terminal=false
+X-GNOME-Autostart-enabled=true
+X-KDE-autostart-after=panel
+OnlyShowIn=KDE;GNOME;XFCE;LXQt;MATE;Cinnamon;Hyprland;Sway;

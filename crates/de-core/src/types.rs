@@ -1,0 +1,144 @@
+//! Shared domain models for monitors, windows, cursor state, backends, and telemetry.
+
+use serde::{Deserialize, Serialize};
+use std::str::FromStr;
+use std::time::Duration;
+
+use crate::presets::PresetKind;
+
+/// Physical monitor descriptor reported by the platform backend.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    pub id: u64,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    /// Width in physical pixels.
+    pub width: u32,
+    /// Height in physical pixels.
+    pub height: u32,
+    /// DPI / fractional scale factor (must be > 0).
+    pub scale_factor: f32,
+    /// Refresh rate in Hz (e.g., 60.0, 144.0).
+    pub refresh_hz: f32,
+}
+
+impl MonitorInfo {
+    /// Width in logical pixels normalized by `scale_factor`.
+    pub fn logical_width(&self) -> f32 {
+        let scale = self.scale_factor.max(0.25);
+        self.width as f32 / scale
+    }
+
+    /// Height in logical pixels normalized by `scale_factor`.
+    pub fn logical_height(&self) -> f32 {
+        let scale = self.scale_factor.max(0.25);
+        self.height as f32 / scale
+    }
+
+    /// Target frame duration derived from `refresh_hz`, falling back to 60 Hz if invalid.
+    pub fn target_frame_time(&self) -> Duration {
+        let hz = if self.refresh_hz.is_finite() && self.refresh_hz >= 1.0 {
+            self.refresh_hz
+        } else {
+            60.0
+        };
+        Duration::from_secs_f64(1.0 / hz as f64)
+    }
+}
+
+/// Visible or tracked desktop window geometry and stacking order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowRect {
+    /// Stable platform window identifier (XID on X11, internalId/uuid on KWin/GNOME, HWND on Windows).
+    pub id: u64,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    /// Stacking order where `0` is bottommost and `max` is topmost.
+    pub z_order: u32,
+    pub is_minimized: bool,
+    pub is_fullscreen: bool,
+    /// Excludes desktop background / shell panels from fullscreen pause triggers.
+    pub is_desktop_or_panel: bool,
+    /// Window class / app identifier (`WM_CLASS`, `resourceClass`, `wm_class`) for rules.
+    pub app_class: String,
+}
+
+/// Global desktop cursor coordinates and velocity in logical pixels/sec.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CursorState {
+    pub x: f32,
+    pub y: f32,
+    /// Horizontal velocity in px/sec for snow impulse calculation.
+    pub vx: f32,
+    /// Vertical velocity in px/sec for snow impulse calculation.
+    pub vy: f32,
+}
+
+/// Active display/compositor backend.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionBackend {
+    #[default]
+    Auto,
+    X11,
+    KdeWayland,
+    GnomeWayland,
+    Windows,
+}
+
+impl SessionBackend {
+    /// Human-readable backend name for status cards and logs.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::X11 => "Linux X11",
+            Self::KdeWayland => "KDE Plasma (Wayland)",
+            Self::GnomeWayland => "GNOME (Wayland)",
+            Self::Windows => "Windows",
+        }
+    }
+}
+
+impl FromStr for SessionBackend {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "x11" => Ok(Self::X11),
+            "kde-wayland" | "kde_wayland" | "kde" => Ok(Self::KdeWayland),
+            "gnome-wayland" | "gnome_wayland" | "gnome" => Ok(Self::GnomeWayland),
+            "windows" | "win32" => Ok(Self::Windows),
+            other => Err(format!("unknown backend '{other}'")),
+        }
+    }
+}
+
+/// Installation/activation status of the bundled GNOME Shell extension.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GnomeExtensionStatus {
+    #[default]
+    NotApplicable,
+    Active,
+    NeedsRelogin,
+    NotInstalled,
+    Disabled,
+    Error(String),
+}
+
+/// Live daemon status snapshot returned to `--settings` UI over IPC.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeStatus {
+    pub backend: SessionBackend,
+    pub paused: bool,
+    pub on_battery: bool,
+    pub effective_preset: PresetKind,
+    pub average_fps: f32,
+    pub per_monitor_fps: Vec<(String, f32)>,
+    pub active_monitors: Vec<MonitorInfo>,
+    pub gnome_extension_status: GnomeExtensionStatus,
+    pub fullscreen_paused_by: Option<String>,
+}

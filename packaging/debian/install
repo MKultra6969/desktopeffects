@@ -1,0 +1,7 @@
+target/release/desktopeffects usr/bin/
+assets/desktopeffects.svg usr/share/icons/hicolor/scalable/apps/
+assets/desktopeffects.desktop usr/share/applications/
+assets/desktopeffects-settings.desktop usr/share/applications/
+assets/desktopeffects-autostart.desktop etc/xdg/autostart/
+crates/de-platform/src/linux/gnome_extension/metadata.json usr/share/gnome-shell/extensions/desktopeffects@desktopeffects.org/
+crates/de-platform/src/linux/gnome_extension/extension.js usr/share/gnome-shell/extensions/desktopeffects@desktopeffects.org/
