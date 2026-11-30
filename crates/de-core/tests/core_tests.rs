@@ -396,7 +396,9 @@ fn scene_rain_and_screen_lock_policy_work() {
     assert!(cfg.scene.has_rain());
 
     cfg.scene.mix_enabled = true;
-    cfg.scene.secondary = SceneMode::Snow;
+    cfg.scene.secondary = SceneMode::Rain;
+    cfg.validate();
+    assert_eq!(cfg.scene.secondary, SceneMode::Snow);
     assert!(cfg.scene.has_snow());
     assert!(cfg.scene.has_rain());
 

@@ -326,9 +326,10 @@ fn shade_icicle_cone(
     let dx = local_px_x - (center_x + lean_px);
 
     let ripple = 1.0 + 0.09 * sin(t * 15.0 + h_rip * 6.28318) + 0.05 * cos(t * 28.0 - h_jit * 6.28318);
-    let base_half_w = cell_w * mix(0.36, 0.62, h_wid);
+    let base_half_w = cell_w * mix(0.46, 0.68, h_wid);
+    let root_flare = smoothstep(0.18, 0.0, t) * cell_w * 0.28;
     let tip_round = mix(0.03, 0.08, h_wid);
-    let half_w = base_half_w * mix(1.0, tip_round, pow(t, 0.66)) * ripple;
+    let half_w = (base_half_w * mix(1.0, tip_round, pow(t, 0.66)) + root_flare) * ripple;
 
     let abs_dx = abs(dx);
     if (abs_dx > half_w) {

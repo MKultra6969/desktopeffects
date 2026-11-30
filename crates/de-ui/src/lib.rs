@@ -1463,17 +1463,17 @@ impl SettingsApp {
         let scene_rail = container(
             row![
                 segment_btn(
-                    "❄ Снег",
+                    "Снег",
                     !self.config.scene.mix_enabled && self.config.scene.primary == SceneMode::Snow,
                     Message::SceneSelected(SceneMode::Snow),
                 ),
                 segment_btn(
-                    "🌧 Дождь",
+                    "Дождь",
                     !self.config.scene.mix_enabled && self.config.scene.primary == SceneMode::Rain,
                     Message::SceneSelected(SceneMode::Rain),
                 ),
                 segment_btn(
-                    "❄ + 🌧 Микс (Снег и Дождь)",
+                    "Микс (Снег + Дождь)",
                     self.config.scene.mix_enabled,
                     Message::MixToggled(!self.config.scene.mix_enabled),
                 ),

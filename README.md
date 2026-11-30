@@ -79,3 +79,8 @@ cargo check --workspace
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+## TODO
+
+- [ ] Add English localization (`ENG` locale)
+- [ ] Rework settings UI/UX

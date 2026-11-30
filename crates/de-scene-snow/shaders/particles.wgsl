@@ -244,7 +244,7 @@ fn respawn_particle(p: ptr<function, Particle>, rng: ptr<function, u32>, allow_b
     let rs = rand01(rng);
     let rr = rand01(rng);
 
-    (*p).pos = vec2<f32>(rx * u.screen_size.x, -ry * 36.0 * u.scale_factor);
+    (*p).pos = vec2<f32>(mix(-16.0, u.screen_size.x + 16.0, rx), -ry * 36.0 * u.scale_factor);
     (*p).z_depth = rz;
     (*p).size = mix(0.55, 1.45, rs);
     (*p).rotation = rr * 6.2831853;

@@ -175,6 +175,11 @@ impl Default for SceneConfig {
 }
 
 impl SceneConfig {
+    /// Ensures `secondary` always complements `primary` so mix mode enables both weather effects.
+    pub fn normalize(&mut self) {
+        self.secondary = self.primary.other();
+    }
+
     pub fn has_snow(&self) -> bool {
         self.primary == SceneMode::Snow
             || (self.mix_enabled && self.secondary == SceneMode::Snow)
@@ -389,6 +394,7 @@ impl Config {
 
     /// Normalizes all nested fields into valid ranges.
     pub fn validate(&mut self) {
+        self.scene.normalize();
         self.quality = self.quality.clone().clamped();
         self.snow.clamp();
         self.rain.clamp();

@@ -14,17 +14,17 @@ use de_core::types::{MonitorInfo, WindowRect};
 use glam::Vec2;
 
 const RAIN_GRAVITY: f32 = 900.0;
-const SPRAY_REACH: f32 = 9.0;
-const MAX_SPRAY_DEPTH: f32 = 36.0;
-const RUN_SHARE: f32 = 0.07;
+const SPRAY_REACH: f32 = 14.0;
+const MAX_SPRAY_DEPTH: f32 = 42.0;
+const RUN_SHARE: f32 = 0.045;
 const SPECK_SHARE: f32 = 0.05;
-const LARGEST_DROP: f32 = 6.0;
-const HEAVY_HANGING: f32 = 2.6;
-const MAX_GLASS_DROPS_PER_WIN: usize = 48;
-const MAX_SPRAY_PER_WIN: usize = 96;
-const MAX_BEADS_PER_WIN: usize = 120;
-const MAX_FILM_PER_WIN: usize = 160;
-const MAX_HANGING_PER_WIN: usize = 36;
+const LARGEST_DROP: f32 = 4.3;
+const HEAVY_HANGING: f32 = 2.0;
+const MAX_GLASS_DROPS_PER_WIN: usize = 20;
+const MAX_SPRAY_PER_WIN: usize = 28;
+const MAX_BEADS_PER_WIN: usize = 42;
+const MAX_FILM_PER_WIN: usize = 48;
+const MAX_HANGING_PER_WIN: usize = 16;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable, Debug, Default)]
@@ -462,13 +462,18 @@ impl RainSim {
                 s.pos.x -= mon_w + 80.0;
             }
 
-            // Check window top edge hit (highest Z-order first)
+            // Check window top edge hit (highest Z-order first).
+            // Skip windows flush with the top bezel (`w.y <= 4.0`) so falling rain streaks
+            // are never trapped recycling in the top 15px of the monitor.
             let mut hit_win: Option<usize> = None;
-            if s.vel.y > 0.0 && s.depth > 0.40 {
+            if s.vel.y > 0.0 && s.depth > 0.62 {
                 for (wi, w) in vis_wins.iter().enumerate().rev() {
                     if s.pos.x >= w.x && s.pos.x <= w.x + w.w {
                         let edge_y = w.y + corner_drop(s.pos.x - w.x, w.w, w.corner_r);
                         if prev_pos.y <= edge_y && s.pos.y >= edge_y {
+                            if w.y <= 4.0 {
+                                break;
+                            }
                             // Ensure not occluded at (s.pos.x, edge_y) by higher window
                             let occluded = vis_wins[wi + 1..].iter().any(|upper| {
                                 s.pos.x >= upper.x
@@ -501,21 +506,33 @@ impl RainSim {
                             ),
                             life: 0.0,
                             max_life: self.rng.range(0.16, 0.30),
-                            size: self.rng.range(1.2, 2.2) * rain_cfg.drop_size,
+                            size: self.rng.range(1.0, 1.9) * rain_cfg.drop_size,
                         });
                     }
                 }
 
                 if rain_cfg.glass_drops_enabled
                     && !w.is_panel
+                    && w.w > 24.0
+                    && w.h > 24.0
+                    && local_x >= 6.0
+                    && local_x <= w.w - 6.0
                     && let Some(gw) = self.windows.get_mut(&w.id)
                 {
-                    if self.rng.f32() < RUN_SHARE && gw.drops.len() < MAX_GLASS_DROPS_PER_WIN {
+                    let start_y = corner_drop(local_x, w.w, w.corner_r) + 3.0;
+                    let near_top_drop = gw
+                        .drops
+                        .iter()
+                        .any(|d| d.local_y < 26.0 && (d.local_x - local_x).abs() < 22.0);
+                    if self.rng.f32() < RUN_SHARE
+                        && gw.drops.len() < MAX_GLASS_DROPS_PER_WIN
+                        && !near_top_drop
+                    {
                         gw.drops.push(GlassDrop {
                             local_x,
-                            local_y: corner_drop(local_x, w.w, w.corner_r) + 2.0,
-                            mass: self.rng.range(1.8, 3.2) * rain_cfg.drop_size,
-                            vel_y: self.rng.range(28.0, 58.0),
+                            local_y: start_y,
+                            mass: self.rng.range(1.6, 2.6) * rain_cfg.drop_size,
+                            vel_y: self.rng.range(26.0, 52.0),
                             steer_x: 0.0,
                             stall_timer: 0.0,
                             bulge: 0.0,
@@ -525,29 +542,33 @@ impl RainSim {
                             checked_cell_y: -1,
                         });
                     } else if gw.spray.len() < MAX_SPRAY_PER_WIN {
-                        let depth_y = (-self.rng.f32().ln() * SPRAY_REACH).min(MAX_SPRAY_DEPTH);
-                        let sy = corner_drop(local_x, w.w, w.corner_r) + 2.0 + depth_y;
-                        if sy < w.h - 4.0 {
+                        let depth_y =
+                            4.0 + (-self.rng.f32().ln() * SPRAY_REACH).min(MAX_SPRAY_DEPTH);
+                        let sy = corner_drop(local_x, w.w, w.corner_r) + depth_y;
+                        if sy < w.h - 6.0 {
                             let merged = gw.spray.iter_mut().find(|sp| {
-                                (sp.local_x - local_x).abs() < 4.5 && (sp.local_y - sy).abs() < 4.5
+                                (sp.local_x - local_x).abs() < 12.0 && (sp.local_y - sy).abs() < 12.0
                             });
                             if let Some(sp) = merged {
-                                sp.radius = (sp.radius + 0.45).min(3.0);
-                                sp.life = 10.0;
+                                sp.radius = (sp.radius + 0.2).min(1.55 * rain_cfg.drop_size);
+                                sp.life = 9.0;
                             } else {
                                 gw.spray.push(Droplet {
                                     local_x,
                                     local_y: sy,
-                                    radius: self.rng.range(0.9, 1.8) * rain_cfg.drop_size,
-                                    life: self.rng.range(7.0, 12.0),
+                                    radius: self.rng.range(0.75, 1.25) * rain_cfg.drop_size,
+                                    life: self.rng.range(6.0, 11.0),
                                 });
                             }
                         }
                     }
                 }
 
-                // Respawn streak at top
-                s.pos = Vec2::new(self.rng.range(0.0, mon_w), -self.rng.range(10.0, 90.0));
+                // Respawn streak at top (across the full horizontal wrap span)
+                s.pos = Vec2::new(
+                    self.rng.range(-40.0, mon_w + 40.0),
+                    -self.rng.range(10.0, 90.0),
+                );
                 continue;
             }
 
@@ -568,7 +589,10 @@ impl RainSim {
                         });
                     }
                 }
-                s.pos = Vec2::new(self.rng.range(0.0, mon_w), -self.rng.range(10.0, 90.0));
+                s.pos = Vec2::new(
+                    self.rng.range(-40.0, mon_w + 40.0),
+                    -self.rng.range(10.0, 90.0),
+                );
             }
         }
         self.splashes.extend(new_splashes);
@@ -591,13 +615,68 @@ impl RainSim {
         // Advance window glass drops, beads, film, and hanging drops
         let mut detached_drops: Vec<(Vec2, f32)> = Vec::new();
         if rain_cfg.glass_drops_enabled {
-            for w in &vis_wins {
+            let face_drop_prob = (4.2 * rain_cfg.intensity.clamp(0.0, 2.5) * dt).min(0.25);
+            let face_spray_prob = (9.0 * rain_cfg.intensity.clamp(0.0, 2.5) * dt).min(0.40);
+            for (wi, w) in vis_wins.iter().enumerate() {
                 if w.is_panel {
                     continue;
                 }
                 let Some(gw) = self.windows.get_mut(&w.id) else {
                     continue;
                 };
+
+                // Seed natural sparse raindrops onto windows flush against top bezel (`w.y <= 4.0`),
+                // or softly onto any large glass pane without creating top-edge pileups.
+                if w.w > 72.0 && w.h > 96.0 && (w.y <= 4.0 || self.rng.f32() < 0.35) {
+                    let seed_face_drop = self.rng.f32() < face_drop_prob;
+                    let seed_face_spray = !seed_face_drop && self.rng.f32() < face_spray_prob;
+                    if (seed_face_drop && gw.drops.len() < MAX_GLASS_DROPS_PER_WIN)
+                        || (seed_face_spray && gw.spray.len() < MAX_SPRAY_PER_WIN)
+                    {
+                        let fx = self.rng.range(14.0, (w.w - 14.0).max(15.0));
+                        let fy = self.rng.range(18.0, (w.h * 0.72).max(20.0));
+                        let wx = w.x + fx;
+                        let wy = w.y + fy;
+                        let face_occluded = vis_wins[wi + 1..].iter().any(|upper| {
+                            wx >= upper.x
+                                && wx <= upper.x + upper.w
+                                && wy >= upper.y
+                                && wy <= upper.y + upper.h
+                        });
+                        if !face_occluded {
+                            if seed_face_drop
+                                && !gw.drops.iter().any(|d| {
+                                    (d.local_x - fx).abs() < 26.0 && (d.local_y - fy).abs() < 26.0
+                                })
+                            {
+                                gw.drops.push(GlassDrop {
+                                    local_x: fx,
+                                    local_y: fy,
+                                    mass: self.rng.range(1.6, 2.6) * rain_cfg.drop_size,
+                                    vel_y: self.rng.range(24.0, 50.0),
+                                    steer_x: 0.0,
+                                    stall_timer: 0.0,
+                                    bulge: 0.0,
+                                    jiggle: 0.0,
+                                    last_bead_y: fy,
+                                    last_film_y: fy,
+                                    checked_cell_y: -1,
+                                });
+                            } else if seed_face_spray
+                                && !gw.spray.iter().any(|sp| {
+                                    (sp.local_x - fx).abs() < 16.0 && (sp.local_y - fy).abs() < 16.0
+                                })
+                            {
+                                gw.spray.push(Droplet {
+                                    local_x: fx,
+                                    local_y: fy,
+                                    radius: self.rng.range(0.75, 1.25) * rain_cfg.drop_size,
+                                    life: self.rng.range(6.0, 10.0),
+                                });
+                            }
+                        }
+                    }
+                }
 
                 gw.spray.retain_mut(|d| {
                     d.life -= dt;
@@ -628,8 +707,8 @@ impl RainSim {
                                 gw.beads.push(Bead {
                                     local_x: d.local_x,
                                     local_y: d.local_y,
-                                    radius: 1.2,
-                                    life: 5.5,
+                                    radius: 0.85,
+                                    life: 5.0,
                                 });
                             }
                         }
@@ -664,24 +743,24 @@ impl RainSim {
                                 gw.film.push(FilmPiece {
                                     local_x: d.local_x,
                                     local_y: d.local_y - 3.5,
-                                    width: (d.mass * 0.65).clamp(1.2, 3.2),
-                                    length: 9.0,
+                                    width: (d.mass * 0.45).clamp(0.75, 1.75),
+                                    length: 8.0,
                                     angle: dx.atan2(dy.max(0.1)),
-                                    life: self.rng.range(2.0, 3.5),
-                                    max_life: 3.5,
+                                    life: self.rng.range(1.6, 2.8),
+                                    max_life: 2.8,
                                 });
                             }
                             d.last_film_y = d.local_y;
                         }
-                        if (d.local_y - d.last_bead_y).abs() >= 26.0 {
-                            if self.rng.f32() < 0.42 && gw.beads.len() < MAX_BEADS_PER_WIN {
+                        if (d.local_y - d.last_bead_y).abs() >= 28.0 {
+                            if self.rng.f32() < 0.35 && gw.beads.len() < MAX_BEADS_PER_WIN {
                                 gw.beads.push(Bead {
                                     local_x: d.local_x,
                                     local_y: d.local_y - 2.0,
-                                    radius: self.rng.range(0.85, 1.45),
-                                    life: self.rng.range(3.5, 6.5),
+                                    radius: self.rng.range(0.60, 1.00),
+                                    life: self.rng.range(3.0, 5.5),
                                 });
-                                d.mass = (d.mass - 0.12).max(1.2);
+                                d.mass = (d.mass - 0.10).max(1.0);
                             }
                             d.last_bead_y = d.local_y;
                         }
@@ -719,20 +798,25 @@ impl RainSim {
                         d.steer_x += steer_accum;
                         d.vel_y = (d.vel_y + gained_mass * 12.0).min(240.0);
 
-                        // Reached bottom bezel (accounting for rounded corners) -> feed HangingDrop!
+                        // Reached bottom bezel (accounting for rounded corners) -> feed HangingDrop only
+                        // when bottom edge is above the monitor bottom bezel!
                         let bottom_edge = w.h - corner_drop(d.local_x, w.w, w.corner_r);
                         if d.local_y >= bottom_edge {
-                            let hx = d.local_x.clamp(w.corner_r + 4.0, (w.w - w.corner_r - 4.0).max(4.0));
-                            if let Some(existing) =
-                                gw.hanging.iter_mut().find(|h| (h.local_x - hx).abs() < 6.5)
-                            {
-                                existing.mass = (existing.mass + d.mass * 0.55).min(4.0);
-                            } else if gw.hanging.len() < MAX_HANGING_PER_WIN {
-                                gw.hanging.push(HangingDrop {
-                                    local_x: hx,
-                                    mass: d.mass * 0.55,
-                                    stretch: 0.0,
-                                });
+                            if w.y + w.h < mon_h - 4.0 {
+                                let hx = d
+                                    .local_x
+                                    .clamp(w.corner_r + 6.0, (w.w - w.corner_r - 6.0).max(6.0));
+                                if let Some(existing) =
+                                    gw.hanging.iter_mut().find(|h| (h.local_x - hx).abs() < 12.0)
+                                {
+                                    existing.mass = (existing.mass + d.mass * 0.45).min(2.6);
+                                } else if gw.hanging.len() < MAX_HANGING_PER_WIN {
+                                    gw.hanging.push(HangingDrop {
+                                        local_x: hx,
+                                        mass: (d.mass * 0.45).min(2.4),
+                                        stretch: 0.0,
+                                    });
+                                }
                             }
                             remove = true;
                         }
@@ -832,7 +916,7 @@ impl RainSim {
                             pos: [gx * scale, gy * scale],
                             radius_px: f.width * scale,
                             stretch_y: (f.length / f.width.max(0.5)).max(1.0),
-                            strength: fade * 0.55 * opacity,
+                            strength: fade * 0.30 * opacity,
                             kind: 2,
                             angle: f.angle,
                             _pad0: 0.0,
@@ -890,10 +974,10 @@ impl RainSim {
                 for h in &gw.hanging {
                     let gx = w.x + h.local_x;
                     let gy = w.y + w.h + 0.5;
-                    if !is_occluded(gx, gy) {
+                    if gy < mon_h - 2.0 && !is_occluded(gx, gy) {
                         blobs_out.push(GpuGlassBlob {
                             pos: [gx * scale, gy * scale],
-                            radius_px: (1.5 + h.mass * 1.35) * scale,
+                            radius_px: (0.9 + h.mass * 0.75) * scale,
                             stretch_y: 1.15 + h.stretch * 1.45,
                             strength: opacity,
                             kind: 1,

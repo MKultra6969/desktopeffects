@@ -85,13 +85,13 @@ fn fs_field(in: BlobVsOut) -> @location(0) vec4<f32> {
     if (r2 >= 4.0) {
         discard;
     }
-    let falloff = max(0.0, 1.0 - r2 / 3.2);
+    let falloff = max(0.0, 1.0 - r2 / 2.25);
     let metaball = falloff * falloff * in.strength;
 
     if (in.kind == 2u) {
-        return vec4<f32>(0.0, metaball * 0.45, 0.0, 0.0);
+        return vec4<f32>(0.0, metaball * 0.35, 0.0, 0.0);
     }
-    return vec4<f32>(metaball * 1.35, 0.0, 0.0, 0.0);
+    return vec4<f32>(metaball * 1.15, 0.0, 0.0, 0.0);
 }
 
 struct FullVsOut {
@@ -123,45 +123,54 @@ fn fs_glass(in: FullVsOut) -> @location(0) vec4<f32> {
     let f_c = center.r;
     let film = center.g;
 
-    let step_uv = u.texel_size * 1.4;
+    let step_uv = u.texel_size * 1.25;
     let f_l = textureSample(field_tex, field_sampler, in.uv - vec2<f32>(step_uv.x, 0.0)).r;
     let f_r = textureSample(field_tex, field_sampler, in.uv + vec2<f32>(step_uv.x, 0.0)).r;
     let f_u = textureSample(field_tex, field_sampler, in.uv - vec2<f32>(0.0, step_uv.y)).r;
     let f_d = textureSample(field_tex, field_sampler, in.uv + vec2<f32>(0.0, step_uv.y)).r;
-    let f_shadow = textureSample(field_tex, field_sampler, in.uv - vec2<f32>(0.0, step_uv.y * 1.8)).r;
+    let f_shadow = textureSample(field_tex, field_sampler, in.uv - vec2<f32>(0.0, step_uv.y * 1.6)).r;
 
-    let thresh = 0.28;
+    let thresh = 0.30;
     if (f_c <= thresh) {
-        // Subtle soft shadow just under each drop + faint wet film sheen
-        let under_shadow = smoothstep(thresh, thresh + 0.55, f_shadow) * 0.16;
-        let film_alpha = clamp(film, 0.0, 1.0) * 0.12;
+        // Subtle directional micro-shadow below drops + barely visible wet film sheen
+        let under_shadow = smoothstep(thresh, thresh + 0.65, f_shadow) * 0.11;
+        let film_alpha = clamp(film, 0.0, 1.0) * 0.045;
         if (under_shadow > film_alpha) {
-            return format_glass(vec3<f32>(0.05, 0.08, 0.12), under_shadow * u.opacity);
+            return format_glass(vec3<f32>(0.03, 0.05, 0.09), under_shadow * u.opacity);
         }
-        if (film_alpha > 0.005) {
-            return format_glass(vec3<f32>(0.78, 0.88, 0.98), film_alpha * u.opacity);
+        if (film_alpha > 0.004) {
+            return format_glass(vec3<f32>(0.82, 0.92, 1.0), film_alpha * u.opacity);
         }
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
 
-    let grad = vec2<f32>(f_l - f_r, f_u - f_d) * 3.8;
-    let n = normalize(vec3<f32>(grad.x, grad.y, 0.65));
+    let grad = vec2<f32>(f_l - f_r, f_u - f_d) * 2.6;
+    let n = normalize(vec3<f32>(grad.x, grad.y, 1.05));
+    let dome = clamp((f_c - thresh) / 0.80, 0.0, 1.0);
 
-    // Top-left studio light -> specular highlight + Fresnel rim + bright lower refractive crescent
+    // Top-left studio light -> pinpoint specular + delicate outer rim + lower caustic crescent
+    // while leaving the droplet interior crystal-clear so window content stays sharp underneath.
     let light_dir = normalize(vec3<f32>(-0.48, -0.64, 0.60));
     let view_dir = vec3<f32>(0.0, 0.0, 1.0);
     let half_vec = normalize(light_dir + view_dir);
 
-    let spec = pow(max(dot(n, half_vec), 0.0), 80.0);
-    let fresnel = pow(1.0 - max(n.z, 0.0), 2.3);
-    let crescent = smoothstep(0.05, 0.65, n.y) * (1.0 - smoothstep(0.25, 0.95, f_c - thresh)) * 0.65;
-    let edge_aa = smoothstep(thresh, thresh + 0.08, f_c);
+    let edge_zone = 1.0 - smoothstep(0.15, 0.72, dome);
+    let spec = pow(max(dot(n, half_vec), 0.0), 95.0);
+    let fresnel = pow(1.0 - max(n.z, 0.0), 2.5) * edge_zone;
+    let crescent = smoothstep(0.08, 0.55, n.y) * edge_zone * 0.72;
+    let rim_dark = smoothstep(0.04, 0.42, fresnel) * 0.22;
+    let edge_aa = smoothstep(thresh, thresh + 0.07, f_c);
 
-    let base_glass = vec3<f32>(0.58, 0.74, 0.88);
-    let highlight = vec3<f32>(0.97, 0.99, 1.0);
-    let mix_hi = clamp(spec * 1.15 + fresnel * 0.55 + crescent * 0.85, 0.0, 1.0);
-    let rgb = mix(base_glass, highlight, mix_hi);
-    let alpha = clamp(0.14 + fresnel * 0.48 + spec * 0.85 + crescent * 0.45, 0.0, 0.88) * edge_aa * u.opacity;
+    let rim_tint = vec3<f32>(0.12, 0.20, 0.28);
+    let glass_tint = vec3<f32>(0.86, 0.95, 1.0);
+    let highlight = vec3<f32>(1.0, 1.0, 1.0);
+
+    var rgb = mix(rim_tint, glass_tint, clamp(fresnel * 1.5 + crescent * 1.15, 0.0, 1.0));
+    rgb = mix(rgb, highlight, clamp(spec * 1.45 + crescent * 0.50, 0.0, 1.0));
+
+    let alpha = clamp(0.025 + rim_dark + fresnel * 0.34 + spec * 0.92 + crescent * 0.52, 0.0, 0.92)
+        * edge_aa
+        * u.opacity;
 
     return format_glass(rgb, alpha);
 }
