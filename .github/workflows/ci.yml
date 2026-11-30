@@ -1,0 +1,181 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-lint:
+    name: Test & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  build-linux-glibc:
+    name: Build Linux x86_64 (glibc >= 2.30)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            .ci-cache/cargo-glibc
+            .ci-cache/target-glibc
+          key: linux-glibc-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            linux-glibc-${{ runner.os }}-
+
+      - name: Build portable glibc binary in Debian 11 container
+        run: |
+          mkdir -p .ci-cache/cargo-glibc .ci-cache/target-glibc out
+          UID_GID="$(id -u):$(id -g)"
+          docker run --rm \
+            -v "${{ github.workspace }}:/src" \
+            -e CARGO_HOME=/src/.ci-cache/cargo-glibc \
+            -w /src \
+            rust:slim-bullseye bash -c "
+              set -euo pipefail
+              cargo build --release --locked --target-dir /src/.ci-cache/target-glibc
+              strip /src/.ci-cache/target-glibc/release/desktopeffects
+              cp /src/.ci-cache/target-glibc/release/desktopeffects /src/out/desktopeffects
+              /src/out/desktopeffects --help
+              objdump -T /src/out/desktopeffects | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 5
+              chown -R ${UID_GID} /src/.ci-cache /src/out
+            "
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktopeffects-linux-x86_64-glibc
+          path: out/desktopeffects
+          if-no-files-found: error
+
+  build-linux-musl:
+    name: Build Linux x86_64 (dynamic musl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            .ci-cache/cargo-musl
+            .ci-cache/target-musl
+          key: linux-musl-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            linux-musl-${{ runner.os }}-
+
+      - name: Build dynamic musl binary in Alpine container
+        run: |
+          mkdir -p .ci-cache/cargo-musl .ci-cache/target-musl out
+          UID_GID="$(id -u):$(id -g)"
+          docker run --rm \
+            -v "${{ github.workspace }}:/src" \
+            -e CARGO_HOME=/src/.ci-cache/cargo-musl \
+            -w /src \
+            rust:alpine sh -c "
+              set -eu
+              apk add --no-cache binutils >/dev/null
+              RUSTFLAGS='-C target-feature=-crt-static' cargo build --release --locked --target-dir /src/.ci-cache/target-musl
+              strip /src/.ci-cache/target-musl/release/desktopeffects
+              cp /src/.ci-cache/target-musl/release/desktopeffects /src/out/desktopeffects-musl
+              ldd /src/out/desktopeffects-musl
+              /src/out/desktopeffects-musl --help
+              chown -R ${UID_GID} /src/.ci-cache /src/out
+            "
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktopeffects-linux-x86_64-musl
+          path: out/desktopeffects-musl
+          if-no-files-found: error
+
+  package-gnome-bundle:
+    name: Package GNOME Test Bundle (glibc + musl)
+    needs: [test-and-lint, build-linux-glibc, build-linux-musl]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktopeffects-linux-x86_64-glibc
+          path: raw-artifacts
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktopeffects-linux-x86_64-musl
+          path: raw-artifacts
+
+      - name: Assemble and verify bundle
+        run: |
+          set -euo pipefail
+          VERSION="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
+          BUNDLE_NAME="desktopeffects-${VERSION}-linux-x86_64-gnome-test"
+          BUNDLE_DIR="dist-ci/${BUNDLE_NAME}"
+
+          mkdir -p "${BUNDLE_DIR}/gnome-extension" "${BUNDLE_DIR}/assets"
+          cp raw-artifacts/desktopeffects "${BUNDLE_DIR}/desktopeffects"
+          cp raw-artifacts/desktopeffects-musl "${BUNDLE_DIR}/desktopeffects-musl"
+          cp crates/de-platform/src/linux/gnome_extension/metadata.json "${BUNDLE_DIR}/gnome-extension/"
+          cp crates/de-platform/src/linux/gnome_extension/extension.js "${BUNDLE_DIR}/gnome-extension/"
+          cp assets/desktopeffects.svg assets/desktopeffects.desktop assets/desktopeffects-settings.desktop "${BUNDLE_DIR}/assets/"
+          cp packaging/install-bundle.sh "${BUNDLE_DIR}/install.sh"
+          cp packaging/README-GNOME-TEST.txt "${BUNDLE_DIR}/README-GNOME-TEST.txt"
+
+          chmod +x "${BUNDLE_DIR}/desktopeffects" "${BUNDLE_DIR}/desktopeffects-musl" "${BUNDLE_DIR}/install.sh"
+          bash -n "${BUNDLE_DIR}/install.sh"
+          "${BUNDLE_DIR}/install.sh" --help
+          "${BUNDLE_DIR}/desktopeffects" --help
+
+          tar -C dist-ci -czf "dist-ci/${BUNDLE_NAME}.tar.gz" "${BUNDLE_NAME}"
+          sha256sum "dist-ci/${BUNDLE_NAME}.tar.gz" > "dist-ci/${BUNDLE_NAME}.tar.gz.sha256"
+          cat "dist-ci/${BUNDLE_NAME}.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktopeffects-linux-x86_64-gnome-test
+          path: |
+            dist-ci/*.tar.gz
+            dist-ci/*.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [package-gnome-bundle]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktopeffects-linux-x86_64-gnome-test
+          path: release-assets
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --repo "${{ github.repository }}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes

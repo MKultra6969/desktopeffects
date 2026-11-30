@@ -1,5 +1,6 @@
 /target/
 /dist/
+/.ci-cache/
 *.log
 .DS_Store
 Cargo.lock.bak
