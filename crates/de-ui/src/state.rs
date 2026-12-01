@@ -2,9 +2,9 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use de_core::config::{Config, FullscreenAction};
+use de_core::config::{AtmosphereConfig, Config, FullscreenAction, RainConfig, SnowConfig};
 use de_core::ipc::{IpcRequest, IpcResponse};
 use de_core::presets::PresetKind;
 use de_core::types::{MonitorInfo, PaceMode, RuntimeStatus, SceneMode};
@@ -210,6 +210,8 @@ pub(crate) struct SettingsApp {
     pub(crate) dirty_unsaved: bool,
     /// Last state known to be in config.toml.
     pub(crate) saved: Config,
+    /// Modified time of config.toml when `saved` was last read or written by this window.
+    pub(crate) disk_mtime: Option<SystemTime>,
     pub(crate) bar_dismissed: bool,
     /// Openness of the floating save bar (true = shown).
     pub(crate) bar: Animation<bool>,
@@ -236,9 +238,11 @@ pub(crate) struct SettingsApp {
 impl SettingsApp {
     pub(crate) fn boot(focus_rx: Arc<Mutex<mpsc::Receiver<()>>>) -> (Self, Task<Message>) {
         // Daemon state arrives through the first PollDaemon, never blocking startup.
-        let config = Config::load_or_default().unwrap_or_default();
+        let mut config = Config::load_or_default().unwrap_or_default();
+        sanitize(&mut config);
 
         let mut saved = Config::load_or_default().unwrap_or_default();
+        sanitize(&mut saved);
         saved.validate();
 
         let mut app = Self {
@@ -252,6 +256,7 @@ impl SettingsApp {
             open_window_classes: Vec::new(),
             dirty_unsaved: false,
             saved,
+            disk_mtime: config_mtime(),
             bar_dismissed: false,
             bar: Animation::new(false).easing(Easing::EaseOutCubic),
             saved_at: None,
@@ -299,6 +304,7 @@ impl SettingsApp {
 
     /// Applies an edit to the UI at once and queues it for the daemon (sent by `drive_live`).
     pub(crate) fn push_live_config(&mut self) {
+        sanitize(&mut self.config);
         self.config.validate();
         self.live_pending = true;
         self.status_banner.clear();
@@ -347,6 +353,21 @@ impl SettingsApp {
         }
     }
 
+    /// Re-reads config.toml into `saved` when its modified time changed (external edit or tray reload).
+    fn reload_if_changed_on_disk(&mut self) {
+        let mtime = config_mtime();
+        if mtime == self.disk_mtime {
+            return;
+        }
+        self.disk_mtime = mtime;
+        if let Ok(mut cfg) = Config::load_or_default() {
+            sanitize(&mut cfg);
+            cfg.validate();
+            self.saved = cfg;
+            self.dirty_unsaved = self.config != self.saved;
+        }
+    }
+
     fn on_ipc_reply(&mut self, op: IpcOp, reply: Result<IpcResponse, String>) -> Task<Message> {
         match op {
             IpcOp::Poll => {
@@ -355,7 +376,9 @@ impl SettingsApp {
                     self.daemon_connected = true;
                     self.status = *status;
                     if !self.dirty_unsaved {
-                        self.config = *config;
+                        let mut cfg = *config;
+                        sanitize(&mut cfg);
+                        self.config = cfg;
                     }
                 } else {
                     self.daemon_connected = false;
@@ -373,6 +396,7 @@ impl SettingsApp {
                     Ok(IpcResponse::Ok) => {
                         self.daemon_connected = true;
                         self.saved = *snapshot;
+                        self.disk_mtime = config_mtime();
                         // A live update may have raced the save; re-send so the daemon ends on the current value.
                         self.live_pending = true;
                     }
@@ -389,7 +413,10 @@ impl SettingsApp {
                         // Daemon vanished mid-save: write the same snapshot directly.
                         self.daemon_connected = false;
                         match snapshot.save() {
-                            Ok(_) => self.saved = *snapshot,
+                            Ok(_) => {
+                                self.saved = *snapshot;
+                                self.disk_mtime = config_mtime();
+                            }
                             Err(err) => {
                                 self.status_banner = format!("Не удалось сохранить: {err}");
                             }
@@ -473,6 +500,7 @@ impl SettingsApp {
                         }
                     }));
                 }
+                self.reload_if_changed_on_disk();
                 if !self.poll_in_flight {
                     self.poll_in_flight = true;
                     tasks.push(Task::perform(
@@ -495,14 +523,19 @@ impl SettingsApp {
                 copy_section(self.tab, &reference, &mut self.config);
                 self.push_live_config();
             }
-            Message::DiscardChanges => {
-                if let Ok(mut disk_cfg) = Config::load_or_default() {
+            Message::DiscardChanges => match Config::load_or_default() {
+                Ok(mut disk_cfg) => {
+                    sanitize(&mut disk_cfg);
                     disk_cfg.validate();
                     self.saved = disk_cfg.clone();
                     self.config = disk_cfg;
                     self.push_live_config();
                 }
-            }
+                Err(e) => {
+                    self.status_banner = format!("config.toml не читается: {e}");
+                    self.bar_dismissed = false;
+                }
+            },
             Message::DismissBar => self.bar_dismissed = true,
             Message::WindowOpened(id) => {
                 #[cfg(target_os = "windows")]
@@ -521,11 +554,14 @@ impl SettingsApp {
                 modifiers,
                 ..
             }) => {
-                let ctrl_s = modifiers.command()
-                    && matches!(physical_key, key::Physical::Code(key::Code::KeyS));
-                if ctrl_s && self.dirty_unsaved {
+                // Physical S for QWERTY, logical "s" for layouts such as Dvorak.
+                let is_s = matches!(physical_key, key::Physical::Code(key::Code::KeyS))
+                    || matches!(&key, keyboard::Key::Character(c) if c.as_str().eq_ignore_ascii_case("s"));
+                if modifiers.command() && is_s && self.dirty_unsaved {
                     return self.handle(Message::SaveConfig);
                 }
+                // Only events no widget captured arrive here: a focused text_input eats the first Esc
+                // (unfocus), so the next Esc dismisses the bar.
                 if key == keyboard::Key::Named(key::Named::Escape) && self.dirty_unsaved {
                     self.bar_dismissed = true;
                 }
@@ -568,7 +604,10 @@ impl SettingsApp {
                 }
                 // Daemon not running: write config.toml directly.
                 match self.config.save() {
-                    Ok(_) => self.saved = snapshot,
+                    Ok(_) => {
+                        self.saved = snapshot;
+                        self.disk_mtime = config_mtime();
+                    }
                     Err(err) => self.status_banner = format!("Не удалось сохранить: {err}"),
                 }
                 self.finish_save();
@@ -1002,10 +1041,66 @@ pub(crate) fn copy_section(tab: Tab, from: &Config, to: &mut Config) {
         Tab::Rain => to.rain = from.rain.clone(),
         Tab::Atmosphere => {
             to.atmosphere = from.atmosphere.clone();
-            to.quality = from.quality.clone();
+            // Only the atmosphere toggles/levels; particle budget, grid, layers and fps stay as they are.
+            let (fq, tq) = (&from.quality, &mut to.quality);
+            tq.icicles_enabled = fq.icicles_enabled;
+            tq.icicles_detail_level = fq.icicles_detail_level;
+            tq.frost_enabled = fq.frost_enabled;
+            tq.frost_detail_level = fq.frost_detail_level;
+            tq.fog_blizzard_level = fq.fog_blizzard_level;
+            tq.time_of_day_tint_enabled = fq.time_of_day_tint_enabled;
         }
         Tab::General | Tab::Performance => {}
     }
+}
+
+/// Modified time of config.toml (None when missing or unknown). Metadata only, no reads.
+#[cfg(not(test))]
+fn config_mtime() -> Option<SystemTime> {
+    let path = Config::default_config_path().ok()?;
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+/// Tests never touch the real config file.
+#[cfg(test)]
+fn config_mtime() -> Option<SystemTime> {
+    None
+}
+
+/// Replaces non-finite f32 values (NaN, inf) in the effect configs with their defaults.
+pub(crate) fn sanitize(config: &mut Config) {
+    fn fix(v: &mut f32, default: f32) {
+        if !v.is_finite() {
+            *v = default;
+        }
+    }
+    let (s, r, a) = (SnowConfig::default(), RainConfig::default(), AtmosphereConfig::default());
+    let c = &mut config.snow;
+    fix(&mut c.intensity, s.intensity);
+    fix(&mut c.flake_size_px, s.flake_size_px);
+    fix(&mut c.style_mix, s.style_mix);
+    fix(&mut c.opacity, s.opacity);
+    fix(&mut c.wind_strength, s.wind_strength);
+    fix(&mut c.wind_direction_deg, s.wind_direction_deg);
+    fix(&mut c.gustiness, s.gustiness);
+    fix(&mut c.accumulation_rate, s.accumulation_rate);
+    fix(&mut c.max_drift_height_px, s.max_drift_height_px);
+    fix(&mut c.avalanche_rate, s.avalanche_rate);
+    fix(&mut c.melt_rate, s.melt_rate);
+    fix(&mut c.cursor_radius_px, s.cursor_radius_px);
+    fix(&mut c.cursor_force, s.cursor_force);
+    fix(&mut c.window_shake_sensitivity, s.window_shake_sensitivity);
+    fix(&mut c.corner_radius_px, s.corner_radius_px);
+    let c = &mut config.rain;
+    fix(&mut c.intensity, r.intensity);
+    fix(&mut c.drop_size, r.drop_size);
+    fix(&mut c.opacity, r.opacity);
+    fix(&mut c.wind_sensitivity, r.wind_sensitivity);
+    fix(&mut c.mist_intensity, r.mist_intensity);
+    let c = &mut config.atmosphere;
+    fix(&mut c.icicle_max_length_px, a.icicle_max_length_px);
+    fix(&mut c.frost_density, a.frost_density);
+    fix(&mut c.fog_blizzard_intensity, a.fog_blizzard_intensity);
 }
 
 /// Slider position for a wind angle: left end = blowing left (180°), centre = down (90°),

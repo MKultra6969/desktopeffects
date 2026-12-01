@@ -9,7 +9,7 @@ use de_core::types::SceneMode;
 use iced::Animation;
 use iced::time::Instant;
 
-use crate::state::{Derived, IpcOp, Message, SettingsApp, SwitchId, Tab, wind_slider_pos};
+use crate::state::{Derived, IpcOp, Message, SettingsApp, SwitchId, Tab, sanitize, wind_slider_pos};
 
 #[test]
 fn settings_app_updates_sliders_and_blacklist_cleanly() {
@@ -25,6 +25,7 @@ fn settings_app_updates_sliders_and_blacklist_cleanly() {
         open_window_classes: vec![],
         dirty_unsaved: false,
         saved: Config::default(),
+        disk_mtime: None,
         bar_dismissed: false,
         bar: Animation::new(false),
         saved_at: None,
@@ -88,6 +89,7 @@ fn offline_app() -> SettingsApp {
         open_window_classes: vec![],
         dirty_unsaved: false,
         saved: Config::default(),
+        disk_mtime: None,
         bar_dismissed: false,
         bar: Animation::new(false),
         saved_at: None,
@@ -221,4 +223,28 @@ fn saved_flash_ends_on_timer_message() {
     let _ = app.update(Message::SavedFlashElapsed);
     assert!(!app.saved_flash);
     assert!(!app.saved_flash_active());
+}
+
+#[test]
+fn reset_atmosphere_keeps_particle_budget() {
+    let mut app = offline_app();
+    app.tab = Tab::Atmosphere;
+    app.config.quality.max_particles_per_monitor = 12_345;
+    let _ = app.update(Message::IciclesToggled(false));
+    assert!(!app.config.quality.icicles_enabled);
+    let _ = app.update(Message::ResetSection);
+    assert!(app.config.quality.icicles_enabled);
+    assert_eq!(app.config.quality.max_particles_per_monitor, 12_345);
+}
+
+#[test]
+fn sanitize_replaces_non_finite_values_with_defaults() {
+    let mut a = Config::default();
+    a.snow.intensity = f32::NAN;
+    let mut b = Config::default();
+    b.snow.intensity = f32::INFINITY;
+    sanitize(&mut a);
+    sanitize(&mut b);
+    assert_eq!(a.snow.intensity, Config::default().snow.intensity);
+    assert_eq!(a, b);
 }
