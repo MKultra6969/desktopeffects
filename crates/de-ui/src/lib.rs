@@ -30,13 +30,16 @@ use iced::alignment::Horizontal;
 use iced::border::Radius;
 use iced::font::Weight;
 use iced::theme::Palette;
+use iced::animation::Easing;
+use iced::keyboard::{self, key};
+use iced::time::Instant;
 use iced::widget::{
-    button, column, container, pick_list, row, rule, scrollable, slider, space, svg, text,
-    text_input, toggler,
+    button, column, container, mouse_area, pick_list, row, rule, scrollable, slider, space,
+    stack, svg, text, text_input,
 };
 use iced::{
-    Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow, Size,
-    Subscription, Task, Theme, Vector, window,
+    Alignment, Animation, Background, Border, Color, Element, Font, Length, Padding, Shadow,
+    Size, Subscription, Task, Theme, Vector, mouse, window,
 };
 
 // ---------- Palette (DESIGN.md §1) ----------
@@ -82,6 +85,15 @@ const CONTENT_MAX_WIDTH: f32 = 680.0;
 const SIDEBAR_WIDTH: f32 = 216.0;
 const SLIDER_WIDTH: f32 = 200.0;
 const VALUE_WIDTH: f32 = 80.0;
+/// Keeps the last card scrollable above the floating save bar.
+const BAR_CLEARANCE: f32 = 84.0;
+
+// Animation timings (DESIGN.md §8).
+const BAR_IN: Duration = Duration::from_millis(170);
+const BAR_OUT: Duration = Duration::from_millis(140);
+const BAR_SLIDE: f32 = 16.0;
+const SAVED_FLASH: Duration = Duration::from_millis(800);
+const SWITCH_DURATION: Duration = Duration::from_millis(120);
 
 fn build_theme() -> Theme {
     Theme::custom(
@@ -110,6 +122,7 @@ mod icons {
     pub const WIND: &[u8] = include_bytes!("../../../assets/icons/wind.svg");
     pub const RESET: &[u8] = include_bytes!("../../../assets/icons/rotate-ccw.svg");
     pub const CLOSE: &[u8] = include_bytes!("../../../assets/icons/x.svg");
+    pub const CHECK: &[u8] = include_bytes!("../../../assets/icons/check.svg");
 }
 
 fn icon<'a>(bytes: &'static [u8], color: Color) -> Element<'a, Message> {
@@ -293,39 +306,6 @@ fn slider_style(enabled: bool) -> impl Fn(&Theme, slider::Status) -> slider::Sty
     }
 }
 
-fn styled_toggler(_theme: &Theme, status: toggler::Status) -> toggler::Style {
-    let (is_on, hovered, disabled) = match status {
-        toggler::Status::Active { is_toggled } => (is_toggled, false, false),
-        toggler::Status::Hovered { is_toggled } => (is_toggled, true, false),
-        toggler::Status::Disabled { is_toggled } => (is_toggled, false, true),
-    };
-    let (track, border, knob) = match (disabled, is_on) {
-        (true, true) => (Color { a: 0.45, ..ACCENT }, Color::TRANSPARENT, TEXT_MUTED),
-        (true, false) => (BG_CONTROL, BORDER_SUBTLE, TEXT_MUTED),
-        (false, true) => (
-            if hovered { ACCENT_HOVER } else { ACCENT },
-            Color::TRANSPARENT,
-            TEXT_PRIMARY,
-        ),
-        (false, false) => (
-            if hovered { BG_CONTROL_HOVER } else { BG_CONTROL },
-            BORDER_STRONG,
-            KNOB_OFF,
-        ),
-    };
-    toggler::Style {
-        background: Background::Color(track),
-        background_border_width: 1.0,
-        background_border_color: border,
-        foreground: Background::Color(knob),
-        foreground_border_width: 0.0,
-        foreground_border_color: Color::TRANSPARENT,
-        text_color: Some(TEXT_PRIMARY),
-        border_radius: Some(999.0.into()),
-        padding_ratio: 0.16,
-    }
-}
-
 fn styled_text_input(_theme: &Theme, status: text_input::Status) -> text_input::Style {
     let border_color = match status {
         text_input::Status::Focused { .. } => ACCENT_BRIGHT,
@@ -450,6 +430,15 @@ pub enum Message {
     WindowOpened(window::Id),
     /// Emitted by dimmed (inactive) controls.
     Noop,
+    /// Animation tick; only subscribed while something is animating.
+    Frame(Instant),
+    Key(keyboard::Event),
+    /// A switch was clicked: animate `key` towards `on`, then apply `then`.
+    Switch {
+        key: String,
+        on: bool,
+        then: Box<Message>,
+    },
     TogglePaused,
     BlowAway,
     SaveConfig,
@@ -545,6 +534,12 @@ struct SettingsApp {
     /// Last state known to be in config.toml.
     saved: Config,
     bar_dismissed: bool,
+    /// Openness of the floating save bar (true = shown).
+    bar: Animation<bool>,
+    /// Set by a successful save; the bar shows "Сохранено" until the next edit.
+    saved_at: Option<Instant>,
+    switches: HashMap<String, Animation<bool>>,
+    now: Instant,
     focus_rx: Arc<Mutex<mpsc::Receiver<()>>>,
 }
 
@@ -576,6 +571,10 @@ impl SettingsApp {
             dirty_unsaved: false,
             saved,
             bar_dismissed: false,
+            bar: Animation::new(false).easing(Easing::EaseOutCubic),
+            saved_at: None,
+            switches: HashMap::new(),
+            now: Instant::now(),
             focus_rx,
         };
 
@@ -587,9 +586,18 @@ impl SettingsApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
+        let animating = self.bar.is_animating(self.now)
+            || self.switches.values().any(|a| a.is_animating(self.now));
         Subscription::batch([
             iced::time::every(Duration::from_millis(450)).map(|_| Message::PollDaemon),
             window::open_events().map(Message::WindowOpened),
+            keyboard::listen().map(Message::Key),
+            // Frames only while animating: an idle window does not redraw.
+            if animating {
+                window::frames().map(Message::Frame)
+            } else {
+                Subscription::none()
+            },
         ])
     }
 
@@ -618,10 +626,34 @@ impl SettingsApp {
         self.dirty_unsaved = self.config != self.saved;
         if !persist {
             self.bar_dismissed = false;
+            self.saved_at = None;
+        }
+    }
+
+    fn saved_flash_active(&self) -> bool {
+        self.saved_at
+            .is_some_and(|at| self.now.saturating_duration_since(at) < SAVED_FLASH)
+    }
+
+    /// Starts the bar's slide in/out when its wanted visibility changes.
+    fn sync_bar(&mut self) {
+        let wanted = (self.dirty_unsaved && !self.bar_dismissed) || self.saved_flash_active();
+        if self.bar.value() != wanted {
+            let duration = if wanted { BAR_IN } else { BAR_OUT };
+            self.bar = std::mem::replace(&mut self.bar, Animation::new(false))
+                .duration(duration)
+                .go(wanted, self.now);
         }
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        self.now = Instant::now();
+        let task = self.handle(message);
+        self.sync_bar();
+        task
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::SelectTab(tab) => {
                 self.tab = tab;
@@ -660,7 +692,9 @@ impl SettingsApp {
                 }
             }
             Message::ApplyPreset(preset) => {
-                self.config.apply_preset(preset);
+                // A preset is applied clean: effect parameters return to their defaults.
+                self.config.active_preset = preset;
+                self.config = self.preset_reference();
                 self.push_live_config(false);
             }
             Message::ResetSection => {
@@ -684,6 +718,38 @@ impl SettingsApp {
                 let _ = id;
             }
             Message::Noop => {}
+            Message::Frame(at) => {
+                self.now = at;
+                self.switches.retain(|_, a| a.is_animating(at));
+            }
+            Message::Key(keyboard::Event::KeyPressed {
+                key,
+                physical_key,
+                modifiers,
+                ..
+            }) => {
+                let ctrl_s = modifiers.command()
+                    && matches!(physical_key, key::Physical::Code(key::Code::KeyS));
+                if ctrl_s && self.dirty_unsaved {
+                    return self.handle(Message::SaveConfig);
+                }
+                if key == keyboard::Key::Named(key::Named::Escape) && self.dirty_unsaved {
+                    self.bar_dismissed = true;
+                }
+            }
+            Message::Key(_) => {}
+            Message::Switch { key, on, then } => {
+                let now = self.now;
+                self.switches
+                    .entry(key)
+                    .or_insert_with(|| {
+                        Animation::new(!on)
+                            .duration(SWITCH_DURATION)
+                            .easing(Easing::EaseOutCubic)
+                    })
+                    .go_mut(on, now);
+                return self.handle(*then);
+            }
             Message::TogglePaused => {
                 if let Ok(IpcResponse::Ok) = send_daemon_request(IpcRequest::TogglePaused) {
                     self.status.paused = !self.status.paused;
@@ -694,6 +760,9 @@ impl SettingsApp {
             }
             Message::SaveConfig => {
                 self.push_live_config(true);
+                if !self.dirty_unsaved && self.status_banner.is_empty() {
+                    self.saved_at = Some(self.now);
+                }
             }
             Message::SceneSelected(mode) => {
                 self.config.scene.primary = mode;
@@ -990,6 +1059,29 @@ impl SettingsApp {
     }
 
 
+    /// Label + hint on the left, animated switch on the right. The label doubles as the
+    /// animation key, so it must be unique across the window.
+    fn toggle_row<'a>(
+        &self,
+        label: impl Into<String>,
+        hint: impl Into<String>,
+        value: bool,
+        on_toggle: impl Fn(bool) -> Message + 'a,
+        enabled: bool,
+    ) -> Element<'a, Message> {
+        let label = label.into();
+        let pos = match self.switches.get(&label) {
+            Some(anim) if anim.value() == value => anim.interpolate(0.0, 1.0, self.now),
+            _ => f32::from(u8::from(value)),
+        };
+        let msg = enabled.then(|| Message::Switch {
+            key: label.clone(),
+            on: !value,
+            then: Box::new(on_toggle(!value)),
+        });
+        control_row(label, hint, switch(pos, enabled, msg), enabled)
+    }
+
     /// Config as the active preset would set it, with default effect parameters.
     fn preset_reference(&self) -> Config {
         let mut reference = self.config.clone();
@@ -1075,26 +1167,31 @@ impl SettingsApp {
         .padding(Padding {
             top: 28.0,
             right: 24.0,
-            bottom: 32.0,
+            bottom: BAR_CLEARANCE,
             left: 24.0,
         });
 
-        // The bar is pinned under the scroll area, so it can never cover the last card.
-        let mut workspace = column![
+        // The bar floats above the content (stack layer), so showing it never moves the page.
+        let mut workspace = stack![
             scrollable(page)
                 .style(styled_scrollable)
                 .height(Length::Fill)
         ];
-        if self.dirty_unsaved && !self.bar_dismissed {
+        let openness: f32 = self.bar.interpolate(0.0, 1.0, self.now);
+        if openness > 0.0 {
             workspace = workspace.push(
-                container(self.unsaved_bar())
-                    .center_x(Length::Fill)
-                    .padding(Padding {
-                        top: 4.0,
-                        right: 24.0,
-                        bottom: 16.0,
-                        left: 24.0,
-                    }),
+                container(
+                    // Idle interaction keeps clicks on the bar from reaching the page below.
+                    mouse_area(self.unsaved_bar(openness)).interaction(mouse::Interaction::Idle),
+                )
+                .center_x(Length::Fill)
+                .align_bottom(Length::Fill)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 24.0,
+                    bottom: 16.0 - BAR_SLIDE * (1.0 - openness),
+                    left: 24.0,
+                }),
             );
         }
 
@@ -1120,31 +1217,55 @@ impl SettingsApp {
         .into()
     }
 
-    fn unsaved_bar(&self) -> Element<'_, Message> {
-        let (message, color) = if self.status_banner.is_empty() {
-            ("Есть несохранённые изменения".to_string(), TEXT_PRIMARY)
-        } else {
-            (self.status_banner.clone(), STATUS_WARN)
-        };
-        container(
+    fn unsaved_bar(&self, alpha: f32) -> Element<'_, Message> {
+        let fade = move |c: Color| Color { a: c.a * alpha, ..c };
+        let content = if self.saved_at.is_some() {
             row![
-                status_dot(ACCENT_BRIGHT),
-                text(message).size(13).color(color).width(Length::Fill),
-                btn("Сбросить", Kind::Ghost, Some(Message::DiscardChanges)),
-                btn("Сохранить", Kind::Primary, Some(Message::SaveConfig)),
-                button(icon(icons::CLOSE, TEXT_SECONDARY))
-                    .on_press(Message::DismissBar)
-                    .padding(6)
-                    .style(action_button_style(Kind::Ghost)),
+                icon(icons::CHECK, fade(ACCENT_BRIGHT)),
+                text("Сохранено").size(13).color(fade(TEXT_PRIMARY)),
             ]
             .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .padding([10, 14])
-        .width(Length::Fill)
-        .max_width(CONTENT_MAX_WIDTH)
-        .style(fill_style(BG_FLOATING_BAR, BORDER_STRONG, CARD_RADIUS))
-        .into()
+            .height(30)
+            .align_y(Alignment::Center)
+        } else {
+            let (message, color) = if self.status_banner.is_empty() {
+                ("Есть несохранённые изменения".to_string(), TEXT_PRIMARY)
+            } else {
+                (self.status_banner.clone(), STATUS_WARN)
+            };
+            row![
+                status_dot(fade(ACCENT_BRIGHT)),
+                text(message).size(13).color(fade(color)).width(Length::Fill),
+                button(text("Сбросить").size(13))
+                    .on_press(Message::DiscardChanges)
+                    .padding([7, 14])
+                    .style(faded_button(Kind::Ghost, alpha)),
+                button(text("Сохранить").size(13))
+                    .on_press(Message::SaveConfig)
+                    .padding([7, 14])
+                    .style(faded_button(Kind::Primary, alpha)),
+                button(icon(icons::CLOSE, fade(TEXT_SECONDARY)))
+                    .on_press(Message::DismissBar)
+                    .padding(6)
+                    .style(faded_button(Kind::Ghost, alpha)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+        };
+        let bar = container(content)
+            .padding([10, 14])
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(fade(BG_FLOATING_BAR))),
+                border: Border {
+                    color: fade(BORDER_STRONG),
+                    width: 1.0,
+                    radius: CARD_RADIUS.into(),
+                },
+                text_color: Some(fade(TEXT_PRIMARY)),
+                ..Default::default()
+            });
+        soft_shadow(bar, alpha)
     }
 
     fn view_sidebar(&self) -> Element<'_, Message> {
@@ -1186,7 +1307,7 @@ impl SettingsApp {
                 if self.status.paused { "Продолжить" } else { "Пауза" },
                 online.then_some(Message::TogglePaused),
             ),
-            compact_btn(icons::WIND, "Порыв ветра", online.then_some(Message::BlowAway)),
+            compact_btn(icons::WIND, "Порыв", online.then_some(Message::BlowAway)),
         ]
         .spacing(6);
 
@@ -1576,7 +1697,7 @@ impl SettingsApp {
         .push(group(
             "Вид",
             vec![
-                toggle_row(
+                self.toggle_row(
                     "Скруглённые углы окон",
                     "Снег повторяет форму углов.",
                     s.rounded_corners,
@@ -1593,14 +1714,14 @@ impl SettingsApp {
                     Message::CornerRadiusChanged,
                     on && s.rounded_corners,
                 ),
-                toggle_row(
+                self.toggle_row(
                     "Блеск на сугробах",
                     "Редкие искры на гребнях.",
                     s.drift_sparkles,
                     Message::DriftSparklesToggled,
                     on,
                 ),
-                toggle_row(
+                self.toggle_row(
                     "Тени в цвет обоев",
                     "Тени сугробов берут оттенок обоев.",
                     s.wallpaper_shadow_tint,
@@ -1678,21 +1799,21 @@ impl SettingsApp {
         .push(group(
             "Капли на окнах",
             vec![
-                toggle_row(
+                self.toggle_row(
                     "Стекающие капли",
                     "Капли бегут по окнам и сливаются друг с другом.",
                     r.glass_drops_enabled,
                     Message::RainGlassDropsToggled,
                     on,
                 ),
-                toggle_row(
+                self.toggle_row(
                     "Брызги",
                     "Капли отскакивают от краёв окон и низа экрана.",
                     r.splashes_enabled,
                     Message::RainSplashesToggled,
                     on,
                 ),
-                toggle_row(
+                self.toggle_row(
                     "Курсор стирает капли",
                     "Быстрое движение мыши сметает капли.",
                     r.cursor_wiper_enabled,
@@ -1711,7 +1832,7 @@ impl SettingsApp {
             group(
                 "Сосульки",
                 vec![
-                    toggle_row(
+                    self.toggle_row(
                         "Сосульки на окнах",
                         "Ломаются при резком движении окна.",
                         a.icicles_enabled,
@@ -1733,7 +1854,7 @@ impl SettingsApp {
             group(
                 "Иней",
                 vec![
-                    toggle_row(
+                    self.toggle_row(
                         "Иней по краям экрана",
                         "",
                         a.frost_enabled,
@@ -1765,7 +1886,7 @@ impl SettingsApp {
                         Message::FogIntensityChanged,
                         true,
                     ),
-                    toggle_row(
+                    self.toggle_row(
                         "Оттенок по времени суток",
                         "Теплее на рассвете и закате, холоднее ночью.",
                         a.time_of_day_tint,
@@ -1885,7 +2006,7 @@ impl SettingsApp {
         let presets: Vec<PresetChoice> =
             PresetKind::BUILTINS.iter().copied().map(PresetChoice).collect();
         let battery: Vec<Element<'_, Message>> = vec![
-            toggle_row(
+            self.toggle_row(
                 "Экономить заряд",
                 "На батарее переключаться на более лёгкий профиль.",
                 saver,
@@ -1908,7 +2029,7 @@ impl SettingsApp {
                 .padding([6, 12]),
                 saver,
             ),
-            toggle_row(
+            self.toggle_row(
                 "Уведомлять о переключении",
                 "",
                 p.battery_notify,
@@ -1923,14 +2044,14 @@ impl SettingsApp {
             group(
                 "Система",
                 vec![
-                    toggle_row(
+                    self.toggle_row(
                         "Показывать на скриншотах и записи экрана",
                         "Работает в KWin и Windows.",
                         p.show_in_screenshots,
                         Message::ShowInScreenshotsToggled,
                         true,
                     ),
-                    toggle_row(
+                    self.toggle_row(
                         "Пауза при блокировке экрана",
                         "",
                         p.pause_on_screen_lock,
@@ -2026,7 +2147,7 @@ impl SettingsApp {
             let toggle_name = name.clone();
             let fps_name = name.clone();
             rows.push(stacked(
-                toggle_row(
+                self.toggle_row(
                     name,
                     about,
                     enabled,
@@ -2232,6 +2353,115 @@ fn radio_mark<'a>(active: bool) -> Element<'a, Message> {
         .into()
 }
 
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    Color {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
+
+/// Compact switch drawn from containers; `pos` is 0.0 (off) ..= 1.0 (on), animated by caller.
+fn switch<'a>(pos: f32, enabled: bool, msg: Option<Message>) -> Element<'a, Message> {
+    const WIDTH: f32 = 36.0;
+    const HEIGHT: f32 = 20.0;
+    const KNOB: f32 = 14.0;
+    const INSET: f32 = 2.0;
+    let (track, border, knob) = if enabled {
+        (
+            mix(BG_CONTROL, ACCENT, pos),
+            mix(BORDER_STRONG, ACCENT, pos),
+            mix(KNOB_OFF, TEXT_PRIMARY, pos),
+        )
+    } else {
+        (
+            mix(BG_CONTROL, Color { a: 0.45, ..ACCENT }, pos),
+            mix(BORDER_SUBTLE, Color::TRANSPARENT, pos),
+            TEXT_MUTED,
+        )
+    };
+    // 1px border + inset on each side.
+    let travel = WIDTH - 2.0 * (INSET + 1.0) - KNOB;
+    let knob = container(space::horizontal().width(KNOB).height(KNOB)).style(move |_| {
+        container::Style {
+            background: Some(Background::Color(knob)),
+            border: Border {
+                radius: 999.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    });
+    let track = container(row![space::horizontal().width(travel * pos), knob])
+        .padding(INSET + 1.0)
+        .width(WIDTH)
+        .height(HEIGHT)
+        .align_y(Alignment::Center)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(track)),
+            border: Border {
+                color: border,
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            ..Default::default()
+        });
+    button(track)
+        .on_press_maybe(msg)
+        .padding(0)
+        .style(|_, _| button::Style::default())
+        .into()
+}
+
+/// Stepped drop shadow (rgba 0,0,0 ≈0.45 at the edge, offset down) built from nested quads.
+/// A blurred `Shadow` here got painted over the bar by tiny-skia's partial redraws.
+fn soft_shadow<'a>(content: impl Into<Element<'a, Message>>, alpha: f32) -> Element<'a, Message> {
+    let mut el: Element<'a, Message> = content.into();
+    for ring in 1..=3u8 {
+        let grow = f32::from(ring);
+        el = container(el)
+            .padding(Padding {
+                top: 0.0,
+                right: 2.0,
+                bottom: 3.0,
+                left: 2.0,
+            })
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.15 * alpha,
+                ))),
+                border: Border {
+                    radius: (CARD_RADIUS + 2.0 * grow).into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .into();
+    }
+    container(el)
+        .width(Length::Fill)
+        .max_width(CONTENT_MAX_WIDTH + 12.0)
+        .into()
+}
+
+fn faded_button(kind: Kind, alpha: f32) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme: &Theme, status: button::Status| {
+        let mut style = action_button_style(kind)(theme, status);
+        let fade = |c: Color| Color { a: c.a * alpha, ..c };
+        if let Some(Background::Color(c)) = style.background {
+            style.background = Some(Background::Color(fade(c)));
+        }
+        style.text_color = fade(style.text_color);
+        style.border.color = fade(style.border.color);
+        style
+    }
+}
+
 fn btn<'a>(label: &'a str, kind: Kind, msg: Option<Message>) -> button::Button<'a, Message> {
     button(text(label).size(13))
         .on_press_maybe(msg)
@@ -2395,23 +2625,6 @@ fn control_row<'a>(
         .spacing(16)
         .align_y(Alignment::Center)
         .into()
-}
-
-fn toggle_row<'a>(
-    label: impl Into<String>,
-    hint: impl Into<String>,
-    value: bool,
-    on_toggle: impl Fn(bool) -> Message + 'a,
-    enabled: bool,
-) -> Element<'a, Message> {
-    control_row(
-        label,
-        hint,
-        toggler(value)
-            .on_toggle_maybe(enabled.then_some(on_toggle))
-            .style(styled_toggler),
-        enabled,
-    )
 }
 
 fn value_row<'a>(label: &'a str, value: String) -> Element<'a, Message> {
@@ -2714,6 +2927,10 @@ mod tests {
             dirty_unsaved: false,
             saved: Config::default(),
             bar_dismissed: false,
+            bar: Animation::new(false),
+            saved_at: None,
+            switches: HashMap::new(),
+            now: Instant::now(),
             focus_rx: Arc::new(Mutex::new(rx)),
         };
 
@@ -2766,6 +2983,10 @@ mod tests {
             dirty_unsaved: false,
             saved: Config::default(),
             bar_dismissed: false,
+            bar: Animation::new(false),
+            saved_at: None,
+            switches: HashMap::new(),
+            now: Instant::now(),
             focus_rx: Arc::new(Mutex::new(rx)),
         }
     }
@@ -2796,6 +3017,29 @@ mod tests {
         assert!((app.config.snow.accumulation_rate - 2.0).abs() < 1e-4);
         assert!(!app.section_differs(Tab::SnowPhysics));
         assert!(app.section_differs(Tab::DriftsAndInput));
+    }
+
+    #[test]
+    fn modified_badge_clears_on_clean_preset() {
+        let mut app = offline_app();
+        assert!(!app.preset_modified());
+        let _ = app.update(Message::IntensityChanged(1.4));
+        assert!(app.preset_modified());
+        let _ = app.update(Message::ApplyPreset(PresetKind::High));
+        assert_eq!(app.config.active_preset, PresetKind::High);
+        assert!(!app.preset_modified());
+    }
+
+    #[test]
+    fn switch_click_applies_value_and_starts_animation() {
+        let mut app = offline_app();
+        let _ = app.update(Message::Switch {
+            key: "Блеск на сугробах".to_string(),
+            on: false,
+            then: Box::new(Message::DriftSparklesToggled(false)),
+        });
+        assert!(!app.config.snow.drift_sparkles);
+        assert!(app.switches["Блеск на сугробах"].is_animating(app.now));
     }
 
     #[test]
