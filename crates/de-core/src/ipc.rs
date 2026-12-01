@@ -9,6 +9,9 @@ use crate::config::Config;
 use crate::presets::PresetKind;
 use crate::types::{RuntimeStatus, WindowRect};
 
+#[cfg(windows)]
+pub mod windows;
+
 /// Maximum single IPC frame size (4 MiB) to guard against malformed streams.
 pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 

@@ -1,13 +1,19 @@
 //! Local IPC server for live communication with `desktopeffects --settings`.
 
+#[cfg(not(windows))]
 use std::sync::mpsc;
+#[cfg(windows)]
+use tokio::sync::oneshot;
 
 use de_core::ipc::{IpcRequest, IpcResponse};
 
 /// Pending request from a connected IPC client waiting for the daemon's response.
 pub struct IncomingIpcRequest {
     pub request: IpcRequest,
+    #[cfg(not(windows))]
     pub reply_tx: mpsc::Sender<IpcResponse>,
+    #[cfg(windows)]
+    pub reply_tx: oneshot::Sender<IpcResponse>,
 }
 
 #[cfg(unix)]
@@ -149,13 +155,20 @@ mod unix_impl {
 #[cfg(unix)]
 pub use unix_impl::IpcServerHandle;
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[path = "ipc_server/windows.rs"]
+mod windows_impl;
+
+#[cfg(windows)]
+pub use windows_impl::IpcServerHandle;
+
+#[cfg(not(any(unix, windows)))]
 pub struct IpcServerHandle;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl IpcServerHandle {
     pub fn start(_req_tx: mpsc::Sender<IncomingIpcRequest>) -> anyhow::Result<Self> {
-        tracing::warn!("Named Pipe IPC listener is not yet enabled on this OS");
+        tracing::warn!("IPC listener is not enabled on this OS");
         Ok(Self)
     }
 }
