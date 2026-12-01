@@ -9,7 +9,7 @@
 - Сервер. `src/ipc_server.rs:152-159`: на не-unix `IpcServerHandle::start` только пишет предупреждение и возвращает пустой хендл.
 - Единственный экземпляр. Защита `SettingsSingleInstanceGuard` в `crates/de-ui` работает только на unix (`#[cfg(unix)]` для `Drop`). На не-unix `start` возвращает `Some(Self)` без блокировки. `try_focus_existing_settings` тоже имеет ветку `#[cfg(not(unix))]`. Поэтому на Windows может работать несколько окон настроек.
 - Запись. Каждое «Сохранить» переписывает весь файл (`crates/de-core/src/config.rs:350-366`). Побеждает последний записавший.
-- Сборка. По данным задачи, на текущей ветке `de-platform` под Windows не собирается (импорты `windows` в `crates/de-platform/src/windows/mod.rs:79-89`). Это не проверено в данной работе. Исправления есть в `origin/codex/fix-windows-build`: коммиты `6c7a2ae`, `72ad7d7`, `819046d`. Этот ADR применяется после слияния той ветки.
+- Сборка. На текущей ветке `de-platform` под Windows не собирается: `cargo check --workspace` на Windows падает с 5 ошибками в `de-platform` (импорты `windows` в `crates/de-platform/src/windows/mod.rs`: неразрешенные `windows::Win32::Foundation::BOOL`, `Graphics::Dwm::DwmExtendFrameIntoClientArea`, `UI::Controls`; несоответствие типов; небезопасный вызов `enumerate_windows`). Исправления есть в `origin/codex/fix-windows-build`: коммиты `6c7a2ae`, `72ad7d7`, `819046d`. Этот ADR применяется после слияния той ветки.
 
 ## Решение (предлагается)
 

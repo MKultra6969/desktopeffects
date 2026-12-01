@@ -45,7 +45,7 @@ pub(crate) fn nav_item<'a>(
     button(
         row![
             icon(glyph, if active { ACCENT_BRIGHT } else { TEXT_SECONDARY }),
-            text(label).size(14),
+            text(label).size(13),
         ]
         .spacing(10)
         .align_y(Alignment::Center),
@@ -405,7 +405,11 @@ pub(crate) fn list_editor<'a>(
         let mut chips = row![].spacing(6);
         for (idx, item) in items.iter().enumerate() {
             chips = chips.push(
-                button(text(format!("{item}  ×")).size(12))
+                button(
+                    text(format!("{item}  ×"))
+                        .size(12)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                )
                     .on_press(on_remove(idx))
                     .padding([4, 10])
                     .style(chip_button_style),

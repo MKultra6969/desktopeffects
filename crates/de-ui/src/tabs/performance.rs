@@ -214,7 +214,11 @@ impl SettingsApp {
         for class in &self.open_window_classes {
             col = col.push(
                 row![
-                    text(class).size(13).color(TEXT_PRIMARY).width(Length::Fill),
+                    text(class)
+                        .size(13)
+                        .color(TEXT_PRIMARY)
+                        .width(Length::Fill)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                     small_btn(
                         "В исключения",
                         Message::AddWindowClassFromPicker(class.clone()),

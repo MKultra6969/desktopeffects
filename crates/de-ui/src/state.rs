@@ -73,6 +73,14 @@ pub enum Message {
     TogglePaused,
     BlowAway,
     SaveConfig,
+    /// The window's close button was pressed (`exit_on_close_request` is off).
+    CloseRequested(window::Id),
+    /// Unsaved-changes bar: save, then close once the save succeeded.
+    SaveAndClose,
+    /// Unsaved-changes bar: close and discard the edits.
+    CloseWithoutSaving,
+    /// Unsaved-changes bar: back to the normal bar (also Esc).
+    CancelClose,
     /// The 800 ms "Сохранено" flash ended; only subscribed while `saved_flash` is set.
     SavedFlashElapsed,
     // Scene selection & mixing
@@ -213,6 +221,10 @@ pub(crate) struct SettingsApp {
     /// Modified time of config.toml when `saved` was last read or written by this window.
     pub(crate) disk_mtime: Option<SystemTime>,
     pub(crate) bar_dismissed: bool,
+    /// A close was requested with unsaved edits; the bar asks whether to close anyway.
+    pub(crate) close_armed: bool,
+    /// "Save and close" was chosen; exit once the save has succeeded.
+    pub(crate) close_after_save: bool,
     /// Openness of the floating save bar (true = shown).
     pub(crate) bar: Animation<bool>,
     /// Set by a successful save; the bar shows "Сохранено" until the next edit.
@@ -258,6 +270,8 @@ impl SettingsApp {
             saved,
             disk_mtime: config_mtime(),
             bar_dismissed: false,
+            close_armed: false,
+            close_after_save: false,
             bar: Animation::new(false).easing(Easing::EaseOutCubic),
             saved_at: None,
             saved_flash: false,
@@ -286,6 +300,7 @@ impl SettingsApp {
         Subscription::batch([
             iced::time::every(Duration::from_millis(450)).map(|_| Message::PollDaemon),
             window::open_events().map(Message::WindowOpened),
+            window::close_requests().map(Message::CloseRequested),
             keyboard::listen().map(Message::Key),
             // Frames only while animating: an idle window does not redraw.
             if animating {
@@ -310,6 +325,8 @@ impl SettingsApp {
         self.status_banner.clear();
         self.dirty_unsaved = self.config != self.saved;
         self.bar_dismissed = false;
+        self.close_armed = false;
+        self.close_after_save = false;
         self.saved_at = None;
         self.saved_flash = false;
     }
@@ -471,7 +488,17 @@ impl SettingsApp {
         }
         self.sync_bar();
         let live = self.drive_live();
-        Task::batch([task, live])
+        let mut tasks = vec![task, live];
+        if self.close_after_save {
+            if !self.status_banner.is_empty() {
+                // Save failed: keep the window open so the error and the retry stay visible.
+                self.close_after_save = false;
+            } else if !self.dirty_unsaved {
+                tasks.push(iced::exit());
+                self.close_after_save = false;
+            }
+        }
+        Task::batch(tasks)
     }
 
     pub(crate) fn handle(&mut self, message: Message) -> Task<Message> {
@@ -562,8 +589,13 @@ impl SettingsApp {
                 }
                 // Only events no widget captured arrive here: a focused text_input eats the first Esc
                 // (unfocus), so the next Esc dismisses the bar.
-                if key == keyboard::Key::Named(key::Named::Escape) && self.dirty_unsaved {
-                    self.bar_dismissed = true;
+                if key == keyboard::Key::Named(key::Named::Escape) {
+                    if self.close_armed {
+                        self.close_armed = false;
+                        self.close_after_save = false;
+                    } else if self.dirty_unsaved {
+                        self.bar_dismissed = true;
+                    }
                 }
             }
             Message::Key(_) => {}
@@ -611,6 +643,24 @@ impl SettingsApp {
                     Err(err) => self.status_banner = format!("Не удалось сохранить: {err}"),
                 }
                 self.finish_save();
+            }
+            Message::CloseRequested(_) => {
+                // Clean config, or the second close while the question is shown: close now.
+                if !self.dirty_unsaved || self.close_armed {
+                    return iced::exit();
+                }
+                self.close_armed = true;
+                self.bar_dismissed = false;
+                self.status_banner.clear();
+            }
+            Message::CloseWithoutSaving => return iced::exit(),
+            Message::CancelClose => {
+                self.close_armed = false;
+                self.close_after_save = false;
+            }
+            Message::SaveAndClose => {
+                self.close_after_save = true;
+                return self.handle(Message::SaveConfig);
             }
             Message::SavedFlashElapsed => self.saved_flash = false,
             Message::SceneSelected(mode) => {

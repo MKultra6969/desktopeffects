@@ -55,6 +55,8 @@ pub fn run_settings_ui() -> anyhow::Result<()> {
     .theme(SettingsApp::theme)
     .subscription(SettingsApp::subscription)
     .window(window::Settings {
+        // Close requests go through `Message::CloseRequested` so unsaved edits can be guarded.
+        exit_on_close_request: false,
         size: Size::new(960.0, 680.0),
         min_size: Some(Size::new(820.0, 560.0)),
         icon: app_icon,

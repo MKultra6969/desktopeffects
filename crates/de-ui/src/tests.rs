@@ -6,8 +6,8 @@ use de_core::ipc::IpcResponse;
 use de_core::presets::PresetKind;
 use de_core::types::RuntimeStatus;
 use de_core::types::SceneMode;
-use iced::Animation;
 use iced::time::Instant;
+use iced::{Animation, window};
 
 use crate::state::{Derived, IpcOp, Message, SettingsApp, SwitchId, Tab, sanitize, wind_slider_pos};
 
@@ -27,6 +27,8 @@ fn settings_app_updates_sliders_and_blacklist_cleanly() {
         saved: Config::default(),
         disk_mtime: None,
         bar_dismissed: false,
+        close_armed: false,
+        close_after_save: false,
         bar: Animation::new(false),
         saved_at: None,
         saved_flash: false,
@@ -91,6 +93,8 @@ fn offline_app() -> SettingsApp {
         saved: Config::default(),
         disk_mtime: None,
         bar_dismissed: false,
+        close_armed: false,
+        close_after_save: false,
         bar: Animation::new(false),
         saved_at: None,
         saved_flash: false,
@@ -235,6 +239,33 @@ fn reset_atmosphere_keeps_particle_budget() {
     let _ = app.update(Message::ResetSection);
     assert!(app.config.quality.icicles_enabled);
     assert_eq!(app.config.quality.max_particles_per_monitor, 12_345);
+}
+
+#[test]
+fn close_request_without_changes_does_not_arm() {
+    let mut app = offline_app();
+    let _ = app.update(Message::CloseRequested(window::Id::unique()));
+    assert!(!app.close_armed);
+}
+
+#[test]
+fn close_request_with_changes_arms_then_cancel() {
+    let mut app = offline_app();
+    let _ = app.update(Message::IntensityChanged(1.4));
+    let _ = app.update(Message::CloseRequested(window::Id::unique()));
+    assert!(app.close_armed && !app.bar_dismissed);
+    let _ = app.update(Message::CancelClose);
+    assert!(!app.close_armed);
+}
+
+#[test]
+fn edit_disarms_close() {
+    let mut app = offline_app();
+    let _ = app.update(Message::IntensityChanged(1.4));
+    let _ = app.update(Message::CloseRequested(window::Id::unique()));
+    assert!(app.close_armed);
+    let _ = app.update(Message::IntensityChanged(1.2));
+    assert!(!app.close_armed);
 }
 
 #[test]

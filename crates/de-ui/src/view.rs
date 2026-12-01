@@ -133,29 +133,63 @@ impl SettingsApp {
             .height(30)
             .align_y(Alignment::Center)
         } else {
+            let question = if self.close_armed {
+                "Закрыть без сохранения?"
+            } else {
+                "Есть несохранённые изменения"
+            };
             let (message, color) = if self.status_banner.is_empty() {
-                ("Есть несохранённые изменения".to_string(), TEXT_PRIMARY)
+                (question.to_string(), TEXT_PRIMARY)
             } else {
                 (self.status_banner.clone(), STATUS_WARN)
             };
-            row![
+            let bar_row = row![
                 status_dot(fade(ACCENT_BRIGHT)),
                 text(message).size(13).color(fade(color)).width(Length::Fill),
-                button(text("Сбросить").size(13))
-                    .on_press(Message::DiscardChanges)
-                    .padding([7, 14])
-                    .style(faded_button(Kind::Ghost, alpha)),
-                button(text("Сохранить").size(13))
-                    .on_press(Message::SaveConfig)
-                    .padding([7, 14])
-                    .style(faded_button(Kind::Primary, alpha)),
-                button(icon(Icon::Close, fade(TEXT_SECONDARY)))
-                    .on_press(Message::DismissBar)
-                    .padding(6)
-                    .style(faded_button(Kind::Ghost, alpha)),
             ]
             .spacing(8)
-            .align_y(Alignment::Center)
+            .align_y(Alignment::Center);
+            if self.close_armed {
+                bar_row
+                    .push(
+                        button(text("Сохранить и закрыть").size(13))
+                            .on_press(Message::SaveAndClose)
+                            .padding([7, 14])
+                            .style(faded_button(Kind::Primary, alpha)),
+                    )
+                    .push(
+                        button(text("Закрыть без сохранения").size(13))
+                            .on_press(Message::CloseWithoutSaving)
+                            .padding([7, 14])
+                            .style(faded_button(Kind::Ghost, alpha)),
+                    )
+                    .push(
+                        button(icon(Icon::Close, fade(TEXT_SECONDARY)))
+                            .on_press(Message::CancelClose)
+                            .padding(6)
+                            .style(faded_button(Kind::Ghost, alpha)),
+                    )
+            } else {
+                bar_row
+                    .push(
+                        button(text("Сбросить").size(13))
+                            .on_press(Message::DiscardChanges)
+                            .padding([7, 14])
+                            .style(faded_button(Kind::Ghost, alpha)),
+                    )
+                    .push(
+                        button(text("Сохранить").size(13))
+                            .on_press(Message::SaveConfig)
+                            .padding([7, 14])
+                            .style(faded_button(Kind::Primary, alpha)),
+                    )
+                    .push(
+                        button(icon(Icon::Close, fade(TEXT_SECONDARY)))
+                            .on_press(Message::DismissBar)
+                            .padding(6)
+                            .style(faded_button(Kind::Ghost, alpha)),
+                    )
+            }
         };
         let bar = container(content)
             .padding([10, 14])
@@ -209,7 +243,7 @@ impl SettingsApp {
         let controls = row![
             compact_btn(
                 if self.status.paused { Icon::Play } else { Icon::Pause },
-                if self.status.paused { "Продолжить" } else { "Пауза" },
+                if self.status.paused { "Пуск" } else { "Пауза" },
                 online.then_some(Message::TogglePaused),
             ),
             compact_btn(Icon::Wind, "Порыв", online.then_some(Message::BlowAway)),
