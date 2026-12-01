@@ -106,15 +106,22 @@ impl GpuContext {
         let surface: Surface<'static> = unsafe { self.instance.create_surface_unsafe(target)? };
 
         if self.adapter.is_none() || self.device.is_none() || self.queue.is_none() {
+            // Some Windows systems have an integrated Vulkan driver that fails during
+            // device creation. Prefer the discrete GPU when one is available.
+            let (preferred_power, fallback_power) = if cfg!(target_os = "windows") {
+                (PowerPreference::HighPerformance, PowerPreference::LowPower)
+            } else {
+                (PowerPreference::LowPower, PowerPreference::HighPerformance)
+            };
             let adapter = pollster::block_on(self.instance.request_adapter(&RequestAdapterOptions {
-                power_preference: PowerPreference::LowPower,
+                power_preference: preferred_power,
                 compatible_surface: Some(&surface),
                 force_fallback_adapter: false,
                 apply_limit_buckets: false,
             }))
             .or_else(|_| {
                 pollster::block_on(self.instance.request_adapter(&RequestAdapterOptions {
-                    power_preference: PowerPreference::HighPerformance,
+                    power_preference: fallback_power,
                     compatible_surface: Some(&surface),
                     force_fallback_adapter: false,
                     apply_limit_buckets: false,
