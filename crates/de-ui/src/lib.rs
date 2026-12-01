@@ -1227,9 +1227,7 @@ impl SettingsApp {
 
         button(
             row![
-                text(if active { "●" } else { "○" })
-                    .size(13)
-                    .color(if active { ACCENT } else { TEXT_MUTED }),
+                radio_mark(active),
                 column![
                     text(preset.label())
                         .size(14)
@@ -1337,11 +1335,11 @@ impl SettingsApp {
                             Message::WindDirectionChanged,
                         ),
                         segmented(vec![
-                            ("←", near(180.0), Message::WindDirectionChanged(180.0)),
-                            ("↙", near(135.0), Message::WindDirectionChanged(135.0)),
-                            ("↓", near(90.0), Message::WindDirectionChanged(90.0)),
-                            ("↘", near(45.0), Message::WindDirectionChanged(45.0)),
-                            ("→", near(0.0), Message::WindDirectionChanged(0.0)),
+                            ("Влево", near(180.0), Message::WindDirectionChanged(180.0)),
+                            ("Влево-вниз", near(135.0), Message::WindDirectionChanged(135.0)),
+                            ("Вниз", near(90.0), Message::WindDirectionChanged(90.0)),
+                            ("Вправо-вниз", near(45.0), Message::WindDirectionChanged(45.0)),
+                            ("Вправо", near(0.0), Message::WindDirectionChanged(0.0)),
                         ]),
                     ]
                     .spacing(12)
@@ -1779,7 +1777,11 @@ impl SettingsApp {
         let mut col = column![
             row![
                 label_block("Открытые окна", "Добавьте приложение в один из списков выше."),
-                btn("Обновить", Kind::Secondary, Some(Message::FetchOpenWindows)),
+                btn(
+                    "Обновить",
+                    Kind::Secondary,
+                    self.daemon_connected.then_some(Message::FetchOpenWindows),
+                ),
             ]
             .spacing(16)
             .align_y(Alignment::Center),
@@ -1913,6 +1915,32 @@ fn nav_item<'a>(label: &'a str, tab: Tab, current: Tab) -> Element<'a, Message> 
         .padding([8, 12])
         .width(Length::Fill)
         .style(nav_button_style(tab == current))
+        .into()
+}
+
+/// Drawn radio indicator; text glyphs (●/○) render at uneven widths across fonts.
+fn radio_mark<'a>(active: bool) -> Element<'a, Message> {
+    let dot = container(space::horizontal().width(6).height(6)).style(move |_| {
+        container::Style {
+            background: active.then_some(Background::Color(ON_ACCENT)),
+            border: Border {
+                radius: 999.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    });
+    container(dot)
+        .center(16)
+        .style(move |_| container::Style {
+            background: active.then_some(Background::Color(ACCENT)),
+            border: Border {
+                color: if active { ACCENT } else { BORDER_STRONG },
+                width: 1.5,
+                radius: 999.0.into(),
+            },
+            ..Default::default()
+        })
         .into()
 }
 
