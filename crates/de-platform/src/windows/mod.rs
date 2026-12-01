@@ -65,7 +65,6 @@ mod win32_impl {
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::num::NonZeroIsize;
-    use std::ptr::NonNull;
     use std::time::Instant;
 
     use de_core::policy::{is_own_overlay_class, update_cursor_velocity};
@@ -76,7 +75,7 @@ mod win32_impl {
     };
     use tray_icon::TrayIconBuilder;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{
         DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmExtendFrameIntoClientArea,
         DwmGetWindowAttribute,
@@ -95,7 +94,7 @@ mod win32_impl {
         PeekMessageW, RegisterClassExW, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes,
         ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WNDCLASSEXW, WS_POPUP,
     };
-    use windows::core::{PCWSTR, w};
+    use windows::core::{BOOL, PCWSTR, w};
 
     use super::{
         ac_line_status_to_on_battery, assign_bottom_up_z_order, is_win32_shell_class,
@@ -156,7 +155,7 @@ mod win32_impl {
                     )
                     .map_err(|e| PlatformError::InitFailed(format!("CreateWindowExW: {e}")))?;
 
-                    let _ = SetLayeredWindowAttributes(hwnd, None, 255, LWA_ALPHA);
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
                     let margins = MARGINS {
                         cxLeftWidth: -1,
                         cxRightWidth: -1,
@@ -384,7 +383,7 @@ mod win32_impl {
         list
     }
 
-    unsafe fn enumerate_windows() -> Vec<WindowRect> {
+    fn enumerate_windows() -> Vec<WindowRect> {
         let mut list: Vec<WindowRect> = Vec::new();
         unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
             if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
