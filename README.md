@@ -6,18 +6,12 @@
 
 **GPU-accelerated, click-through desktop snow, rain, and atmospheric overlay for multi-monitor desktops.**
 
-[![CI](https://img.shields.io/github/actions/workflow/status/MKultra6969/desktopeffects/ci.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=CI)](https://github.com/MKultra6969/desktopeffects/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/MKultra6969/desktopeffects?include_prereleases&style=for-the-badge&logo=github&color=58a6ff&label=Release)](https://github.com/MKultra6969/desktopeffects/releases)
 [![License: WTFPL](https://img.shields.io/badge/License-WTFPL-brightgreen.svg?style=for-the-badge)](LICENSE)
-[![Rust 2024](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![wgpu + WGSL](https://img.shields.io/badge/GPU-wgpu%20%2B%20WGSL-blueviolet.svg?style=for-the-badge&logo=vulkan&logoColor=white)](https://wgpu.rs/)
-[![iced](https://img.shields.io/badge/UI-iced-00add8.svg?style=for-the-badge)](https://iced.rs/)
 
 ![Linux](https://img.shields.io/badge/Linux-X11%20%7C%20KDE%20Wayland%20%7C%20GNOME%20Wayland-FCC624?style=flat-square&logo=linux&logoColor=black)
 ![Windows](https://img.shields.io/badge/Windows-Win32%20Overlay-0078D6?style=flat-square&logo=windows&logoColor=white)
-[![GitHub Stars](https://img.shields.io/github/stars/MKultra6969/desktopeffects?style=flat-square&logo=github)](https://github.com/MKultra6969/desktopeffects/stargazers)
-[![Open Issues](https://img.shields.io/github/issues/MKultra6969/desktopeffects?style=flat-square&logo=github)](https://github.com/MKultra6969/desktopeffects/issues)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](https://github.com/MKultra6969/desktopeffects/pulls)
+
 
 <br />
 
