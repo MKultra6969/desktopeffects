@@ -1,0 +1,114 @@
+name: Bug Report
+description: Report a crash, visual glitch, IPC failure, or unexpected runtime behavior
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Please fill in as much detail as possible so we can reproduce and fix it quickly.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: A clear and concise description of what happened.
+      placeholder: e.g., Snow overlay freezes after waking from sleep or clicking --settings crashes...
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Exact steps to trigger the issue.
+      placeholder: |
+        1. Start daemon with `desktopeffects --debug`
+        2. Switch scene mode to Rain + Liquid Glass
+        3. Drag a window across monitors...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. actual behavior
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Desktop Environment / Backend
+      options:
+        - Linux X11
+        - Linux KDE Plasma (Wayland)
+        - Linux GNOME (Wayland)
+        - Windows (Win32)
+        - Other / Custom compositor
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_source
+    attributes:
+      label: Build / Installation Source
+      options:
+        - GitHub Release bundle (glibc)
+        - GitHub Release bundle (musl)
+        - Built from source (main)
+        - Built from source (feature branch)
+        - Package (AUR / RPM / DEB)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: scene_mode
+    attributes:
+      label: Active Scene & Preset
+      multiple: true
+      options:
+        - Snow
+        - Rain
+        - Snow + Rain (Mix)
+        - "Preset: Pentium"
+        - "Preset: Low"
+        - "Preset: Mid"
+        - "Preset: High"
+        - "Preset: SUPERMEGAULTRA"
+        - "Preset: Custom"
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS, Compositor & GPU Driver
+      description: Distro / Windows version, DE/compositor version, GPU model, and Vulkan driver (Mesa / NVIDIA / etc.).
+      placeholder: e.g., Arch Linux, GNOME 47 (Wayland), AMD RX 6700 XT (Mesa RADV 24.3)
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs & Diagnostic Output
+      description: |
+        Run `desktopeffects --debug 2>&1 | tee desktopeffects.log` (and on GNOME Wayland also `gnome-extensions info desktopeffects@desktopeffects.org`).
+      render: shell
+      placeholder: Paste logs and `echo "SESSION=$XDG_SESSION_TYPE DESKTOP=$XDG_CURRENT_DESKTOP"` output here...
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots / Screen Recording
+      description: Drag and drop screenshots or short clips here if this is a visual glitch.
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission checklist
+      options:
+        - label: I checked existing open and closed issues for duplicates.
+          required: true
+        - label: I tested with the latest available build or commit.
+          required: false

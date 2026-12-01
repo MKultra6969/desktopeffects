@@ -1,0 +1,67 @@
+name: Platform & Compositor Compatibility
+description: Report issues with X11, KDE Wayland, GNOME Wayland, Windows, multi-monitor scaling, or click-through
+title: "[Platform]: "
+labels: ["platform", "compatibility", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for window tracking, click-through input passthrough, DPI/fractional scaling, multi-monitor layout, GNOME Shell extension, KWin bridge, or tray/panel integration issues.
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Target Backend / Compositor
+      options:
+        - Linux GNOME Wayland (GnomeBridge + desktopeffects@desktopeffects.org)
+        - Linux KDE Plasma Wayland (wlr-layer-shell + KWinBridge)
+        - Linux X11 (x11rb + XFixes + RandR + XInput2)
+        - Other Wayland Compositor (Hyprland / Sway / Niri / COSMIC)
+        - Windows 10 / 11 (Win32)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: symptom
+    attributes:
+      label: Affected Area
+      multiple: true
+      options:
+        - Click-through / mouse input blocked
+        - Overlay positioning / Alt+Tab / Overview visibility
+        - Window occlusion / snow ledges misaligned
+        - Multi-monitor or mixed refresh rate (e.g., 144 Hz + 60 Hz)
+        - Fractional / HiDPI scaling
+        - Fullscreen pause / blacklist / whitelist detection
+        - Tray icon / GNOME top-panel indicator
+        - Screenshot privacy (`show_in_screenshots`)
+        - GNOME extension install / enablement
+    validations:
+      required: true
+
+  - type: textarea
+    id: monitor_setup
+    attributes:
+      label: Monitor & Scaling Layout
+      description: Resolutions, refresh rates, relative positions, and DPI/fractional scale factors.
+      placeholder: e.g., Primary 2560x1440@144Hz (125%), Secondary 1920x1080@60Hz (100%)
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Detailed Description
+      description: Explain what happens on your desktop environment and how to reproduce it.
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Session & Diagnostic Output
+      description: |
+        Include `echo "SESSION=$XDG_SESSION_TYPE DESKTOP=$XDG_CURRENT_DESKTOP"`, `desktopeffects --debug` output, and (for GNOME) `gnome-extensions info desktopeffects@desktopeffects.org`.
+      render: shell
+    validations:
+      required: true

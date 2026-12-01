@@ -3,8 +3,8 @@ Version:        0.1.0
 Release:        1%{?dist}
 Summary:        GPU-accelerated click-through desktop snow and winter overlay
 
-License:        MIT OR Apache-2.0
-URL:            https://github.com/desktopeffects/desktopeffects
+License:        WTFPL
+URL:            https://github.com/MKultra6969/desktopeffects
 
 Requires:       vulkan-loader
 Requires:       libxkbcommon

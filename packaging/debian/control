@@ -4,7 +4,7 @@ Priority: optional
 Maintainer: DesktopEffects Maintainers <maintainers@desktopeffects.org>
 Build-Depends: debhelper-compat (= 13), cargo, rustc
 Standards-Version: 4.6.2
-Homepage: https://github.com/desktopeffects/desktopeffects
+Homepage: https://github.com/MKultra6969/desktopeffects
 
 Package: desktopeffects
 Architecture: any
