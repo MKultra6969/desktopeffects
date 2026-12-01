@@ -253,7 +253,7 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
 
     let (ipc_tx, ipc_rx) = mpsc::channel::<IncomingIpcRequest>();
     let _ipc_server = IpcServerHandle::start(ipc_tx)
-        .context("failed to bind local IPC socket")?;
+        .context("failed to bind local IPC endpoint")?;
 
     let mut backend: Box<dyn OverlayBackend> =
         create_platform_overlay_backend(cli.backend_override, config.active_preset)

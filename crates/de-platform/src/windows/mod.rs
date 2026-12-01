@@ -1,4 +1,4 @@
-//! Windows platform backend (`windows-rs` + `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`,
+//! Windows platform backend (click-through DirectComposition windows,
 //! `EnumWindows` + `DWMWA_EXTENDED_FRAME_BOUNDS`, `GetCursorPos`, `GetSystemPowerStatus`, `tray-icon`).
 
 use de_core::types::{MonitorInfo, WindowRect};
@@ -6,8 +6,8 @@ use de_core::types::{MonitorInfo, WindowRect};
 /// Computes Win32 extended window style flags for a topmost, click-through, toolwindow overlay.
 pub const fn overlay_ex_style_flags() -> u32 {
     // WS_EX_TOPMOST (0x8) | WS_EX_TRANSPARENT (0x20) | WS_EX_TOOLWINDOW (0x80)
-    // | WS_EX_LAYERED (0x80000) | WS_EX_NOACTIVATE (0x08000000)
-    0x0000_0008 | 0x0000_0020 | 0x0000_0080 | 0x0008_0000 | 0x0800_0000
+    // | WS_EX_LAYERED (0x80000) | WS_EX_NOREDIRECTIONBITMAP (0x200000) | WS_EX_NOACTIVATE (0x08000000)
+    0x0000_0008 | 0x0000_0020 | 0x0000_0080 | 0x0008_0000 | 0x0020_0000 | 0x0800_0000
 }
 
 /// Converts Win32 `SYSTEM_POWER_STATUS::ACLineStatus` (`0` = offline/battery, `1` = online/AC, `255` = unknown)
@@ -77,8 +77,7 @@ mod win32_impl {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{
-        DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmExtendFrameIntoClientArea,
-        DwmGetWindowAttribute,
+        DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
     };
     use windows::Win32::Graphics::Gdi::{
         DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, HDC,
@@ -86,7 +85,6 @@ mod win32_impl {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-    use windows::Win32::UI::Controls::MARGINS;
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
@@ -156,13 +154,6 @@ mod win32_impl {
                     .map_err(|e| PlatformError::InitFailed(format!("CreateWindowExW: {e}")))?;
 
                     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-                    let margins = MARGINS {
-                        cxLeftWidth: -1,
-                        cxRightWidth: -1,
-                        cyTopHeight: -1,
-                        cyBottomHeight: -1,
-                    };
-                    let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
                     windows.insert(mon.id, Win32OverlayWindow { monitor: mon, hwnd });

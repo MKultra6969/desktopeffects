@@ -21,7 +21,7 @@ GPU-accelerated, click-through desktop snow and winter overlay for multi-monitor
   - **Linux KDE Wayland:** `wlr-layer-shell` overlay, temporary runtime KWin script (`KWinBridge`) over D-Bus for window geometry/stacking & cursor, cleanly unloaded on exit.
   - **Linux GNOME Wayland:** `xdg-shell` overlay paired with the bundled GNOME Shell extension (`desktopeffects@desktopeffects.org`) for overlay positioning, cursor, and window list; falls back cleanly to a panel toggle if the extension is not enabled.
   - **Linux Tray & Power:** `StatusNotifierItem` (`ksni`) tray menu and `UPower` battery monitoring.
-  - **Windows:** Win32 layered/transparent/toolwindow overlay (`WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE`), `DwmExtendFrameIntoClientArea`, `EnumDisplayMonitors`, `EnumWindows` + `DWMWA_EXTENDED_FRAME_BOUNDS`, `GetCursorPos`, `GetSystemPowerStatus`, and `tray-icon`.
+  - **Windows:** Click-through Win32 overlay with Direct3D 12 and per-pixel transparency through DirectComposition. Uses `EnumDisplayMonitors`, `EnumWindows` + `DWMWA_EXTENDED_FRAME_BOUNDS`, `GetCursorPos`, `GetSystemPowerStatus`, and `tray-icon`.
 - [`crates/de-ui`](crates/de-ui) — Single-instance `iced` settings application with Overview, Snow, Atmosphere, and Performance/Monitors tabs.
 
 ## Building & Running
