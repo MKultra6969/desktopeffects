@@ -1,10 +1,8 @@
 //! Performance tab, open-windows picker and monitor rows.
 
-use std::collections::{BTreeSet, HashMap};
-
 use de_core::config::FullscreenAction;
 use de_core::presets::PresetKind;
-use de_core::types::{MonitorInfo, PaceMode};
+use de_core::types::PaceMode;
 use iced::widget::{column, pick_list, row, text};
 use iced::{Alignment, Element, Length};
 
@@ -234,56 +232,34 @@ impl SettingsApp {
     }
 
     pub(crate) fn monitor_rows(&self) -> Vec<Element<'_, Message>> {
-        let info: HashMap<&str, &MonitorInfo> = self
-            .status
-            .active_monitors
-            .iter()
-            .map(|m| (m.name.as_str(), m))
-            .collect();
-        let mut names: BTreeSet<String> = self.config.monitors.keys().cloned().collect();
-        names.extend(self.status.active_monitors.iter().map(|m| m.name.clone()));
-
-        if names.is_empty() {
+        if self.derived.monitors.is_empty() {
             return vec![hint("Список мониторов появится, когда демон запущен.")];
         }
 
-        let mut rows = Vec::new();
-        for name in names {
-            let enabled = self.config.is_monitor_enabled(&name);
-            let fps_override = self
-                .config
-                .monitors
-                .get(&name)
-                .and_then(|o| o.fps_cap_override)
-                .unwrap_or(0);
-            let mut about = info
-                .get(name.as_str())
-                .map(|m| format!("{}×{}, {:.0} Гц", m.width, m.height, m.refresh_hz))
-                .unwrap_or_else(|| "Не подключён".to_string());
-            if let Some((_, fps)) = self.status.per_monitor_fps.iter().find(|(n, _)| *n == name) {
-                about = format!("{about} · сейчас {fps:.0} FPS");
-            }
-
-            let toggle_name = name.clone();
-            let fps_name = name.clone();
-            rows.push(stacked(
-                self.toggle_row(
-                    SwitchId::Monitor(name.clone()),
-                    name,
-                    about,
-                    enabled,
-                    move |v| Message::MonitorToggled(toggle_name.clone(), v),
-                    true,
-                ),
-                fps_segments(
-                    fps_override,
-                    move |v| Message::MonitorFpsCapChanged(fps_name.clone(), v),
-                    ("Как везде", 0),
-                    false,
-                    enabled,
-                ),
-            ));
-        }
-        rows
+        self.derived
+            .monitors
+            .iter()
+            .map(|m| {
+                let toggle_name = m.name.clone();
+                let fps_name = m.name.clone();
+                stacked(
+                    self.toggle_row(
+                        SwitchId::Monitor(m.name.clone()),
+                        m.name.clone(),
+                        m.about.clone(),
+                        m.enabled,
+                        move |v| Message::MonitorToggled(toggle_name.clone(), v),
+                        true,
+                    ),
+                    fps_segments(
+                        m.fps_override,
+                        move |v| Message::MonitorFpsCapChanged(fps_name.clone(), v),
+                        ("Как везде", 0),
+                        false,
+                        m.enabled,
+                    ),
+                )
+            })
+            .collect()
     }
 }

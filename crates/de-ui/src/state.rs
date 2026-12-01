@@ -7,7 +7,7 @@ use std::time::Duration;
 use de_core::config::{Config, FullscreenAction};
 use de_core::ipc::{IpcRequest, IpcResponse};
 use de_core::presets::PresetKind;
-use de_core::types::{PaceMode, RuntimeStatus, SceneMode};
+use de_core::types::{MonitorInfo, PaceMode, RuntimeStatus, SceneMode};
 use iced::animation::Easing;
 use iced::keyboard::{self, key};
 use iced::time::Instant;
@@ -168,6 +168,35 @@ impl std::fmt::Display for PresetChoice {
     }
 }
 
+/// Index into `Derived::section_dirty` for the tabs that have a "Сбросить раздел" button.
+pub(crate) fn section_index(tab: Tab) -> Option<usize> {
+    match tab {
+        Tab::SnowPhysics => Some(0),
+        Tab::DriftsAndInput => Some(1),
+        Tab::Rain => Some(2),
+        Tab::Atmosphere => Some(3),
+        Tab::General | Tab::Performance => None,
+    }
+}
+
+/// One row of the Performance tab's monitor list, precomputed from config and status.
+#[derive(Debug, Default)]
+pub(crate) struct MonitorRow {
+    pub(crate) name: String,
+    pub(crate) about: String,
+    pub(crate) enabled: bool,
+    pub(crate) fps_override: u32,
+}
+
+/// Values that depend only on config and status; recomputed once per state change, not per frame.
+#[derive(Debug, Default)]
+pub(crate) struct Derived {
+    pub(crate) preset_modified: bool,
+    /// Indexed by `section_index`.
+    pub(crate) section_dirty: [bool; 4],
+    pub(crate) monitors: Vec<MonitorRow>,
+}
+
 pub(crate) struct SettingsApp {
     pub(crate) tab: Tab,
     pub(crate) config: Config,
@@ -201,6 +230,7 @@ pub(crate) struct SettingsApp {
     pub(crate) live_flush_scheduled: bool,
     /// When the last live update was sent.
     pub(crate) live_last_sent: Option<Instant>,
+    pub(crate) derived: Derived,
 }
 
 impl SettingsApp {
@@ -211,7 +241,7 @@ impl SettingsApp {
         let mut saved = Config::load_or_default().unwrap_or_default();
         saved.validate();
 
-        let app = Self {
+        let mut app = Self {
             tab: Tab::General,
             config,
             status: RuntimeStatus::default(),
@@ -234,7 +264,9 @@ impl SettingsApp {
             live_pending: false,
             live_flush_scheduled: false,
             live_last_sent: None,
+            derived: Derived::default(),
         };
+        app.refresh_derived();
 
         (app, Task::done(Message::PollDaemon))
     }
@@ -404,7 +436,12 @@ impl SettingsApp {
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
         self.now = Instant::now();
+        // Frame and flash ticks never change config or status, so the cache stays valid.
+        let touches_state = !matches!(message, Message::Frame(_) | Message::SavedFlashElapsed);
         let task = self.handle(message);
+        if touches_state {
+            self.refresh_derived();
+        }
         self.sync_bar();
         let live = self.drive_live();
         Task::batch([task, live])
@@ -860,18 +897,79 @@ impl SettingsApp {
         reference
     }
 
-    pub(crate) fn section_differs(&self, tab: Tab) -> bool {
+    fn section_differs_from(&self, tab: Tab, reference: &Config) -> bool {
         let mut reset = self.config.clone();
-        copy_section(tab, &self.preset_reference(), &mut reset);
+        copy_section(tab, reference, &mut reset);
         reset != self.config
     }
 
-    pub(crate) fn preset_modified(&self) -> bool {
-        let reference = self.preset_reference();
+    fn preset_modified_from(&self, reference: &Config) -> bool {
         reference.snow != self.config.snow
             || reference.rain != self.config.rain
             || reference.atmosphere != self.config.atmosphere
             || reference.quality != self.config.quality
+    }
+
+    /// Recomputes `derived` from config and status; the one place that builds the cache.
+    pub(crate) fn refresh_derived(&mut self) {
+        let reference = self.preset_reference();
+        let preset_modified = self.preset_modified_from(&reference);
+        let mut section_dirty = [false; 4];
+        for tab in [Tab::SnowPhysics, Tab::DriftsAndInput, Tab::Rain, Tab::Atmosphere] {
+            if let Some(i) = section_index(tab) {
+                section_dirty[i] = self.section_differs_from(tab, &reference);
+            }
+        }
+
+        let info: HashMap<&str, &MonitorInfo> = self
+            .status
+            .active_monitors
+            .iter()
+            .map(|m| (m.name.as_str(), m))
+            .collect();
+        let mut names: BTreeSet<String> = self.config.monitors.keys().cloned().collect();
+        names.extend(self.status.active_monitors.iter().map(|m| m.name.clone()));
+        let monitors = names
+            .into_iter()
+            .map(|name| {
+                let enabled = self.config.is_monitor_enabled(&name);
+                let fps_override = self
+                    .config
+                    .monitors
+                    .get(&name)
+                    .and_then(|o| o.fps_cap_override)
+                    .unwrap_or(0);
+                let mut about = info
+                    .get(name.as_str())
+                    .map(|m| format!("{}×{}, {:.0} Гц", m.width, m.height, m.refresh_hz))
+                    .unwrap_or_else(|| "Не подключён".to_string());
+                if let Some((_, fps)) = self.status.per_monitor_fps.iter().find(|(n, _)| *n == name) {
+                    about = format!("{about} · сейчас {fps:.0} FPS");
+                }
+                MonitorRow {
+                    name,
+                    about,
+                    enabled,
+                    fps_override,
+                }
+            })
+            .collect();
+
+        self.derived = Derived {
+            preset_modified,
+            section_dirty,
+            monitors,
+        };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn section_differs(&self, tab: Tab) -> bool {
+        self.section_differs_from(tab, &self.preset_reference())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preset_modified(&self) -> bool {
+        self.preset_modified_from(&self.preset_reference())
     }
 }
 

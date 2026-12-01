@@ -34,7 +34,7 @@ impl SettingsApp {
         );
 
         let table = PresetTable::builtin();
-        let modified = self.preset_modified();
+        let modified = self.derived.preset_modified;
         let last = PresetKind::BUILTINS.len() - 1;
         let mut presets = column![];
         for (i, &preset) in PresetKind::BUILTINS.iter().enumerate() {

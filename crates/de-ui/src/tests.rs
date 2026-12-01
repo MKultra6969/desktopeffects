@@ -9,7 +9,7 @@ use de_core::types::SceneMode;
 use iced::Animation;
 use iced::time::Instant;
 
-use crate::state::{IpcOp, Message, SettingsApp, SwitchId, Tab, wind_slider_pos};
+use crate::state::{Derived, IpcOp, Message, SettingsApp, SwitchId, Tab, wind_slider_pos};
 
 #[test]
 fn settings_app_updates_sliders_and_blacklist_cleanly() {
@@ -37,6 +37,7 @@ fn settings_app_updates_sliders_and_blacklist_cleanly() {
         live_pending: false,
         live_flush_scheduled: false,
         live_last_sent: None,
+        derived: Derived::default(),
     };
 
     let _ = app.update(Message::IntensityChanged(1.65));
@@ -99,7 +100,18 @@ fn offline_app() -> SettingsApp {
         live_pending: false,
         live_flush_scheduled: false,
         live_last_sent: None,
+        derived: Derived::default(),
     }
+}
+
+#[test]
+fn derived_cache_tracks_edits() {
+    let mut app = offline_app();
+    let _ = app.update(Message::IntensityChanged(1.7));
+    assert!(app.derived.preset_modified && app.derived.section_dirty[0]);
+    assert!(!app.derived.section_dirty[2]);
+    let _ = app.update(Message::ResetSection);
+    assert!(!app.derived.section_dirty[0]);
 }
 
 #[test]

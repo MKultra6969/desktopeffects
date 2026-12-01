@@ -5,7 +5,7 @@ use iced::widget::{button, column, container, float, mouse_area, row, scrollable
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Vector, mouse};
 
 use crate::icons::{Icon, icon};
-use crate::state::{Message, Tab, SettingsApp};
+use crate::state::{Message, Tab, SettingsApp, section_index};
 use crate::theme::{
     BG_WINDOW, BG_SIDEBAR, BG_FLOATING_BAR, BORDER_SUBTLE, BORDER_STRONG, ACCENT_BRIGHT,
     TEXT_PRIMARY, TEXT_SECONDARY, TEXT_MUTED, STATUS_ACTIVE, STATUS_WARN, SEMIBOLD, CARD_RADIUS,
@@ -41,16 +41,12 @@ impl SettingsApp {
         ]
         .spacing(16)
         .align_y(Alignment::Center);
-        if matches!(
-            self.tab,
-            Tab::SnowPhysics | Tab::DriftsAndInput | Tab::Rain | Tab::Atmosphere
-        ) {
-            let can_reset = self.section_differs(self.tab);
+        if let Some(i) = section_index(self.tab) {
             header = header.push(icon_btn(
                 Icon::Reset,
                 "Сбросить раздел",
                 Kind::Ghost,
-                can_reset.then_some(Message::ResetSection),
+                self.derived.section_dirty[i].then_some(Message::ResetSection),
             ));
         }
 
