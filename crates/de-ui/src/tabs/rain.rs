@@ -4,7 +4,7 @@ use iced::Element;
 use iced::widget::column;
 
 use crate::format::percent;
-use crate::state::{Message, SettingsApp};
+use crate::state::{Message, SettingsApp, SwitchId};
 use crate::widgets::{group, slider_row};
 
 impl SettingsApp {
@@ -75,6 +75,7 @@ impl SettingsApp {
             "Капли на окнах",
             vec![
                 self.toggle_row(
+                    SwitchId::RainGlassDrops,
                     "Стекающие капли",
                     "Капли бегут по окнам и сливаются друг с другом.",
                     r.glass_drops_enabled,
@@ -82,6 +83,7 @@ impl SettingsApp {
                     on,
                 ),
                 self.toggle_row(
+                    SwitchId::RainSplashes,
                     "Брызги",
                     "Капли отскакивают от краёв окон и низа экрана.",
                     r.splashes_enabled,
@@ -89,6 +91,7 @@ impl SettingsApp {
                     on,
                 ),
                 self.toggle_row(
+                    SwitchId::RainCursorWiper,
                     "Курсор стирает капли",
                     "Быстрое движение мыши сметает капли.",
                     r.cursor_wiper_enabled,

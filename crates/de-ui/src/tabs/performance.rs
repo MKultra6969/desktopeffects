@@ -8,7 +8,7 @@ use de_core::types::{MonitorInfo, PaceMode};
 use iced::widget::{column, pick_list, row, text};
 use iced::{Alignment, Element, Length};
 
-use crate::state::{Message, SettingsApp, PresetChoice, FullscreenChoice};
+use crate::state::{Message, SettingsApp, PresetChoice, FullscreenChoice, SwitchId};
 use crate::theme::{TEXT_PRIMARY, Kind, pick_list_style, styled_menu};
 use crate::widgets::{
     btn, small_btn, segmented, fps_segments, group, hint, label_block, stacked, control_row,
@@ -123,6 +123,7 @@ impl SettingsApp {
             PresetKind::BUILTINS.iter().copied().map(PresetChoice).collect();
         let battery: Vec<Element<'_, Message>> = vec![
             self.toggle_row(
+                SwitchId::BatterySaver,
                 "Экономить заряд",
                 "На батарее переключаться на более лёгкий профиль.",
                 saver,
@@ -146,6 +147,7 @@ impl SettingsApp {
                 saver,
             ),
             self.toggle_row(
+                SwitchId::BatteryNotify,
                 "Уведомлять о переключении",
                 "",
                 p.battery_notify,
@@ -161,6 +163,7 @@ impl SettingsApp {
                 "Система",
                 vec![
                     self.toggle_row(
+                        SwitchId::ShowInScreenshots,
                         "Показывать на скриншотах и записи экрана",
                         "Работает в KWin и Windows.",
                         p.show_in_screenshots,
@@ -168,6 +171,7 @@ impl SettingsApp {
                         true,
                     ),
                     self.toggle_row(
+                        SwitchId::PauseOnScreenLock,
                         "Пауза при блокировке экрана",
                         "",
                         p.pause_on_screen_lock,
@@ -264,6 +268,7 @@ impl SettingsApp {
             let fps_name = name.clone();
             rows.push(stacked(
                 self.toggle_row(
+                    SwitchId::Monitor(name.clone()),
                     name,
                     about,
                     enabled,

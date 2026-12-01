@@ -4,7 +4,7 @@ use iced::Element;
 use iced::widget::column;
 
 use crate::format::percent;
-use crate::state::{Message, SettingsApp};
+use crate::state::{Message, SettingsApp, SwitchId};
 use crate::widgets::{group, slider_row};
 
 impl SettingsApp {
@@ -100,6 +100,7 @@ impl SettingsApp {
             "Вид",
             vec![
                 self.toggle_row(
+                    SwitchId::RoundedCorners,
                     "Скруглённые углы окон",
                     "Снег повторяет форму углов.",
                     s.rounded_corners,
@@ -117,6 +118,7 @@ impl SettingsApp {
                     on && s.rounded_corners,
                 ),
                 self.toggle_row(
+                    SwitchId::DriftSparkles,
                     "Блеск на сугробах",
                     "Редкие искры на гребнях.",
                     s.drift_sparkles,
@@ -124,6 +126,7 @@ impl SettingsApp {
                     on,
                 ),
                 self.toggle_row(
+                    SwitchId::WallpaperTint,
                     "Тени в цвет обоев",
                     "Тени сугробов берут оттенок обоев.",
                     s.wallpaper_shadow_tint,

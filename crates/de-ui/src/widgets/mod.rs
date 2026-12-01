@@ -7,11 +7,14 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 use crate::icons::{Icon, icon};
 use crate::state::{Message, Tab};
 use crate::theme::{
-    BG_CONTROL, BORDER_SUBTLE, BORDER_DIVIDER, BORDER_STRONG, ACCENT, ACCENT_BRIGHT, TEXT_PRIMARY,
-    TEXT_SECONDARY, TEXT_MUTED, KNOB_OFF, SEMIBOLD, CARD_RADIUS, CONTENT_MAX_WIDTH, SLIDER_WIDTH,
+    BG_CONTROL, BORDER_SUBTLE, BORDER_DIVIDER, BORDER_STRONG, ACCENT_BRIGHT, TEXT_PRIMARY,
+    TEXT_SECONDARY, TEXT_MUTED, SEMIBOLD, CARD_RADIUS, CONTENT_MAX_WIDTH, SLIDER_WIDTH,
     VALUE_WIDTH, Kind, fill_style, nav_button_style, segment_button_style, action_button_style,
     chip_button_style, slider_style, styled_text_input, rule_style, card_style,
 };
+
+mod switch;
+pub(crate) use switch::switch;
 
 pub(crate) fn divider<'a>() -> Element<'a, Message> {
     rule::horizontal(1).style(rule_style(BORDER_DIVIDER)).into()
@@ -76,67 +79,6 @@ pub(crate) fn radio_mark<'a>(active: bool) -> Element<'a, Message> {
             },
             ..Default::default()
         })
-        .into()
-}
-
-pub(crate) fn mix(a: Color, b: Color, t: f32) -> Color {
-    Color {
-        r: a.r + (b.r - a.r) * t,
-        g: a.g + (b.g - a.g) * t,
-        b: a.b + (b.b - a.b) * t,
-        a: a.a + (b.a - a.a) * t,
-    }
-}
-
-/// Compact switch drawn from containers; `pos` is 0.0 (off) ..= 1.0 (on), animated by caller.
-pub(crate) fn switch<'a>(pos: f32, enabled: bool, msg: Option<Message>) -> Element<'a, Message> {
-    const WIDTH: f32 = 36.0;
-    const HEIGHT: f32 = 20.0;
-    const KNOB: f32 = 14.0;
-    const INSET: f32 = 2.0;
-    let (track, border, knob) = if enabled {
-        (
-            mix(BG_CONTROL, ACCENT, pos),
-            mix(BORDER_STRONG, ACCENT, pos),
-            mix(KNOB_OFF, TEXT_PRIMARY, pos),
-        )
-    } else {
-        (
-            mix(BG_CONTROL, Color { a: 0.45, ..ACCENT }, pos),
-            mix(BORDER_SUBTLE, Color::TRANSPARENT, pos),
-            TEXT_MUTED,
-        )
-    };
-    // 1px border + inset on each side.
-    let travel = WIDTH - 2.0 * (INSET + 1.0) - KNOB;
-    let knob = container(space::horizontal().width(KNOB).height(KNOB)).style(move |_| {
-        container::Style {
-            background: Some(Background::Color(knob)),
-            border: Border {
-                radius: 999.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-    });
-    let track = container(row![space::horizontal().width(travel * pos), knob])
-        .padding(INSET + 1.0)
-        .width(WIDTH)
-        .height(HEIGHT)
-        .align_y(Alignment::Center)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(track)),
-            border: Border {
-                color: border,
-                width: 1.0,
-                radius: 999.0.into(),
-            },
-            ..Default::default()
-        });
-    button(track)
-        .on_press_maybe(msg)
-        .padding(0)
-        .style(|_, _| button::Style::default())
         .into()
 }
 

@@ -9,7 +9,7 @@ use de_core::types::SceneMode;
 use iced::Animation;
 use iced::time::Instant;
 
-use crate::state::{IpcOp, Message, SettingsApp, Tab, wind_slider_pos};
+use crate::state::{IpcOp, Message, SettingsApp, SwitchId, Tab, wind_slider_pos};
 
 #[test]
 fn settings_app_updates_sliders_and_blacklist_cleanly() {
@@ -145,12 +145,12 @@ fn modified_badge_clears_on_clean_preset() {
 fn switch_click_applies_value_and_starts_animation() {
     let mut app = offline_app();
     let _ = app.update(Message::Switch {
-        key: "Блеск на сугробах".to_string(),
+        id: SwitchId::DriftSparkles,
         on: false,
         then: Box::new(Message::DriftSparklesToggled(false)),
     });
     assert!(!app.config.snow.drift_sparkles);
-    assert!(app.switches["Блеск на сугробах"].is_animating(app.now));
+    assert!(app.switches[&SwitchId::DriftSparkles].is_animating(app.now));
 }
 
 #[test]

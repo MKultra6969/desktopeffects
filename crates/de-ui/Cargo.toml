@@ -7,6 +7,6 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 de-core.workspace = true
-iced.workspace = true
+iced = { workspace = true, features = ["advanced"] }
 tokio.workspace = true
 tracing.workspace = true

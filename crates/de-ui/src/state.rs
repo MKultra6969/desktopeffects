@@ -31,6 +31,25 @@ pub enum Tab {
     Performance,
 }
 
+/// Stable identity of an animated switch (labels can repeat or change).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SwitchId {
+    RoundedCorners,
+    DriftSparkles,
+    WallpaperTint,
+    RainGlassDrops,
+    RainSplashes,
+    RainCursorWiper,
+    Icicles,
+    Frost,
+    TimeOfDay,
+    ShowInScreenshots,
+    PauseOnScreenLock,
+    BatterySaver,
+    BatteryNotify,
+    Monitor(String),
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     SelectTab(Tab),
@@ -45,9 +64,9 @@ pub enum Message {
     /// Animation tick; only subscribed while something is animating.
     Frame(Instant),
     Key(keyboard::Event),
-    /// A switch was clicked: animate `key` towards `on`, then apply `then`.
+    /// A switch was clicked: animate `id` towards `on`, then apply `then`.
     Switch {
-        key: String,
+        id: SwitchId,
         on: bool,
         then: Box<Message>,
     },
@@ -169,7 +188,7 @@ pub(crate) struct SettingsApp {
     pub(crate) saved_at: Option<Instant>,
     /// True for SAVED_FLASH after a save; drives a one-shot timer so the bar leaves on time.
     pub(crate) saved_flash: bool,
-    pub(crate) switches: HashMap<String, Animation<bool>>,
+    pub(crate) switches: HashMap<SwitchId, Animation<bool>>,
     pub(crate) now: Instant,
     pub(crate) focus_rx: Arc<Mutex<mpsc::Receiver<()>>>,
     /// A `GetState` poll is outstanding; prevents stacking polls.
@@ -475,10 +494,10 @@ impl SettingsApp {
                 }
             }
             Message::Key(_) => {}
-            Message::Switch { key, on, then } => {
+            Message::Switch { id, on, then } => {
                 let now = self.now;
                 self.switches
-                    .entry(key)
+                    .entry(id)
                     .or_insert_with(|| {
                         Animation::new(!on)
                             .duration(SWITCH_DURATION)
@@ -804,10 +823,10 @@ impl SettingsApp {
         Task::none()
     }
 
-    /// Label + hint on the left, animated switch on the right. The label doubles as the
-    /// animation key, so it must be unique across the window.
+    /// Label + hint on the left, animated switch on the right. `id` keys the animation.
     pub(crate) fn toggle_row<'a>(
         &self,
+        id: SwitchId,
         label: impl Into<String>,
         hint: impl Into<String>,
         value: bool,
@@ -815,12 +834,12 @@ impl SettingsApp {
         enabled: bool,
     ) -> Element<'a, Message> {
         let label = label.into();
-        let pos = match self.switches.get(&label) {
+        let pos = match self.switches.get(&id) {
             Some(anim) if anim.value() == value => anim.interpolate(0.0, 1.0, self.now),
             _ => f32::from(u8::from(value)),
         };
         let msg = enabled.then(|| Message::Switch {
-            key: label.clone(),
+            id,
             on: !value,
             then: Box::new(on_toggle(!value)),
         });

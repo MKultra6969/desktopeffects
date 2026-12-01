@@ -4,7 +4,7 @@ use iced::Element;
 use iced::widget::column;
 
 use crate::format::percent;
-use crate::state::{Message, SettingsApp};
+use crate::state::{Message, SettingsApp, SwitchId};
 use crate::widgets::{group, slider_row};
 
 impl SettingsApp {
@@ -16,6 +16,7 @@ impl SettingsApp {
                 "Сосульки",
                 vec![
                     self.toggle_row(
+                        SwitchId::Icicles,
                         "Сосульки на окнах",
                         "Ломаются при резком движении окна.",
                         a.icicles_enabled,
@@ -38,6 +39,7 @@ impl SettingsApp {
                 "Иней",
                 vec![
                     self.toggle_row(
+                        SwitchId::Frost,
                         "Иней по краям экрана",
                         "",
                         a.frost_enabled,
@@ -70,6 +72,7 @@ impl SettingsApp {
                         true,
                     ),
                     self.toggle_row(
+                        SwitchId::TimeOfDay,
                         "Оттенок по времени суток",
                         "Теплее на рассвете и закате, холоднее ночью.",
                         a.time_of_day_tint,
