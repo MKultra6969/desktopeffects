@@ -15,28 +15,71 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 #[cfg(unix)]
 use std::thread;
-#[cfg(unix)]
 use std::time::Duration;
 
 #[cfg(unix)]
 use de_core::ipc::{ipc_endpoint_path, read_message, write_message};
 use de_core::ipc::{IpcRequest, IpcResponse};
 
-/// Sends a single synchronous IPC request to the running background daemon.
+/// Connect budget for the async client; a stalled daemon must not hold the UI.
+#[cfg(all(unix, not(test)))]
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+/// Read/write budget; must exceed the daemon's 2 s reply wait.
 #[cfg(unix)]
-pub fn send_daemon_request(request: IpcRequest) -> Result<IpcResponse, String> {
-    let path = ipc_endpoint_path();
-    let mut stream = UnixStream::connect(&path).map_err(|e| format!("connect {path}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+const IO_TIMEOUT: Duration = Duration::from_millis(2500);
+/// Minimum gap between live config updates sent to the daemon.
+pub(crate) const LIVE_INTERVAL: Duration = Duration::from_millis(60);
+
+/// Blocking request/response on an already connected socket.
+#[cfg(unix)]
+fn exchange(mut stream: UnixStream, request: IpcRequest) -> Result<IpcResponse, String> {
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
 
     write_message(&mut stream, &request).map_err(|e| format!("write IPC: {e}"))?;
     let mut reader = BufReader::new(stream);
     read_message::<_, IpcResponse>(&mut reader).map_err(|e| format!("read IPC: {e}"))
 }
 
+/// Sends a single synchronous IPC request to the running background daemon.
+#[cfg(unix)]
+pub fn send_daemon_request(request: IpcRequest) -> Result<IpcResponse, String> {
+    let path = ipc_endpoint_path();
+    let stream = UnixStream::connect(&path).map_err(|e| format!("connect {path}: {e}"))?;
+    exchange(stream, request)
+}
+
 #[cfg(not(unix))]
 pub fn send_daemon_request(_request: IpcRequest) -> Result<IpcResponse, String> {
+    Err("Named Pipe IPC client not yet enabled on non-Unix OS".to_string())
+}
+
+/// Async request to the daemon; the blocking socket I/O runs on tokio's blocking pool.
+#[cfg(test)]
+pub(crate) async fn request(_request: IpcRequest) -> Result<IpcResponse, String> {
+    Err("IPC disabled in tests".into())
+}
+
+#[cfg(all(unix, not(test)))]
+pub(crate) async fn request(request: IpcRequest) -> Result<IpcResponse, String> {
+    let path = ipc_endpoint_path();
+    let connect = tokio::net::UnixStream::connect(&path);
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, connect)
+        .await
+        .map_err(|_| format!("connect {path}: timed out"))?
+        .map_err(|e| format!("connect {path}: {e}"))?;
+    let stream = stream.into_std().map_err(|e| format!("IPC socket: {e}"))?;
+    stream
+        .set_nonblocking(false)
+        .map_err(|e| format!("IPC socket: {e}"))?;
+    match tokio::task::spawn_blocking(move || exchange(stream, request)).await {
+        Ok(result) => result,
+        Err(e) => Err(format!("IPC task: {e}")),
+    }
+}
+
+#[cfg(all(not(unix), not(test)))]
+pub(crate) async fn request(_request: IpcRequest) -> Result<IpcResponse, String> {
     Err("Named Pipe IPC client not yet enabled on non-Unix OS".to_string())
 }
 

@@ -8,4 +8,5 @@ license.workspace = true
 anyhow.workspace = true
 de-core.workspace = true
 iced.workspace = true
+tokio.workspace = true
 tracing.workspace = true

@@ -13,7 +13,7 @@ use iced::keyboard::{self, key};
 use iced::time::Instant;
 use iced::{Animation, Element, Subscription, Task, Theme, window};
 
-use crate::ipc::send_daemon_request;
+use crate::ipc::{self, LIVE_INTERVAL};
 use crate::theme::{BAR_IN, BAR_OUT, SAVED_FLASH, SWITCH_DURATION, build_theme};
 use crate::widgets::{switch, control_row};
 #[cfg(target_os = "windows")]
@@ -116,6 +116,21 @@ pub enum Message {
     BatteryNotifyToggled(bool),
     MonitorToggled(String, bool),
     MonitorFpsCapChanged(String, u32),
+    /// Answer to a background IPC request started by `ipc::request`.
+    IpcReply(IpcOp, Result<IpcResponse, String>),
+    /// Live-update rate limit elapsed; `drive_live` decides whether to send.
+    FlushLive,
+}
+
+/// Which request an `IpcReply` answers.
+#[derive(Debug, Clone)]
+pub enum IpcOp {
+    Poll,
+    Live,
+    Save(Box<Config>),
+    TogglePause,
+    BlowAway,
+    OpenWindows,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,20 +172,22 @@ pub(crate) struct SettingsApp {
     pub(crate) switches: HashMap<String, Animation<bool>>,
     pub(crate) now: Instant,
     pub(crate) focus_rx: Arc<Mutex<mpsc::Receiver<()>>>,
+    /// A `GetState` poll is outstanding; prevents stacking polls.
+    pub(crate) poll_in_flight: bool,
+    /// An `UpdateConfig` (live, not persisted) is outstanding.
+    pub(crate) live_in_flight: bool,
+    /// The config changed since the last live update was sent.
+    pub(crate) live_pending: bool,
+    /// A `FlushLive` timer is scheduled.
+    pub(crate) live_flush_scheduled: bool,
+    /// When the last live update was sent.
+    pub(crate) live_last_sent: Option<Instant>,
 }
 
 impl SettingsApp {
     pub(crate) fn boot(focus_rx: Arc<Mutex<mpsc::Receiver<()>>>) -> (Self, Task<Message>) {
-        let mut daemon_connected = false;
-        let mut status = RuntimeStatus::default();
-        let config = match send_daemon_request(IpcRequest::GetState) {
-            Ok(IpcResponse::State { config, status: st }) => {
-                daemon_connected = true;
-                status = *st;
-                *config
-            }
-            _ => Config::load_or_default().unwrap_or_default(),
-        };
+        // Daemon state arrives through the first PollDaemon, never blocking startup.
+        let config = Config::load_or_default().unwrap_or_default();
 
         let mut saved = Config::load_or_default().unwrap_or_default();
         saved.validate();
@@ -178,8 +195,8 @@ impl SettingsApp {
         let app = Self {
             tab: Tab::General,
             config,
-            status,
-            daemon_connected,
+            status: RuntimeStatus::default(),
+            daemon_connected: false,
             status_banner: String::new(),
             blacklist_input: String::new(),
             whitelist_input: String::new(),
@@ -193,9 +210,14 @@ impl SettingsApp {
             switches: HashMap::new(),
             now: Instant::now(),
             focus_rx,
+            poll_in_flight: false,
+            live_in_flight: false,
+            live_pending: false,
+            live_flush_scheduled: false,
+            live_last_sent: None,
         };
 
-        (app, Task::none())
+        (app, Task::done(Message::PollDaemon))
     }
 
     pub(crate) fn theme(&self) -> Theme {
@@ -224,34 +246,126 @@ impl SettingsApp {
         ])
     }
 
-    /// Applies the config live; with `persist` also writes config.toml (via the daemon or
-    /// directly when it is not running).
-    pub(crate) fn push_live_config(&mut self, persist: bool) {
+    /// Applies an edit to the UI at once and queues it for the daemon (sent by `drive_live`).
+    pub(crate) fn push_live_config(&mut self) {
         self.config.validate();
-        let reply = send_daemon_request(IpcRequest::UpdateConfig {
-            config: Box::new(self.config.clone()),
-            persist,
-        });
-        self.daemon_connected = reply.is_ok();
+        self.live_pending = true;
         self.status_banner.clear();
-        match reply {
-            Ok(IpcResponse::Ok) if persist => self.saved = self.config.clone(),
-            Ok(IpcResponse::Error(err)) => {
-                self.status_banner = format!("Не удалось применить: {err}");
-            }
-            Ok(_) => {}
-            Err(_) if persist => match self.config.save() {
-                Ok(_) => self.saved = self.config.clone(),
-                Err(err) => self.status_banner = format!("Не удалось сохранить: {err}"),
-            },
-            Err(_) => {}
-        }
         self.dirty_unsaved = self.config != self.saved;
-        if !persist {
-            self.bar_dismissed = false;
-            self.saved_at = None;
-            self.saved_flash = false;
+        self.bar_dismissed = false;
+        self.saved_at = None;
+        self.saved_flash = false;
+    }
+
+    /// Sends the queued config if no live update is in flight and the rate limit allows;
+    /// otherwise schedules a `FlushLive` so the final value still goes out.
+    fn drive_live(&mut self) -> Task<Message> {
+        if !self.live_pending || self.live_in_flight {
+            return Task::none();
         }
+        if let Some(last) = self.live_last_sent {
+            let elapsed = self.now.saturating_duration_since(last);
+            if elapsed < LIVE_INTERVAL {
+                if self.live_flush_scheduled {
+                    return Task::none();
+                }
+                self.live_flush_scheduled = true;
+                // The async block defers `sleep` until polled inside the runtime.
+                let wait = LIVE_INTERVAL - elapsed;
+                return Task::perform(async move { tokio::time::sleep(wait).await }, |_| {
+                    Message::FlushLive
+                });
+            }
+        }
+        self.live_pending = false;
+        self.live_in_flight = true;
+        self.live_last_sent = Some(self.now);
+        let request = IpcRequest::UpdateConfig {
+            config: Box::new(self.config.clone()),
+            persist: false,
+        };
+        Task::perform(ipc::request(request), |r| Message::IpcReply(IpcOp::Live, r))
+    }
+
+    /// Bookkeeping after a save attempt (daemon or offline): clears the bar and flashes "Сохранено".
+    fn finish_save(&mut self) {
+        self.dirty_unsaved = self.config != self.saved;
+        if !self.dirty_unsaved && self.status_banner.is_empty() {
+            self.saved_at = Some(self.now);
+            self.saved_flash = true;
+        }
+    }
+
+    fn on_ipc_reply(&mut self, op: IpcOp, reply: Result<IpcResponse, String>) -> Task<Message> {
+        match op {
+            IpcOp::Poll => {
+                self.poll_in_flight = false;
+                if let Ok(IpcResponse::State { config, status }) = reply {
+                    self.daemon_connected = true;
+                    self.status = *status;
+                    if !self.dirty_unsaved {
+                        self.config = *config;
+                    }
+                } else {
+                    self.daemon_connected = false;
+                }
+            }
+            IpcOp::Live => {
+                self.live_in_flight = false;
+                self.daemon_connected = reply.is_ok();
+                if let Ok(IpcResponse::Error(err)) = reply {
+                    self.status_banner = format!("Не удалось применить: {err}");
+                }
+            }
+            IpcOp::Save(snapshot) => {
+                match reply {
+                    Ok(IpcResponse::Ok) => {
+                        self.daemon_connected = true;
+                        self.saved = *snapshot;
+                        // A live update may have raced the save; re-send so the daemon ends on the current value.
+                        self.live_pending = true;
+                    }
+                    Ok(IpcResponse::Error(err)) => {
+                        self.daemon_connected = true;
+                        self.status_banner = format!("Не удалось сохранить: {err}");
+                    }
+                    Ok(_) => {
+                        self.daemon_connected = true;
+                        self.status_banner =
+                            "Не удалось сохранить: неожиданный ответ демона".to_string();
+                    }
+                    Err(_) => {
+                        // Daemon vanished mid-save: write the same snapshot directly.
+                        self.daemon_connected = false;
+                        match snapshot.save() {
+                            Ok(_) => self.saved = *snapshot,
+                            Err(err) => {
+                                self.status_banner = format!("Не удалось сохранить: {err}");
+                            }
+                        }
+                    }
+                }
+                self.finish_save();
+            }
+            IpcOp::TogglePause => {
+                if let Ok(IpcResponse::Ok) = reply {
+                    self.status.paused = !self.status.paused;
+                }
+            }
+            IpcOp::BlowAway => self.daemon_connected = reply.is_ok(),
+            IpcOp::OpenWindows => {
+                if let Ok(IpcResponse::OpenWindows(windows)) = reply {
+                    let mut set = BTreeSet::new();
+                    for w in windows {
+                        if !w.is_desktop_or_panel && !w.app_class.trim().is_empty() {
+                            set.insert(w.app_class);
+                        }
+                    }
+                    self.open_window_classes = set.into_iter().collect();
+                }
+            }
+        }
+        Task::none()
     }
 
     pub(crate) fn saved_flash_active(&self) -> bool {
@@ -273,7 +387,8 @@ impl SettingsApp {
         self.now = Instant::now();
         let task = self.handle(message);
         self.sync_bar();
-        task
+        let live = self.drive_live();
+        Task::batch([task, live])
     }
 
     pub(crate) fn handle(&mut self, message: Message) -> Task<Message> {
@@ -292,45 +407,44 @@ impl SettingsApp {
                     }
                 }
 
-                if let Ok(IpcResponse::State { config, status }) =
-                    send_daemon_request(IpcRequest::GetState)
-                {
-                    self.daemon_connected = true;
-                    self.status = *status;
-                    if !self.dirty_unsaved {
-                        self.config = *config;
-                    }
-                } else {
-                    self.daemon_connected = false;
-                }
-
+                let mut tasks = Vec::new();
                 if should_focus {
-                    return iced::window::oldest().then(|maybe_id| {
+                    tasks.push(iced::window::oldest().then(|maybe_id| {
                         if let Some(id) = maybe_id {
                             iced::window::gain_focus(id)
                         } else {
                             Task::none()
                         }
-                    });
+                    }));
                 }
+                if !self.poll_in_flight {
+                    self.poll_in_flight = true;
+                    tasks.push(Task::perform(
+                        ipc::request(IpcRequest::GetState),
+                        |r| Message::IpcReply(IpcOp::Poll, r),
+                    ));
+                }
+                return Task::batch(tasks);
             }
+            Message::IpcReply(op, reply) => return self.on_ipc_reply(op, reply),
+            Message::FlushLive => self.live_flush_scheduled = false,
             Message::ApplyPreset(preset) => {
                 // A preset is applied clean: effect parameters return to their defaults.
                 self.config.active_preset = preset;
                 self.config = self.preset_reference();
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::ResetSection => {
                 let reference = self.preset_reference();
                 copy_section(self.tab, &reference, &mut self.config);
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::DiscardChanges => {
                 if let Ok(mut disk_cfg) = Config::load_or_default() {
                     disk_cfg.validate();
                     self.saved = disk_cfg.clone();
                     self.config = disk_cfg;
-                    self.push_live_config(false);
+                    self.push_live_config();
                 }
             }
             Message::DismissBar => self.bar_dismissed = true,
@@ -374,135 +488,150 @@ impl SettingsApp {
                 return self.handle(*then);
             }
             Message::TogglePaused => {
-                if let Ok(IpcResponse::Ok) = send_daemon_request(IpcRequest::TogglePaused) {
-                    self.status.paused = !self.status.paused;
-                }
+                return Task::perform(ipc::request(IpcRequest::TogglePaused), |r| {
+                    Message::IpcReply(IpcOp::TogglePause, r)
+                });
             }
             Message::BlowAway => {
-                let _ = send_daemon_request(IpcRequest::BlowAway);
+                return Task::perform(ipc::request(IpcRequest::BlowAway), |r| {
+                    Message::IpcReply(IpcOp::BlowAway, r)
+                });
             }
             Message::SaveConfig => {
-                self.push_live_config(true);
-                if !self.dirty_unsaved && self.status_banner.is_empty() {
-                    self.saved_at = Some(self.now);
-                    self.saved_flash = true;
+                self.config.validate();
+                self.status_banner.clear();
+                let snapshot = self.config.clone();
+                if self.daemon_connected {
+                    let request = IpcRequest::UpdateConfig {
+                        config: Box::new(snapshot.clone()),
+                        persist: true,
+                    };
+                    return Task::perform(ipc::request(request), move |r| {
+                        Message::IpcReply(IpcOp::Save(Box::new(snapshot)), r)
+                    });
                 }
+                // Daemon not running: write config.toml directly.
+                match self.config.save() {
+                    Ok(_) => self.saved = snapshot,
+                    Err(err) => self.status_banner = format!("Не удалось сохранить: {err}"),
+                }
+                self.finish_save();
             }
             Message::SavedFlashElapsed => self.saved_flash = false,
             Message::SceneSelected(mode) => {
                 self.config.scene.primary = mode;
                 self.config.scene.secondary = mode.other();
                 self.config.scene.mix_enabled = false;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::MixToggled(mix) => {
                 self.config.scene.mix_enabled = mix;
                 self.config.scene.secondary = self.config.scene.primary.other();
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::IntensityChanged(v) => {
                 self.config.snow.intensity = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::FlakeSizeChanged(v) => {
                 self.config.snow.flake_size_px = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::StyleMixChanged(v) => {
                 self.config.snow.style_mix = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::OpacityChanged(v) => {
                 self.config.snow.opacity = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::WindStrengthChanged(v) => {
                 self.config.snow.wind_strength = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::WindDirectionChanged(v) => {
                 self.config.snow.wind_direction_deg = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::GustinessChanged(v) => {
                 self.config.snow.gustiness = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::AccumulationChanged(v) => {
                 self.config.snow.accumulation_rate = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::MaxDriftChanged(v) => {
                 self.config.snow.max_drift_height_px = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::AvalancheChanged(v) => {
                 self.config.snow.avalanche_rate = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::MeltRateChanged(v) => {
                 self.config.snow.melt_rate = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::CursorRadiusChanged(v) => {
                 self.config.snow.cursor_radius_px = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::CursorForceChanged(v) => {
                 self.config.snow.cursor_force = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::ShakeSensitivityChanged(v) => {
                 self.config.snow.window_shake_sensitivity = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::RoundedCornersToggled(v) => {
                 self.config.snow.rounded_corners = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::CornerRadiusChanged(v) => {
                 self.config.snow.corner_radius_px = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::DriftSparklesToggled(v) => {
                 self.config.snow.drift_sparkles = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::WallpaperShadowTintToggled(v) => {
                 self.config.snow.wallpaper_shadow_tint = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::RainIntensityChanged(v) => {
                 self.config.rain.intensity = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::RainDropSizeChanged(v) => {
                 self.config.rain.drop_size = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::RainOpacityChanged(v) => {
                 self.config.rain.opacity = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::RainWindSensitivityChanged(v) => {
                 self.config.rain.wind_sensitivity = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::RainGlassDropsToggled(v) => {
                 self.config.rain.glass_drops_enabled = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::RainSplashesToggled(v) => {
                 self.config.rain.splashes_enabled = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::RainCursorWiperToggled(v) => {
                 self.config.rain.cursor_wiper_enabled = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::RainMistChanged(v) => {
                 self.config.rain.mist_intensity = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::IciclesToggled(v) => {
                 self.config.atmosphere.icicles_enabled = v;
@@ -510,11 +639,11 @@ impl SettingsApp {
                 if v && self.config.quality.icicles_detail_level == 0 {
                     self.config.quality.icicles_detail_level = 1;
                 }
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::IcicleLengthChanged(v) => {
                 self.config.atmosphere.icicle_max_length_px = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::FrostToggled(v) => {
                 self.config.atmosphere.frost_enabled = v;
@@ -522,39 +651,39 @@ impl SettingsApp {
                 if v && self.config.quality.frost_detail_level == 0 {
                     self.config.quality.frost_detail_level = 1;
                 }
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::FrostDensityChanged(v) => {
                 self.config.atmosphere.frost_density = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::FogIntensityChanged(v) => {
                 self.config.atmosphere.fog_blizzard_intensity = v;
                 if v > 0.01 && self.config.quality.fog_blizzard_level == 0 {
                     self.config.quality.fog_blizzard_level = 1;
                 }
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::TimeOfDayToggled(v) => {
                 self.config.atmosphere.time_of_day_tint = v;
                 self.config.quality.time_of_day_tint_enabled = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::PaceModeSelected(mode) => {
                 self.config.performance.pace_mode = mode;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::ShowInScreenshotsToggled(v) => {
                 self.config.performance.show_in_screenshots = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::PauseOnScreenLockToggled(v) => {
                 self.config.performance.pause_on_screen_lock = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::FpsCapChanged(v) => {
                 self.config.performance.fps_cap = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::FullscreenModeSelected(choice) => {
                 let prev_reduce = match self.config.performance.fullscreen_action {
@@ -566,11 +695,11 @@ impl SettingsApp {
                     FullscreenChoice::ReduceFps => FullscreenAction::ReduceFps(prev_reduce),
                     FullscreenChoice::Ignore => FullscreenAction::Ignore,
                 };
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::FullscreenReduceFpsChanged(fps) => {
                 self.config.performance.fullscreen_action = FullscreenAction::ReduceFps(fps.max(1));
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::BlacklistInputChanged(val) => {
                 self.blacklist_input = val;
@@ -587,13 +716,13 @@ impl SettingsApp {
                 {
                     self.config.performance.fullscreen_blacklist.push(trimmed);
                     self.blacklist_input.clear();
-                    self.push_live_config(false);
+                    self.push_live_config();
                 }
             }
             Message::RemoveBlacklistEntry(idx) => {
                 if idx < self.config.performance.fullscreen_blacklist.len() {
                     self.config.performance.fullscreen_blacklist.remove(idx);
-                    self.push_live_config(false);
+                    self.push_live_config();
                 }
             }
             Message::WhitelistInputChanged(val) => {
@@ -611,27 +740,19 @@ impl SettingsApp {
                 {
                     self.config.performance.fullscreen_whitelist.push(trimmed);
                     self.whitelist_input.clear();
-                    self.push_live_config(false);
+                    self.push_live_config();
                 }
             }
             Message::RemoveWhitelistEntry(idx) => {
                 if idx < self.config.performance.fullscreen_whitelist.len() {
                     self.config.performance.fullscreen_whitelist.remove(idx);
-                    self.push_live_config(false);
+                    self.push_live_config();
                 }
             }
             Message::FetchOpenWindows => {
-                if let Ok(IpcResponse::OpenWindows(windows)) =
-                    send_daemon_request(IpcRequest::GetOpenWindows)
-                {
-                    let mut set = BTreeSet::new();
-                    for w in windows {
-                        if !w.is_desktop_or_panel && !w.app_class.trim().is_empty() {
-                            set.insert(w.app_class);
-                        }
-                    }
-                    self.open_window_classes = set.into_iter().collect();
-                }
+                return Task::perform(ipc::request(IpcRequest::GetOpenWindows), |r| {
+                    Message::IpcReply(IpcOp::OpenWindows, r)
+                });
             }
             Message::AddWindowClassFromPicker(app_class) => {
                 if !self
@@ -642,7 +763,7 @@ impl SettingsApp {
                     .any(|x| x.eq_ignore_ascii_case(&app_class))
                 {
                     self.config.performance.fullscreen_blacklist.push(app_class);
-                    self.push_live_config(false);
+                    self.push_live_config();
                 }
             }
             Message::AddWindowClassToWhitelist(app_class) => {
@@ -654,30 +775,30 @@ impl SettingsApp {
                     .any(|x| x.eq_ignore_ascii_case(&app_class))
                 {
                     self.config.performance.fullscreen_whitelist.push(app_class);
-                    self.push_live_config(false);
+                    self.push_live_config();
                 }
             }
             Message::BatterySaverToggled(v) => {
                 self.config.performance.battery_saver_enabled = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::BatteryPresetSelected(preset) => {
                 self.config.performance.battery_preset = preset;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::BatteryNotifyToggled(v) => {
                 self.config.performance.battery_notify = v;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::MonitorToggled(name, enabled) => {
                 let entry = self.config.monitors.entry(name).or_default();
                 entry.enabled = enabled;
-                self.push_live_config(false);
+                self.push_live_config();
             }
             Message::MonitorFpsCapChanged(name, cap) => {
                 let entry = self.config.monitors.entry(name).or_default();
                 entry.fps_cap_override = if cap == 0 { None } else { Some(cap) };
-                self.push_live_config(false);
+                self.push_live_config();
             }
         }
         Task::none()

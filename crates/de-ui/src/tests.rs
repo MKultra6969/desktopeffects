@@ -2,13 +2,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, mpsc};
 
 use de_core::config::Config;
+use de_core::ipc::IpcResponse;
 use de_core::presets::PresetKind;
 use de_core::types::RuntimeStatus;
 use de_core::types::SceneMode;
 use iced::Animation;
 use iced::time::Instant;
 
-use crate::state::{Message, SettingsApp, Tab, wind_slider_pos};
+use crate::state::{IpcOp, Message, SettingsApp, Tab, wind_slider_pos};
 
 #[test]
 fn settings_app_updates_sliders_and_blacklist_cleanly() {
@@ -31,6 +32,11 @@ fn settings_app_updates_sliders_and_blacklist_cleanly() {
         switches: HashMap::new(),
         now: Instant::now(),
         focus_rx: Arc::new(Mutex::new(rx)),
+        poll_in_flight: false,
+        live_in_flight: false,
+        live_pending: false,
+        live_flush_scheduled: false,
+        live_last_sent: None,
     };
 
     let _ = app.update(Message::IntensityChanged(1.65));
@@ -88,6 +94,11 @@ fn offline_app() -> SettingsApp {
         switches: HashMap::new(),
         now: Instant::now(),
         focus_rx: Arc::new(Mutex::new(rx)),
+        poll_in_flight: false,
+        live_in_flight: false,
+        live_pending: false,
+        live_flush_scheduled: false,
+        live_last_sent: None,
     }
 }
 
@@ -149,6 +160,45 @@ fn wind_slider_runs_left_down_right() {
     assert_eq!(wind_slider_pos(0.0), 180.0);
     assert_eq!(wind_slider_pos(350.0), 180.0);
     assert_eq!(wind_slider_pos(200.0), 0.0);
+}
+
+#[test]
+fn slider_updates_are_coalesced() {
+    let mut app = offline_app();
+    let _ = app.update(Message::IntensityChanged(1.1));
+    assert!(app.live_in_flight && !app.live_pending);
+    let _ = app.update(Message::IntensityChanged(1.2));
+    let _ = app.update(Message::IntensityChanged(1.3));
+    assert!(app.live_pending);
+    assert!((app.config.snow.intensity - 1.3).abs() < 1e-4);
+    let _ = app.update(Message::IpcReply(IpcOp::Live, Err("x".into())));
+    assert!(!app.live_in_flight);
+}
+
+#[test]
+fn successful_save_resends_current_config() {
+    let mut app = offline_app();
+    let _ = app.update(Message::IntensityChanged(1.4));
+    let _ = app.update(Message::IpcReply(
+        IpcOp::Save(Box::new(app.config.clone())),
+        Ok(IpcResponse::Ok),
+    ));
+    assert!(app.live_pending || app.live_in_flight);
+}
+
+#[test]
+fn poll_reply_does_not_override_unsaved_edits() {
+    let mut app = offline_app();
+    let _ = app.update(Message::IntensityChanged(1.5));
+    let _ = app.update(Message::IpcReply(
+        IpcOp::Poll,
+        Ok(IpcResponse::State {
+            config: Box::new(Config::default()),
+            status: Box::new(RuntimeStatus::default()),
+        }),
+    ));
+    assert!(app.daemon_connected);
+    assert!((app.config.snow.intensity - 1.5).abs() < 1e-4);
 }
 
 #[test]

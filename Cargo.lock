@@ -772,6 +772,7 @@ dependencies = [
  "anyhow",
  "de-core",
  "iced",
+ "tokio",
  "tracing",
 ]
 
