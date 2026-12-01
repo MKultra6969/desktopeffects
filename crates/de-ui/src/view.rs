@@ -1,0 +1,261 @@
+//! Top-level view: sidebar, save bar and the tab switch.
+
+use de_core::types::SceneMode;
+use iced::widget::{button, column, container, mouse_area, row, scrollable, space, stack, text};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding, mouse};
+
+use crate::icons::{self, icon};
+use crate::state::{Message, Tab, SettingsApp};
+use crate::theme::{
+    BG_WINDOW, BG_SIDEBAR, BG_FLOATING_BAR, BORDER_SUBTLE, BORDER_STRONG, ACCENT_BRIGHT,
+    TEXT_PRIMARY, TEXT_SECONDARY, TEXT_MUTED, STATUS_ACTIVE, STATUS_WARN, SEMIBOLD, CARD_RADIUS,
+    CONTENT_MAX_WIDTH, SIDEBAR_WIDTH, BAR_CLEARANCE, BAR_SLIDE, Kind, fill_style,
+    styled_scrollable, card_style, faded_button,
+};
+use crate::widgets::{status_dot, nav_item, soft_shadow, btn, icon_btn, compact_btn, label_block};
+
+impl SettingsApp {
+    pub(crate) fn view(&self) -> Element<'_, Message> {
+        let (title, subtitle) = match self.tab {
+            Tab::General => ("Обзор", "Режим эффекта, качество графики и состояние."),
+            Tab::SnowPhysics => ("Снегопад", "Плотность, форма снежинок и ветер."),
+            Tab::DriftsAndInput => (
+                "Сугробы и курсор",
+                "Как снег копится на окнах и реагирует на мышь.",
+            ),
+            Tab::Rain => ("Дождь", "Струи, капли на окнах и брызги."),
+            Tab::Atmosphere => ("Атмосфера", "Сосульки, иней, вьюга и освещение."),
+            Tab::Performance => (
+                "Производительность",
+                "Частота кадров, правила для приложений, батарея и мониторы.",
+            ),
+        };
+
+        let mut header = row![
+            column![
+                text(title).size(22).font(SEMIBOLD).color(TEXT_PRIMARY),
+                text(subtitle).size(13).color(TEXT_SECONDARY),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center);
+        if matches!(
+            self.tab,
+            Tab::SnowPhysics | Tab::DriftsAndInput | Tab::Rain | Tab::Atmosphere
+        ) {
+            let can_reset = self.section_differs(self.tab);
+            header = header.push(icon_btn(
+                icons::RESET,
+                "Сбросить раздел",
+                Kind::Ghost,
+                can_reset.then_some(Message::ResetSection),
+            ));
+        }
+
+        let body = match self.tab {
+            Tab::General => self.view_general(),
+            Tab::SnowPhysics => self.view_snow_physics(),
+            Tab::DriftsAndInput => self.view_drifts_and_input(),
+            Tab::Rain => self.view_rain(),
+            Tab::Atmosphere => self.view_atmosphere(),
+            Tab::Performance => self.view_performance(),
+        };
+
+        let page = container(
+            column![header, body]
+                .spacing(24)
+                .max_width(CONTENT_MAX_WIDTH),
+        )
+        .center_x(Length::Fill)
+        .padding(Padding {
+            top: 28.0,
+            right: 24.0,
+            bottom: BAR_CLEARANCE,
+            left: 24.0,
+        });
+
+        // The bar floats above the content (stack layer), so showing it never moves the page.
+        let mut workspace = stack![
+            scrollable(page)
+                .style(styled_scrollable)
+                .height(Length::Fill)
+        ];
+        let openness: f32 = self.bar.interpolate(0.0, 1.0, self.now);
+        if openness > 0.0 {
+            workspace = workspace.push(
+                container(
+                    // Idle interaction keeps clicks on the bar from reaching the page below.
+                    mouse_area(self.unsaved_bar(openness)).interaction(mouse::Interaction::Idle),
+                )
+                .center_x(Length::Fill)
+                .align_bottom(Length::Fill)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 24.0,
+                    bottom: 16.0 - BAR_SLIDE * (1.0 - openness),
+                    left: 24.0,
+                }),
+            );
+        }
+
+        container(
+            row![
+                container(self.view_sidebar()).padding(Padding {
+                    top: 8.0,
+                    right: 0.0,
+                    bottom: 8.0,
+                    left: 8.0,
+                }),
+                workspace.width(Length::Fill),
+            ]
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(BG_WINDOW)),
+            text_color: Some(TEXT_PRIMARY),
+            ..Default::default()
+        })
+        .into()
+    }
+
+    pub(crate) fn unsaved_bar(&self, alpha: f32) -> Element<'_, Message> {
+        let fade = move |c: Color| Color { a: c.a * alpha, ..c };
+        let content = if self.saved_at.is_some() {
+            row![
+                icon(icons::CHECK, fade(ACCENT_BRIGHT)),
+                text("Сохранено").size(13).color(fade(TEXT_PRIMARY)),
+            ]
+            .spacing(8)
+            .height(30)
+            .align_y(Alignment::Center)
+        } else {
+            let (message, color) = if self.status_banner.is_empty() {
+                ("Есть несохранённые изменения".to_string(), TEXT_PRIMARY)
+            } else {
+                (self.status_banner.clone(), STATUS_WARN)
+            };
+            row![
+                status_dot(fade(ACCENT_BRIGHT)),
+                text(message).size(13).color(fade(color)).width(Length::Fill),
+                button(text("Сбросить").size(13))
+                    .on_press(Message::DiscardChanges)
+                    .padding([7, 14])
+                    .style(faded_button(Kind::Ghost, alpha)),
+                button(text("Сохранить").size(13))
+                    .on_press(Message::SaveConfig)
+                    .padding([7, 14])
+                    .style(faded_button(Kind::Primary, alpha)),
+                button(icon(icons::CLOSE, fade(TEXT_SECONDARY)))
+                    .on_press(Message::DismissBar)
+                    .padding(6)
+                    .style(faded_button(Kind::Ghost, alpha)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+        };
+        let bar = container(content)
+            .padding([10, 14])
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(fade(BG_FLOATING_BAR))),
+                border: Border {
+                    color: fade(BORDER_STRONG),
+                    width: 1.0,
+                    radius: CARD_RADIUS.into(),
+                },
+                text_color: Some(fade(TEXT_PRIMARY)),
+                ..Default::default()
+            });
+        soft_shadow(bar, alpha)
+    }
+
+    pub(crate) fn view_sidebar(&self) -> Element<'_, Message> {
+        let online = self.daemon_connected;
+        let (status_label, dot) = if !online {
+            ("Демон не запущен".to_string(), TEXT_MUTED)
+        } else if self.status.paused {
+            ("На паузе".to_string(), STATUS_WARN)
+        } else {
+            (
+                format!("Работает · {:.0} FPS", self.status.average_fps),
+                STATUS_ACTIVE,
+            )
+        };
+
+        let status = container(
+            row![
+                status_dot(dot),
+                text(status_label).size(13).color(TEXT_SECONDARY),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 10]);
+
+        let nav = column![
+            nav_item(icons::OVERVIEW, "Обзор", Tab::General, self.tab),
+            nav_item(icons::SNOW, "Снегопад", Tab::SnowPhysics, self.tab),
+            nav_item(icons::CURSOR, "Сугробы и курсор", Tab::DriftsAndInput, self.tab),
+            nav_item(icons::RAIN, "Дождь", Tab::Rain, self.tab),
+            nav_item(icons::ATMOSPHERE, "Атмосфера", Tab::Atmosphere, self.tab),
+            nav_item(icons::PERFORMANCE, "Производительность", Tab::Performance, self.tab),
+        ]
+        .spacing(2);
+
+        let controls = row![
+            compact_btn(
+                if self.status.paused { icons::PLAY } else { icons::PAUSE },
+                if self.status.paused { "Продолжить" } else { "Пауза" },
+                online.then_some(Message::TogglePaused),
+            ),
+            compact_btn(icons::WIND, "Порыв", online.then_some(Message::BlowAway)),
+        ]
+        .spacing(6);
+
+        container(
+            column![status, nav, space::vertical(), controls]
+                .spacing(16)
+                .padding(10),
+        )
+        .width(Length::Fixed(SIDEBAR_WIDTH))
+        .height(Length::Fill)
+        .style(fill_style(BG_SIDEBAR, BORDER_SUBTLE, 12.0))
+        .into()
+    }
+}
+
+impl SettingsApp {
+    /// Banner shown on tabs whose effect is not part of the current scene.
+    pub(crate) fn scene_off_banner(&self, snow: bool) -> Element<'_, Message> {
+        let (title, enable, together) = if snow {
+            (
+                "Снег выключен",
+                Message::SceneSelected(SceneMode::Snow),
+                "Вместе с дождём",
+            )
+        } else {
+            (
+                "Дождь выключен",
+                Message::SceneSelected(SceneMode::Rain),
+                "Вместе со снегом",
+            )
+        };
+        container(
+            row![
+                label_block(title, "Настройки ниже применятся, когда вы его включите.", true),
+                btn("Включить", Kind::Primary, Some(enable)),
+                btn(together, Kind::Secondary, Some(Message::MixToggled(true))),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([12, 16])
+        .style(card_style)
+        .width(Length::Fill)
+        .into()
+    }
+}
