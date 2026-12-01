@@ -1,10 +1,10 @@
 //! Top-level view: sidebar, save bar and the tab switch.
 
 use de_core::types::SceneMode;
-use iced::widget::{button, column, container, mouse_area, row, scrollable, space, stack, text};
-use iced::{Alignment, Background, Border, Color, Element, Length, Padding, mouse};
+use iced::widget::{button, column, container, float, mouse_area, row, scrollable, space, stack, text};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Vector, mouse};
 
-use crate::icons::{self, icon};
+use crate::icons::{Icon, icon};
 use crate::state::{Message, Tab, SettingsApp};
 use crate::theme::{
     BG_WINDOW, BG_SIDEBAR, BG_FLOATING_BAR, BORDER_SUBTLE, BORDER_STRONG, ACCENT_BRIGHT,
@@ -47,7 +47,7 @@ impl SettingsApp {
         ) {
             let can_reset = self.section_differs(self.tab);
             header = header.push(icon_btn(
-                icons::RESET,
+                Icon::Reset,
                 "Сбросить раздел",
                 Kind::Ghost,
                 can_reset.then_some(Message::ResetSection),
@@ -87,14 +87,18 @@ impl SettingsApp {
             workspace = workspace.push(
                 container(
                     // Idle interaction keeps clicks on the bar from reaching the page below.
-                    mouse_area(self.unsaved_bar(openness)).interaction(mouse::Interaction::Idle),
+                    // Slide is a draw-time translation, so the layout stays fixed while it moves.
+                    float(mouse_area(self.unsaved_bar(openness)).interaction(mouse::Interaction::Idle))
+                        .translate(move |_, _| {
+                            Vector::new(0.0, (BAR_SLIDE * (1.0 - openness)).round())
+                        }),
                 )
                 .center_x(Length::Fill)
                 .align_bottom(Length::Fill)
                 .padding(Padding {
                     top: 0.0,
                     right: 24.0,
-                    bottom: 16.0 - BAR_SLIDE * (1.0 - openness),
+                    bottom: 16.0,
                     left: 24.0,
                 }),
             );
@@ -126,7 +130,7 @@ impl SettingsApp {
         let fade = move |c: Color| Color { a: c.a * alpha, ..c };
         let content = if self.saved_at.is_some() {
             row![
-                icon(icons::CHECK, fade(ACCENT_BRIGHT)),
+                icon(Icon::Check, fade(ACCENT_BRIGHT)),
                 text("Сохранено").size(13).color(fade(TEXT_PRIMARY)),
             ]
             .spacing(8)
@@ -149,7 +153,7 @@ impl SettingsApp {
                     .on_press(Message::SaveConfig)
                     .padding([7, 14])
                     .style(faded_button(Kind::Primary, alpha)),
-                button(icon(icons::CLOSE, fade(TEXT_SECONDARY)))
+                button(icon(Icon::Close, fade(TEXT_SECONDARY)))
                     .on_press(Message::DismissBar)
                     .padding(6)
                     .style(faded_button(Kind::Ghost, alpha)),
@@ -197,22 +201,22 @@ impl SettingsApp {
         .padding([4, 10]);
 
         let nav = column![
-            nav_item(icons::OVERVIEW, "Обзор", Tab::General, self.tab),
-            nav_item(icons::SNOW, "Снегопад", Tab::SnowPhysics, self.tab),
-            nav_item(icons::CURSOR, "Сугробы и курсор", Tab::DriftsAndInput, self.tab),
-            nav_item(icons::RAIN, "Дождь", Tab::Rain, self.tab),
-            nav_item(icons::ATMOSPHERE, "Атмосфера", Tab::Atmosphere, self.tab),
-            nav_item(icons::PERFORMANCE, "Производительность", Tab::Performance, self.tab),
+            nav_item(Icon::Overview, "Обзор", Tab::General, self.tab),
+            nav_item(Icon::Snow, "Снегопад", Tab::SnowPhysics, self.tab),
+            nav_item(Icon::Cursor, "Сугробы и курсор", Tab::DriftsAndInput, self.tab),
+            nav_item(Icon::Rain, "Дождь", Tab::Rain, self.tab),
+            nav_item(Icon::Atmosphere, "Атмосфера", Tab::Atmosphere, self.tab),
+            nav_item(Icon::Performance, "Производительность", Tab::Performance, self.tab),
         ]
         .spacing(2);
 
         let controls = row![
             compact_btn(
-                if self.status.paused { icons::PLAY } else { icons::PAUSE },
+                if self.status.paused { Icon::Play } else { Icon::Pause },
                 if self.status.paused { "Продолжить" } else { "Пауза" },
                 online.then_some(Message::TogglePaused),
             ),
-            compact_btn(icons::WIND, "Порыв", online.then_some(Message::BlowAway)),
+            compact_btn(Icon::Wind, "Порыв", online.then_some(Message::BlowAway)),
         ]
         .spacing(6);
 

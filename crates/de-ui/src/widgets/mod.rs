@@ -4,7 +4,7 @@ use iced::alignment::Horizontal;
 use iced::widget::{button, column, container, row, rule, slider, space, text, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
-use crate::icons::icon;
+use crate::icons::{Icon, icon};
 use crate::state::{Message, Tab};
 use crate::theme::{
     BG_CONTROL, BORDER_SUBTLE, BORDER_DIVIDER, BORDER_STRONG, ACCENT, ACCENT_BRIGHT, TEXT_PRIMARY,
@@ -33,7 +33,7 @@ pub(crate) fn status_dot<'a>(color: Color) -> Element<'a, Message> {
 }
 
 pub(crate) fn nav_item<'a>(
-    glyph: &'static [u8],
+    glyph: Icon,
     label: &'a str,
     tab: Tab,
     current: Tab,
@@ -183,7 +183,7 @@ pub(crate) fn btn<'a>(label: &'a str, kind: Kind, msg: Option<Message>) -> butto
 }
 
 pub(crate) fn icon_btn<'a>(
-    glyph: &'static [u8],
+    glyph: Icon,
     label: &'a str,
     kind: Kind,
     msg: Option<Message>,
@@ -200,7 +200,7 @@ pub(crate) fn icon_btn<'a>(
     .into()
 }
 
-pub(crate) fn compact_btn<'a>(glyph: &'static [u8], label: &'a str, msg: Option<Message>) -> Element<'a, Message> {
+pub(crate) fn compact_btn<'a>(glyph: Icon, label: &'a str, msg: Option<Message>) -> Element<'a, Message> {
     let color = if msg.is_some() { TEXT_SECONDARY } else { TEXT_MUTED };
     button(
         container(

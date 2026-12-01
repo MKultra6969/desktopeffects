@@ -54,6 +54,8 @@ pub enum Message {
     TogglePaused,
     BlowAway,
     SaveConfig,
+    /// The 800 ms "Сохранено" flash ended; only subscribed while `saved_flash` is set.
+    SavedFlashElapsed,
     // Scene selection & mixing
     SceneSelected(SceneMode),
     MixToggled(bool),
@@ -150,6 +152,8 @@ pub(crate) struct SettingsApp {
     pub(crate) bar: Animation<bool>,
     /// Set by a successful save; the bar shows "Сохранено" until the next edit.
     pub(crate) saved_at: Option<Instant>,
+    /// True for SAVED_FLASH after a save; drives a one-shot timer so the bar leaves on time.
+    pub(crate) saved_flash: bool,
     pub(crate) switches: HashMap<String, Animation<bool>>,
     pub(crate) now: Instant,
     pub(crate) focus_rx: Arc<Mutex<mpsc::Receiver<()>>>,
@@ -185,6 +189,7 @@ impl SettingsApp {
             bar_dismissed: false,
             bar: Animation::new(false).easing(Easing::EaseOutCubic),
             saved_at: None,
+            saved_flash: false,
             switches: HashMap::new(),
             now: Instant::now(),
             focus_rx,
@@ -207,6 +212,12 @@ impl SettingsApp {
             // Frames only while animating: an idle window does not redraw.
             if animating {
                 window::frames().map(Message::Frame)
+            } else {
+                Subscription::none()
+            },
+            // One-shot: starts when the flag turns on, so the first tick is SAVED_FLASH later.
+            if self.saved_flash {
+                iced::time::every(SAVED_FLASH).map(|_| Message::SavedFlashElapsed)
             } else {
                 Subscription::none()
             },
@@ -239,12 +250,12 @@ impl SettingsApp {
         if !persist {
             self.bar_dismissed = false;
             self.saved_at = None;
+            self.saved_flash = false;
         }
     }
 
     pub(crate) fn saved_flash_active(&self) -> bool {
-        self.saved_at
-            .is_some_and(|at| self.now.saturating_duration_since(at) < SAVED_FLASH)
+        self.saved_flash
     }
 
     /// Starts the bar's slide in/out when its wanted visibility changes.
@@ -374,8 +385,10 @@ impl SettingsApp {
                 self.push_live_config(true);
                 if !self.dirty_unsaved && self.status_banner.is_empty() {
                     self.saved_at = Some(self.now);
+                    self.saved_flash = true;
                 }
             }
+            Message::SavedFlashElapsed => self.saved_flash = false,
             Message::SceneSelected(mode) => {
                 self.config.scene.primary = mode;
                 self.config.scene.secondary = mode.other();

@@ -1,5 +1,7 @@
 //! Embedded Lucide icons and the tinted `svg` helper.
 
+use std::sync::LazyLock;
+
 use iced::widget::svg;
 use iced::{Color, Element};
 
@@ -7,23 +9,49 @@ use crate::state::Message;
 
 // ---------- Icons (Lucide, ISC — see assets/icons/LICENSE) ----------
 
-pub const OVERVIEW: &[u8] = include_bytes!("../../../assets/icons/sliders-horizontal.svg");
-pub const SNOW: &[u8] = include_bytes!("../../../assets/icons/snowflake.svg");
-pub const CURSOR: &[u8] = include_bytes!("../../../assets/icons/mouse-pointer-2.svg");
-pub const RAIN: &[u8] = include_bytes!("../../../assets/icons/cloud-rain.svg");
-pub const ATMOSPHERE: &[u8] = include_bytes!("../../../assets/icons/cloud-fog.svg");
-pub const PERFORMANCE: &[u8] = include_bytes!("../../../assets/icons/gauge.svg");
-pub const PAUSE: &[u8] = include_bytes!("../../../assets/icons/pause.svg");
-pub const PLAY: &[u8] = include_bytes!("../../../assets/icons/play.svg");
-pub const WIND: &[u8] = include_bytes!("../../../assets/icons/wind.svg");
-pub const RESET: &[u8] = include_bytes!("../../../assets/icons/rotate-ccw.svg");
-pub const CLOSE: &[u8] = include_bytes!("../../../assets/icons/x.svg");
-pub const CHECK: &[u8] = include_bytes!("../../../assets/icons/check.svg");
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Icon {
+    Overview,
+    Snow,
+    Cursor,
+    Rain,
+    Atmosphere,
+    Performance,
+    Pause,
+    Play,
+    Wind,
+    Reset,
+    Close,
+    Check,
+}
 
-pub(crate) fn icon<'a>(bytes: &'static [u8], color: Color) -> Element<'a, Message> {
-    svg(svg::Handle::from_memory(bytes))
+/// One handle per icon, built once; indexed by `Icon as usize`.
+static HANDLES: LazyLock<[svg::Handle; 12]> = LazyLock::new(|| {
+    [
+        svg::Handle::from_memory(include_bytes!("../../../assets/icons/sliders-horizontal.svg").as_slice()),
+        svg::Handle::from_memory(include_bytes!("../../../assets/icons/snowflake.svg").as_slice()),
+        svg::Handle::from_memory(include_bytes!("../../../assets/icons/mouse-pointer-2.svg").as_slice()),
+        svg::Handle::from_memory(include_bytes!("../../../assets/icons/cloud-rain.svg").as_slice()),
+        svg::Handle::from_memory(include_bytes!("../../../assets/icons/cloud-fog.svg").as_slice()),
+        svg::Handle::from_memory(include_bytes!("../../../assets/icons/gauge.svg").as_slice()),
+        svg::Handle::from_memory(include_bytes!("../../../assets/icons/pause.svg").as_slice()),
+        svg::Handle::from_memory(include_bytes!("../../../assets/icons/play.svg").as_slice()),
+        svg::Handle::from_memory(include_bytes!("../../../assets/icons/wind.svg").as_slice()),
+        svg::Handle::from_memory(include_bytes!("../../../assets/icons/rotate-ccw.svg").as_slice()),
+        svg::Handle::from_memory(include_bytes!("../../../assets/icons/x.svg").as_slice()),
+        svg::Handle::from_memory(include_bytes!("../../../assets/icons/check.svg").as_slice()),
+    ]
+});
+
+/// `color.a` drives `Svg::opacity`, the only fade tiny-skia honours; the tint keeps alpha 1
+/// so the raster cache key stays stable while the fade runs.
+pub(crate) fn icon<'a>(which: Icon, color: Color) -> Element<'a, Message> {
+    svg(HANDLES[which as usize].clone())
         .width(16)
         .height(16)
-        .style(move |_, _| svg::Style { color: Some(color) })
+        .opacity(color.a)
+        .style(move |_, _| svg::Style {
+            color: Some(Color { a: 1.0, ..color }),
+        })
         .into()
 }

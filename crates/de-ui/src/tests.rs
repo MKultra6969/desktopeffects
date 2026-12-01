@@ -27,6 +27,7 @@ fn settings_app_updates_sliders_and_blacklist_cleanly() {
         bar_dismissed: false,
         bar: Animation::new(false),
         saved_at: None,
+        saved_flash: false,
         switches: HashMap::new(),
         now: Instant::now(),
         focus_rx: Arc::new(Mutex::new(rx)),
@@ -83,6 +84,7 @@ fn offline_app() -> SettingsApp {
         bar_dismissed: false,
         bar: Animation::new(false),
         saved_at: None,
+        saved_flash: false,
         switches: HashMap::new(),
         now: Instant::now(),
         focus_rx: Arc::new(Mutex::new(rx)),
@@ -147,4 +149,14 @@ fn wind_slider_runs_left_down_right() {
     assert_eq!(wind_slider_pos(0.0), 180.0);
     assert_eq!(wind_slider_pos(350.0), 180.0);
     assert_eq!(wind_slider_pos(200.0), 0.0);
+}
+
+#[test]
+fn saved_flash_ends_on_timer_message() {
+    let mut app = offline_app();
+    app.saved_at = Some(app.now);
+    app.saved_flash = true;
+    let _ = app.update(Message::SavedFlashElapsed);
+    assert!(!app.saved_flash);
+    assert!(!app.saved_flash_active());
 }
