@@ -84,3 +84,6 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 - [ ] Add English localization (`ENG` locale)
 - [ ] Rework settings UI/UX
+- [ ] Add a physics-based Christmas tree with the ability to decorate, drag, and throw it across all monitors
+- [ ] Add the ability to pick up snowballs from snowdrifts and throw them
+- [ ] Rework/improve the glass effect on windows in rain mode
