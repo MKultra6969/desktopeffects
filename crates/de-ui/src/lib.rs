@@ -1,6 +1,7 @@
 //! Native settings UI powered by `iced` (launched on demand via `--settings`).
 //! Communicates with the background `desktopeffects` daemon over the local IPC socket
 //! for live parameter updates, open-window picking, and real-time FPS telemetry.
+//! Visual language follows `DESIGN.md` in the repository root.
 
 use std::collections::{BTreeSet, HashMap};
 #[cfg(unix)]
@@ -25,41 +26,45 @@ use de_core::ipc::{ipc_endpoint_path, read_message, write_message};
 use de_core::ipc::{IpcRequest, IpcResponse};
 use de_core::presets::{PresetKind, PresetTable};
 use de_core::types::{GnomeExtensionStatus, MonitorInfo, PaceMode, RuntimeStatus, SceneMode};
+use iced::alignment::Horizontal;
 use iced::border::Radius;
 use iced::font::Weight;
 use iced::theme::Palette;
 use iced::widget::{
-    button, column, container, pick_list, row, rule, scrollable, slider, space, text, text_input,
-    toggler,
+    button, column, container, pick_list, row, rule, scrollable, slider, space, svg, text,
+    text_input, toggler,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow, Size,
     Subscription, Task, Theme, Vector, window,
 };
 
-// ---------- Palette ----------
-// Neutral graphite greys, one muted steel accent used only for state (on / selected / focus).
-const BG_WINDOW: Color = Color::from_rgb8(0x16, 0x17, 0x19);
-const BG_SIDEBAR: Color = Color::from_rgb8(0x12, 0x13, 0x15);
-const BG_GROUP: Color = Color::from_rgb8(0x1D, 0x1E, 0x21);
-const BG_HOVER: Color = Color::from_rgb8(0x25, 0x27, 0x2A);
-const BG_SELECTED: Color = Color::from_rgb8(0x2A, 0x2C, 0x30);
-const BG_INPUT: Color = Color::from_rgb8(0x19, 0x1A, 0x1C);
+// ---------- Palette (DESIGN.md §1) ----------
+const BG_WINDOW: Color = Color::from_rgb8(0x10, 0x13, 0x14);
+const BG_SIDEBAR: Color = Color::from_rgb8(0x14, 0x19, 0x1B);
+const BG_CARD: Color = Color::from_rgb8(0x19, 0x1F, 0x21);
+const BG_CONTROL: Color = Color::from_rgb8(0x22, 0x29, 0x2C);
+const BG_CONTROL_HOVER: Color = Color::from_rgb8(0x2B, 0x34, 0x38);
+const BG_FLOATING_BAR: Color = Color::from_rgb8(0x1D, 0x25, 0x27);
 
-const BORDER: Color = Color::from_rgb8(0x2A, 0x2C, 0x2F);
-const BORDER_STRONG: Color = Color::from_rgb8(0x3B, 0x3E, 0x43);
+const BORDER_SUBTLE: Color = Color::from_rgb8(0x26, 0x2E, 0x31);
+const BORDER_DIVIDER: Color = Color::from_rgb8(0x20, 0x27, 0x2A);
+const BORDER_STRONG: Color = Color::from_rgb8(0x34, 0x40, 0x44);
 
-const ACCENT: Color = Color::from_rgb8(0x8C, 0xA3, 0xBC);
-const ACCENT_HOVER: Color = Color::from_rgb8(0xA0, 0xB4, 0xCA);
-const ON_ACCENT: Color = Color::from_rgb8(0x13, 0x15, 0x18);
+const ACCENT: Color = Color::from_rgb8(0x02, 0x5E, 0x5E);
+const ACCENT_HOVER: Color = Color::from_rgb8(0x0B, 0x73, 0x73);
+const ACCENT_BRIGHT: Color = Color::from_rgb8(0x26, 0x96, 0x96);
+const ACCENT_SUBTLE: Color = Color::from_rgba8(0x02, 0x5E, 0x5E, 0.24);
 
-const STATUS_OK: Color = Color::from_rgb8(0x8F, 0xB3, 0x96);
+const TEXT_PRIMARY: Color = Color::from_rgb8(0xEC, 0xF1, 0xF1);
+const TEXT_SECONDARY: Color = Color::from_rgb8(0x9A, 0xA6, 0xA9);
+const TEXT_MUTED: Color = Color::from_rgb8(0x6C, 0x78, 0x7B);
+const TEXT_ON_ACCENT: Color = Color::from_rgb8(0xF2, 0xF7, 0xF7);
+const KNOB_OFF: Color = Color::from_rgb8(0x8A, 0x96, 0x99);
+
+const STATUS_ACTIVE: Color = Color::from_rgb8(0x2E, 0x9E, 0x76);
 const STATUS_WARN: Color = Color::from_rgb8(0xC8, 0xA8, 0x6B);
 const STATUS_DANGER: Color = Color::from_rgb8(0xC4, 0x80, 0x78);
-
-const TEXT_PRIMARY: Color = Color::from_rgb8(0xE7, 0xE7, 0xE5);
-const TEXT_SECONDARY: Color = Color::from_rgb8(0xA4, 0xA6, 0xA9);
-const TEXT_MUTED: Color = Color::from_rgb8(0x74, 0x77, 0x7B);
 
 const SEMIBOLD: Font = Font {
     weight: Weight::Semibold,
@@ -72,45 +77,60 @@ const NO_SHADOW: Shadow = Shadow {
     blur_radius: 0.0,
 };
 
-const RADIUS: f32 = 8.0;
+const CARD_RADIUS: f32 = 10.0;
+const CONTENT_MAX_WIDTH: f32 = 680.0;
+const SIDEBAR_WIDTH: f32 = 216.0;
+const SLIDER_WIDTH: f32 = 200.0;
+const VALUE_WIDTH: f32 = 80.0;
 
 fn build_theme() -> Theme {
     Theme::custom(
-        "Graphite",
+        "DesktopEffects",
         Palette {
             background: BG_WINDOW,
             text: TEXT_PRIMARY,
             primary: ACCENT,
-            success: STATUS_OK,
+            success: STATUS_ACTIVE,
             warning: STATUS_WARN,
             danger: STATUS_DANGER,
         },
     )
 }
 
-// ---------- Styles ----------
-
-fn group_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(BG_GROUP)),
-        border: Border {
-            color: BORDER,
-            width: 1.0,
-            radius: RADIUS.into(),
-        },
-        text_color: Some(TEXT_PRIMARY),
-        ..Default::default()
-    }
+// ---------- Icons (Lucide, ISC — see assets/icons/LICENSE) ----------
+mod icons {
+    pub const OVERVIEW: &[u8] = include_bytes!("../../../assets/icons/sliders-horizontal.svg");
+    pub const SNOW: &[u8] = include_bytes!("../../../assets/icons/snowflake.svg");
+    pub const CURSOR: &[u8] = include_bytes!("../../../assets/icons/mouse-pointer-2.svg");
+    pub const RAIN: &[u8] = include_bytes!("../../../assets/icons/cloud-rain.svg");
+    pub const ATMOSPHERE: &[u8] = include_bytes!("../../../assets/icons/cloud-fog.svg");
+    pub const PERFORMANCE: &[u8] = include_bytes!("../../../assets/icons/gauge.svg");
+    pub const PAUSE: &[u8] = include_bytes!("../../../assets/icons/pause.svg");
+    pub const PLAY: &[u8] = include_bytes!("../../../assets/icons/play.svg");
+    pub const WIND: &[u8] = include_bytes!("../../../assets/icons/wind.svg");
+    pub const RESET: &[u8] = include_bytes!("../../../assets/icons/rotate-ccw.svg");
+    pub const CLOSE: &[u8] = include_bytes!("../../../assets/icons/x.svg");
 }
 
-fn rail_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(BG_INPUT)),
+fn icon<'a>(bytes: &'static [u8], color: Color) -> Element<'a, Message> {
+    svg(svg::Handle::from_memory(bytes))
+        .width(16)
+        .height(16)
+        .style(move |_, _| svg::Style { color: Some(color) })
+        .into()
+}
+
+// ---------- Styles ----------
+
+fn fill_style(bg: Color, border: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(bg)),
         border: Border {
-            color: BORDER,
+            color: border,
             width: 1.0,
-            radius: 7.0.into(),
+            radius: radius.into(),
         },
+        text_color: Some(TEXT_PRIMARY),
         ..Default::default()
     }
 }
@@ -120,15 +140,15 @@ fn nav_button_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
             background: Some(Background::Color(if active {
-                BG_SELECTED
+                ACCENT_SUBTLE
             } else if hovered {
-                BG_HOVER
+                BG_CONTROL
             } else {
                 Color::TRANSPARENT
             })),
             text_color: if active || hovered { TEXT_PRIMARY } else { TEXT_SECONDARY },
             border: Border {
-                radius: 6.0.into(),
+                radius: 8.0.into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -136,36 +156,40 @@ fn nav_button_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::
     }
 }
 
-fn segment_button_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+fn segment_button_style(
+    active: bool,
+    enabled: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme: &Theme, status: button::Status| {
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let hovered = enabled && matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let (bg, fg, border) = match (enabled, active) {
+            (false, true) => (BG_CONTROL_HOVER, TEXT_MUTED, Color::TRANSPARENT),
+            (false, false) => (Color::TRANSPARENT, TEXT_MUTED, Color::TRANSPARENT),
+            (true, true) => (ACCENT_SUBTLE, TEXT_PRIMARY, ACCENT_BRIGHT),
+            (true, false) if hovered => (BG_CONTROL_HOVER, TEXT_PRIMARY, Color::TRANSPARENT),
+            (true, false) => (Color::TRANSPARENT, TEXT_SECONDARY, Color::TRANSPARENT),
+        };
         button::Style {
-            background: Some(Background::Color(if active {
-                BG_SELECTED
-            } else if hovered {
-                BG_HOVER
-            } else {
-                Color::TRANSPARENT
-            })),
-            text_color: if active || hovered { TEXT_PRIMARY } else { TEXT_SECONDARY },
+            background: Some(Background::Color(bg)),
+            text_color: fg,
             border: Border {
-                color: if active { BORDER_STRONG } else { Color::TRANSPARENT },
+                color: border,
                 width: 1.0,
-                radius: 5.0.into(),
+                radius: 6.0.into(),
             },
             ..Default::default()
         }
     }
 }
 
-/// Row inside a boxed list; `first`/`last` keep the hover fill inside the group's rounded corners.
+/// Row inside a card; `first`/`last` keep the hover fill inside the card's rounded corners.
 fn list_button_style(first: bool, last: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme: &Theme, status: button::Status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        let r = RADIUS - 1.0;
+        let r = CARD_RADIUS - 1.0;
         button::Style {
             background: Some(Background::Color(if hovered {
-                BG_HOVER
+                BG_CONTROL
             } else {
                 Color::TRANSPARENT
             })),
@@ -196,26 +220,22 @@ fn action_button_style(kind: Kind) -> impl Fn(&Theme, button::Status) -> button:
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         let disabled = matches!(status, button::Status::Disabled);
         let (bg, fg, border) = match kind {
-            Kind::Primary if disabled => (BG_HOVER, TEXT_MUTED, Color::TRANSPARENT),
+            Kind::Primary if disabled => (BG_CONTROL, TEXT_MUTED, Color::TRANSPARENT),
             Kind::Primary => (
                 if hovered { ACCENT_HOVER } else { ACCENT },
-                ON_ACCENT,
+                TEXT_ON_ACCENT,
                 Color::TRANSPARENT,
             ),
+            Kind::Secondary if disabled => (BG_CONTROL, TEXT_MUTED, BORDER_SUBTLE),
             Kind::Secondary => (
-                if hovered && !disabled { BG_SELECTED } else { BG_HOVER },
-                if disabled { TEXT_MUTED } else { TEXT_PRIMARY },
-                BORDER,
+                if hovered { BG_CONTROL_HOVER } else { BG_CONTROL },
+                TEXT_PRIMARY,
+                BORDER_SUBTLE,
             ),
+            Kind::Ghost if disabled => (Color::TRANSPARENT, TEXT_MUTED, Color::TRANSPARENT),
             Kind::Ghost => (
-                if hovered && !disabled { BG_HOVER } else { Color::TRANSPARENT },
-                if disabled {
-                    TEXT_MUTED
-                } else if hovered {
-                    TEXT_PRIMARY
-                } else {
-                    TEXT_SECONDARY
-                },
+                if hovered { BG_CONTROL_HOVER } else { Color::TRANSPARENT },
+                if hovered { TEXT_PRIMARY } else { TEXT_SECONDARY },
                 Color::TRANSPARENT,
             ),
         };
@@ -225,7 +245,7 @@ fn action_button_style(kind: Kind) -> impl Fn(&Theme, button::Status) -> button:
             border: Border {
                 color: border,
                 width: 1.0,
-                radius: 6.0.into(),
+                radius: 7.0.into(),
             },
             ..Default::default()
         }
@@ -235,39 +255,41 @@ fn action_button_style(kind: Kind) -> impl Fn(&Theme, button::Status) -> button:
 fn chip_button_style(_theme: &Theme, status: button::Status) -> button::Style {
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
     button::Style {
-        background: Some(Background::Color(if hovered { BG_SELECTED } else { BG_HOVER })),
+        background: Some(Background::Color(if hovered { BG_CONTROL_HOVER } else { BG_CONTROL })),
         text_color: if hovered { STATUS_DANGER } else { TEXT_PRIMARY },
         border: Border {
-            color: BORDER,
+            color: BORDER_SUBTLE,
             width: 1.0,
-            radius: 5.0.into(),
+            radius: 6.0.into(),
         },
         ..Default::default()
     }
 }
 
-fn styled_slider(_theme: &Theme, status: slider::Status) -> slider::Style {
-    let active = matches!(status, slider::Status::Hovered | slider::Status::Dragged);
-    slider::Style {
-        rail: slider::Rail {
-            backgrounds: (
-                Background::Color(if active { ACCENT_HOVER } else { ACCENT }),
-                Background::Color(BORDER_STRONG),
-            ),
-            width: 3.0,
-            border: Border {
-                radius: 999.0.into(),
-                ..Default::default()
+fn slider_style(enabled: bool) -> impl Fn(&Theme, slider::Status) -> slider::Style {
+    move |_theme: &Theme, status: slider::Status| {
+        let active = enabled && matches!(status, slider::Status::Hovered | slider::Status::Dragged);
+        slider::Style {
+            rail: slider::Rail {
+                backgrounds: (
+                    Background::Color(if enabled { ACCENT_BRIGHT } else { BORDER_STRONG }),
+                    Background::Color(if enabled { BORDER_STRONG } else { BG_CONTROL }),
+                ),
+                width: 3.0,
+                border: Border {
+                    radius: 999.0.into(),
+                    ..Default::default()
+                },
             },
-        },
-        handle: slider::Handle {
-            shape: slider::HandleShape::Circle {
-                radius: if active { 7.5 } else { 7.0 },
+            handle: slider::Handle {
+                shape: slider::HandleShape::Circle {
+                    radius: if active { 7.5 } else { 7.0 },
+                },
+                background: Background::Color(if enabled { TEXT_PRIMARY } else { KNOB_OFF }),
+                border_width: if enabled { 0.0 } else { 1.0 },
+                border_color: BG_CARD,
             },
-            background: Background::Color(TEXT_PRIMARY),
-            border_width: 0.0,
-            border_color: Color::TRANSPARENT,
-        },
+        }
     }
 }
 
@@ -277,72 +299,82 @@ fn styled_toggler(_theme: &Theme, status: toggler::Status) -> toggler::Style {
         toggler::Status::Hovered { is_toggled } => (is_toggled, true, false),
         toggler::Status::Disabled { is_toggled } => (is_toggled, false, true),
     };
-    let track = match (disabled, is_on, hovered) {
-        (true, _, _) => BG_HOVER,
-        (false, true, true) => ACCENT_HOVER,
-        (false, true, false) => ACCENT,
-        (false, false, true) => Color::from_rgb8(0x47, 0x4A, 0x50),
-        (false, false, false) => BORDER_STRONG,
+    let (track, border, knob) = match (disabled, is_on) {
+        (true, true) => (Color { a: 0.45, ..ACCENT }, Color::TRANSPARENT, TEXT_MUTED),
+        (true, false) => (BG_CONTROL, BORDER_SUBTLE, TEXT_MUTED),
+        (false, true) => (
+            if hovered { ACCENT_HOVER } else { ACCENT },
+            Color::TRANSPARENT,
+            TEXT_PRIMARY,
+        ),
+        (false, false) => (
+            if hovered { BG_CONTROL_HOVER } else { BG_CONTROL },
+            BORDER_STRONG,
+            KNOB_OFF,
+        ),
     };
     toggler::Style {
         background: Background::Color(track),
-        background_border_width: 0.0,
-        background_border_color: Color::TRANSPARENT,
-        foreground: Background::Color(if disabled { TEXT_MUTED } else { TEXT_PRIMARY }),
+        background_border_width: 1.0,
+        background_border_color: border,
+        foreground: Background::Color(knob),
         foreground_border_width: 0.0,
         foreground_border_color: Color::TRANSPARENT,
         text_color: Some(TEXT_PRIMARY),
         border_radius: Some(999.0.into()),
-        padding_ratio: 0.14,
+        padding_ratio: 0.16,
     }
 }
 
 fn styled_text_input(_theme: &Theme, status: text_input::Status) -> text_input::Style {
     let border_color = match status {
-        text_input::Status::Focused { .. } => ACCENT,
+        text_input::Status::Focused { .. } => ACCENT_BRIGHT,
         text_input::Status::Hovered => BORDER_STRONG,
-        _ => BORDER,
+        _ => BORDER_SUBTLE,
     };
     text_input::Style {
-        background: Background::Color(BG_INPUT),
+        background: Background::Color(BG_CONTROL),
         border: Border {
             color: border_color,
             width: 1.0,
-            radius: 6.0.into(),
+            radius: 7.0.into(),
         },
         icon: TEXT_MUTED,
         placeholder: TEXT_MUTED,
         value: TEXT_PRIMARY,
-        selection: Color { a: 0.30, ..ACCENT },
+        selection: Color { a: 0.40, ..ACCENT_BRIGHT },
     }
 }
 
-fn styled_pick_list(_theme: &Theme, status: pick_list::Status) -> pick_list::Style {
-    let active = matches!(status, pick_list::Status::Hovered | pick_list::Status::Opened { .. });
-    pick_list::Style {
-        text_color: TEXT_PRIMARY,
-        placeholder_color: TEXT_MUTED,
-        handle_color: TEXT_SECONDARY,
-        background: Background::Color(BG_INPUT),
-        border: Border {
-            color: if active { BORDER_STRONG } else { BORDER },
-            width: 1.0,
-            radius: 6.0.into(),
-        },
+fn pick_list_style(enabled: bool) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style {
+    move |_theme: &Theme, status: pick_list::Status| {
+        let active = enabled
+            && matches!(status, pick_list::Status::Hovered | pick_list::Status::Opened { .. });
+        pick_list::Style {
+            text_color: if enabled { TEXT_PRIMARY } else { TEXT_MUTED },
+            placeholder_color: TEXT_MUTED,
+            handle_color: if enabled { TEXT_SECONDARY } else { TEXT_MUTED },
+            background: Background::Color(BG_CONTROL),
+            border: Border {
+                color: if active { BORDER_STRONG } else { BORDER_SUBTLE },
+                width: 1.0,
+                radius: 7.0.into(),
+            },
+        }
     }
 }
 
 fn styled_menu(_theme: &Theme) -> iced::overlay::menu::Style {
     iced::overlay::menu::Style {
-        background: Background::Color(BG_GROUP),
+        background: Background::Color(BG_CARD),
         border: Border {
             color: BORDER_STRONG,
             width: 1.0,
-            radius: 6.0.into(),
+            radius: 7.0.into(),
         },
         text_color: TEXT_PRIMARY,
         selected_text_color: TEXT_PRIMARY,
-        selected_background: Background::Color(BG_SELECTED),
+        selected_background: Background::Color(ACCENT_SUBTLE),
         shadow: NO_SHADOW,
     }
 }
@@ -357,7 +389,7 @@ fn styled_scrollable(_theme: &Theme, status: scrollable::Status) -> scrollable::
         background: None,
         border: Border::default(),
         scroller: scrollable::Scroller {
-            background: Background::Color(if is_hovered { BORDER_STRONG } else { BORDER }),
+            background: Background::Color(if is_hovered { BORDER_STRONG } else { BORDER_SUBTLE }),
             border: Border {
                 radius: 999.0.into(),
                 ..Default::default()
@@ -370,7 +402,7 @@ fn styled_scrollable(_theme: &Theme, status: scrollable::Status) -> scrollable::
         horizontal_rail: rail,
         gap: None,
         auto_scroll: scrollable::AutoScroll {
-            background: Background::Color(BG_GROUP),
+            background: Background::Color(BG_CARD),
             border: Border {
                 color: BORDER_STRONG,
                 width: 1.0,
@@ -382,9 +414,9 @@ fn styled_scrollable(_theme: &Theme, status: scrollable::Status) -> scrollable::
     }
 }
 
-fn styled_rule(_theme: &Theme) -> rule::Style {
-    rule::Style {
-        color: BORDER,
+fn rule_style(color: Color) -> impl Fn(&Theme) -> rule::Style {
+    move |_theme: &Theme| rule::Style {
+        color,
         radius: 0.0.into(),
         fill_mode: rule::FillMode::Full,
         snap: true,
@@ -392,7 +424,7 @@ fn styled_rule(_theme: &Theme) -> rule::Style {
 }
 
 fn divider<'a>() -> Element<'a, Message> {
-    rule::horizontal(1).style(styled_rule).into()
+    rule::horizontal(1).style(rule_style(BORDER_DIVIDER)).into()
 }
 
 // ---------- Navigation & Messages ----------
@@ -412,8 +444,12 @@ pub enum Message {
     SelectTab(Tab),
     PollDaemon,
     ApplyPreset(PresetKind),
-    ResetToPreset,
+    ResetSection,
     DiscardChanges,
+    DismissBar,
+    WindowOpened(window::Id),
+    /// Emitted by dimmed (inactive) controls.
+    Noop,
     TogglePaused,
     BlowAway,
     SaveConfig,
@@ -504,7 +540,11 @@ struct SettingsApp {
     blacklist_input: String,
     whitelist_input: String,
     open_window_classes: Vec<String>,
+    /// Live config differs from `saved` after an edit in this window.
     dirty_unsaved: bool,
+    /// Last state known to be in config.toml.
+    saved: Config,
+    bar_dismissed: bool,
     focus_rx: Arc<Mutex<mpsc::Receiver<()>>>,
 }
 
@@ -521,18 +561,21 @@ impl SettingsApp {
             _ => Config::load_or_default().unwrap_or_default(),
         };
 
-        let status_banner = "Изменений нет".to_string();
+        let mut saved = Config::load_or_default().unwrap_or_default();
+        saved.validate();
 
         let app = Self {
             tab: Tab::General,
             config,
             status,
             daemon_connected,
-            status_banner,
+            status_banner: String::new(),
             blacklist_input: String::new(),
             whitelist_input: String::new(),
             open_window_classes: Vec::new(),
             dirty_unsaved: false,
+            saved,
+            bar_dismissed: false,
             focus_rx,
         };
 
@@ -544,45 +587,37 @@ impl SettingsApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        iced::time::every(Duration::from_millis(450)).map(|_| Message::PollDaemon)
+        Subscription::batch([
+            iced::time::every(Duration::from_millis(450)).map(|_| Message::PollDaemon),
+            window::open_events().map(Message::WindowOpened),
+        ])
     }
 
+    /// Applies the config live; with `persist` also writes config.toml (via the daemon or
+    /// directly when it is not running).
     fn push_live_config(&mut self, persist: bool) {
         self.config.validate();
-        match send_daemon_request(IpcRequest::UpdateConfig {
+        let reply = send_daemon_request(IpcRequest::UpdateConfig {
             config: Box::new(self.config.clone()),
             persist,
-        }) {
-            Ok(IpcResponse::Ok) => {
-                self.daemon_connected = true;
-                if persist {
-                    self.dirty_unsaved = false;
-                    self.status_banner = "Сохранено".to_string();
-                } else {
-                    self.dirty_unsaved = true;
-                    self.status_banner = "Изменения не сохранены".to_string();
-                }
-            }
+        });
+        self.daemon_connected = reply.is_ok();
+        self.status_banner.clear();
+        match reply {
+            Ok(IpcResponse::Ok) if persist => self.saved = self.config.clone(),
             Ok(IpcResponse::Error(err)) => {
-                self.status_banner = format!("Ошибка: {err}");
+                self.status_banner = format!("Не удалось применить: {err}");
             }
-            _ => {
-                self.daemon_connected = false;
-                if persist {
-                    match self.config.save() {
-                        Ok(_) => {
-                            self.dirty_unsaved = false;
-                            self.status_banner = "Сохранено в config.toml".to_string();
-                        }
-                        Err(err) => {
-                            self.status_banner = format!("Не удалось сохранить: {err}");
-                        }
-                    }
-                } else {
-                    self.dirty_unsaved = true;
-                    self.status_banner = "Изменения не сохранены".to_string();
-                }
-            }
+            Ok(_) => {}
+            Err(_) if persist => match self.config.save() {
+                Ok(_) => self.saved = self.config.clone(),
+                Err(err) => self.status_banner = format!("Не удалось сохранить: {err}"),
+            },
+            Err(_) => {}
+        }
+        self.dirty_unsaved = self.config != self.saved;
+        if !persist {
+            self.bar_dismissed = false;
         }
     }
 
@@ -626,28 +661,29 @@ impl SettingsApp {
             }
             Message::ApplyPreset(preset) => {
                 self.config.apply_preset(preset);
-                self.push_live_config(true);
+                self.push_live_config(false);
             }
-            Message::ResetToPreset => {
-                let target = if self.config.active_preset == PresetKind::Custom {
-                    PresetKind::Mid
-                } else {
-                    self.config.active_preset
-                };
-                self.config.snow = Default::default();
-                self.config.rain = Default::default();
-                self.config.atmosphere = Default::default();
-                self.config.apply_preset(target);
-                self.push_live_config(true);
+            Message::ResetSection => {
+                let reference = self.preset_reference();
+                copy_section(self.tab, &reference, &mut self.config);
+                self.push_live_config(false);
             }
             Message::DiscardChanges => {
-                if let Ok(disk_cfg) = Config::load_or_default() {
+                if let Ok(mut disk_cfg) = Config::load_or_default() {
+                    disk_cfg.validate();
+                    self.saved = disk_cfg.clone();
                     self.config = disk_cfg;
-                    self.dirty_unsaved = false;
-                    self.push_live_config(true);
-                    self.status_banner = "Изменения отменены".to_string();
+                    self.push_live_config(false);
                 }
             }
+            Message::DismissBar => self.bar_dismissed = true,
+            Message::WindowOpened(id) => {
+                #[cfg(target_os = "windows")]
+                return window::run(id, apply_dark_frame).discard();
+                #[cfg(not(target_os = "windows"))]
+                let _ = id;
+            }
+            Message::Noop => {}
             Message::TogglePaused => {
                 if let Ok(IpcResponse::Ok) = send_daemon_request(IpcRequest::TogglePaused) {
                     self.status.paused = !self.status.paused;
@@ -954,6 +990,34 @@ impl SettingsApp {
     }
 
 
+    /// Config as the active preset would set it, with default effect parameters.
+    fn preset_reference(&self) -> Config {
+        let mut reference = self.config.clone();
+        reference.snow = Default::default();
+        reference.rain = Default::default();
+        reference.atmosphere = Default::default();
+        reference.apply_preset(if self.config.active_preset == PresetKind::Custom {
+            PresetKind::Mid
+        } else {
+            self.config.active_preset
+        });
+        reference
+    }
+
+    fn section_differs(&self, tab: Tab) -> bool {
+        let mut reset = self.config.clone();
+        copy_section(tab, &self.preset_reference(), &mut reset);
+        reset != self.config
+    }
+
+    fn preset_modified(&self) -> bool {
+        let reference = self.preset_reference();
+        reference.snow != self.config.snow
+            || reference.rain != self.config.rain
+            || reference.atmosphere != self.config.atmosphere
+            || reference.quality != self.config.quality
+    }
+
     fn view(&self) -> Element<'_, Message> {
         let (title, subtitle) = match self.tab {
             Tab::General => ("Обзор", "Режим эффекта, качество графики и состояние."),
@@ -963,31 +1027,33 @@ impl SettingsApp {
                 "Как снег копится на окнах и реагирует на мышь.",
             ),
             Tab::Rain => ("Дождь", "Струи, капли на окнах и брызги."),
-            Tab::Atmosphere => ("Атмосфера", "Сосульки, иней, дымка и освещение."),
+            Tab::Atmosphere => ("Атмосфера", "Сосульки, иней, вьюга и освещение."),
             Tab::Performance => (
                 "Производительность",
                 "Частота кадров, правила для приложений, батарея и мониторы.",
             ),
         };
-        let show_reset = matches!(
-            self.tab,
-            Tab::SnowPhysics | Tab::DriftsAndInput | Tab::Rain | Tab::Atmosphere
-        );
 
         let mut header = row![
             column![
                 text(title).size(22).font(SEMIBOLD).color(TEXT_PRIMARY),
-                text(subtitle).size(13).color(TEXT_MUTED),
+                text(subtitle).size(13).color(TEXT_SECONDARY),
             ]
             .spacing(4)
             .width(Length::Fill),
         ]
+        .spacing(16)
         .align_y(Alignment::Center);
-        if show_reset {
-            header = header.push(btn(
-                "Сбросить эффекты",
+        if matches!(
+            self.tab,
+            Tab::SnowPhysics | Tab::DriftsAndInput | Tab::Rain | Tab::Atmosphere
+        ) {
+            let can_reset = self.section_differs(self.tab);
+            header = header.push(icon_btn(
+                icons::RESET,
+                "Сбросить раздел",
                 Kind::Ghost,
-                Some(Message::ResetToPreset),
+                can_reset.then_some(Message::ResetSection),
             ));
         }
 
@@ -1000,19 +1066,49 @@ impl SettingsApp {
             Tab::Performance => self.view_performance(),
         };
 
-        let page = container(column![header, body].spacing(28).max_width(720.0))
-            .center_x(Length::Fill)
-            .padding(Padding {
-                top: 28.0,
-                right: 32.0,
-                bottom: 40.0,
-                left: 32.0,
-            });
+        let page = container(
+            column![header, body]
+                .spacing(24)
+                .max_width(CONTENT_MAX_WIDTH),
+        )
+        .center_x(Length::Fill)
+        .padding(Padding {
+            top: 28.0,
+            right: 24.0,
+            bottom: 32.0,
+            left: 24.0,
+        });
 
-        let workspace = container(
+        // The bar is pinned under the scroll area, so it can never cover the last card.
+        let mut workspace = column![
             scrollable(page)
                 .style(styled_scrollable)
-                .height(Length::Fill),
+                .height(Length::Fill)
+        ];
+        if self.dirty_unsaved && !self.bar_dismissed {
+            workspace = workspace.push(
+                container(self.unsaved_bar())
+                    .center_x(Length::Fill)
+                    .padding(Padding {
+                        top: 4.0,
+                        right: 24.0,
+                        bottom: 16.0,
+                        left: 24.0,
+                    }),
+            );
+        }
+
+        container(
+            row![
+                container(self.view_sidebar()).padding(Padding {
+                    top: 8.0,
+                    right: 0.0,
+                    bottom: 8.0,
+                    left: 8.0,
+                }),
+                workspace.width(Length::Fill),
+            ]
+            .height(Length::Fill),
         )
         .width(Length::Fill)
         .height(Length::Fill)
@@ -1020,14 +1116,34 @@ impl SettingsApp {
             background: Some(Background::Color(BG_WINDOW)),
             text_color: Some(TEXT_PRIMARY),
             ..Default::default()
-        });
+        })
+        .into()
+    }
 
-        row![
-            self.view_sidebar(),
-            rule::vertical(1).style(styled_rule),
-            workspace
-        ]
-        .height(Length::Fill)
+    fn unsaved_bar(&self) -> Element<'_, Message> {
+        let (message, color) = if self.status_banner.is_empty() {
+            ("Есть несохранённые изменения".to_string(), TEXT_PRIMARY)
+        } else {
+            (self.status_banner.clone(), STATUS_WARN)
+        };
+        container(
+            row![
+                status_dot(ACCENT_BRIGHT),
+                text(message).size(13).color(color).width(Length::Fill),
+                btn("Сбросить", Kind::Ghost, Some(Message::DiscardChanges)),
+                btn("Сохранить", Kind::Primary, Some(Message::SaveConfig)),
+                button(icon(icons::CLOSE, TEXT_SECONDARY))
+                    .on_press(Message::DismissBar)
+                    .padding(6)
+                    .style(action_button_style(Kind::Ghost)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 14])
+        .width(Length::Fill)
+        .max_width(CONTENT_MAX_WIDTH)
+        .style(fill_style(BG_FLOATING_BAR, BORDER_STRONG, CARD_RADIUS))
         .into()
     }
 
@@ -1040,117 +1156,82 @@ impl SettingsApp {
         } else {
             (
                 format!("Работает · {:.0} FPS", self.status.average_fps),
-                STATUS_OK,
+                STATUS_ACTIVE,
             )
         };
 
-        let header = column![
-            text("DesktopEffects").size(16).font(SEMIBOLD).color(TEXT_PRIMARY),
+        let status = container(
             row![
-                text("●").size(10).color(dot),
-                text(status_label).size(12).color(TEXT_SECONDARY),
+                status_dot(dot),
+                text(status_label).size(13).color(TEXT_SECONDARY),
             ]
-            .spacing(6)
+            .spacing(8)
             .align_y(Alignment::Center),
-        ]
-        .spacing(6);
+        )
+        .padding([4, 10]);
 
         let nav = column![
-            nav_item("Обзор", Tab::General, self.tab),
-            nav_item("Снегопад", Tab::SnowPhysics, self.tab),
-            nav_item("Сугробы и курсор", Tab::DriftsAndInput, self.tab),
-            nav_item("Дождь", Tab::Rain, self.tab),
-            nav_item("Атмосфера", Tab::Atmosphere, self.tab),
-            nav_item("Производительность", Tab::Performance, self.tab),
+            nav_item(icons::OVERVIEW, "Обзор", Tab::General, self.tab),
+            nav_item(icons::SNOW, "Снегопад", Tab::SnowPhysics, self.tab),
+            nav_item(icons::CURSOR, "Сугробы и курсор", Tab::DriftsAndInput, self.tab),
+            nav_item(icons::RAIN, "Дождь", Tab::Rain, self.tab),
+            nav_item(icons::ATMOSPHERE, "Атмосфера", Tab::Atmosphere, self.tab),
+            nav_item(icons::PERFORMANCE, "Производительность", Tab::Performance, self.tab),
         ]
         .spacing(2);
 
-        let controls = column![
-            full_width_btn(
+        let controls = row![
+            compact_btn(
+                if self.status.paused { icons::PLAY } else { icons::PAUSE },
                 if self.status.paused { "Продолжить" } else { "Пауза" },
-                Kind::Secondary,
                 online.then_some(Message::TogglePaused),
             ),
-            full_width_btn(
-                "Порыв ветра",
-                Kind::Ghost,
-                online.then_some(Message::BlowAway),
-            ),
+            compact_btn(icons::WIND, "Порыв ветра", online.then_some(Message::BlowAway)),
         ]
         .spacing(6);
-
-        let mut save_row = row![full_width_btn(
-            "Сохранить",
-            Kind::Primary,
-            self.dirty_unsaved.then_some(Message::SaveConfig),
-        )]
-        .spacing(6);
-        if self.dirty_unsaved {
-            save_row = save_row.push(btn(
-                "Отменить",
-                Kind::Secondary,
-                Some(Message::DiscardChanges),
-            ));
-        }
-
-        let save = column![
-            text(&self.status_banner).size(12).color(if self.dirty_unsaved {
-                STATUS_WARN
-            } else {
-                TEXT_MUTED
-            }),
-            save_row,
-        ]
-        .spacing(8);
 
         container(
-            column![
-                header,
-                nav,
-                space::vertical(),
-                controls,
-                divider(),
-                save,
-            ]
-            .spacing(20)
-            .padding(16),
+            column![status, nav, space::vertical(), controls]
+                .spacing(16)
+                .padding(10),
         )
-        .width(Length::Fixed(220.0))
+        .width(Length::Fixed(SIDEBAR_WIDTH))
         .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(BG_SIDEBAR)),
-            text_color: Some(TEXT_PRIMARY),
-            ..Default::default()
-        })
+        .style(fill_style(BG_SIDEBAR, BORDER_SUBTLE, 12.0))
         .into()
     }
 
     fn view_general(&self) -> Element<'_, Message> {
         let scene = &self.config.scene;
-        let mode = segmented(vec![
-            (
-                "Снег",
-                !scene.mix_enabled && scene.primary == SceneMode::Snow,
-                Message::SceneSelected(SceneMode::Snow),
-            ),
-            (
-                "Дождь",
-                !scene.mix_enabled && scene.primary == SceneMode::Rain,
-                Message::SceneSelected(SceneMode::Rain),
-            ),
-            ("Снег и дождь", scene.mix_enabled, Message::MixToggled(true)),
-        ]);
+        let mode = segmented(
+            vec![
+                (
+                    "Снег",
+                    !scene.mix_enabled && scene.primary == SceneMode::Snow,
+                    Message::SceneSelected(SceneMode::Snow),
+                ),
+                (
+                    "Дождь",
+                    !scene.mix_enabled && scene.primary == SceneMode::Rain,
+                    Message::SceneSelected(SceneMode::Rain),
+                ),
+                ("Снег и дождь", scene.mix_enabled, Message::MixToggled(true)),
+            ],
+            true,
+        );
 
         let table = PresetTable::builtin();
+        let modified = self.preset_modified();
         let last = PresetKind::BUILTINS.len() - 1;
         let mut presets = column![];
         for (i, &preset) in PresetKind::BUILTINS.iter().enumerate() {
             if i > 0 {
                 presets = presets.push(divider());
             }
-            presets = presets.push(self.preset_row(preset, table, i == 0, i == last));
+            presets =
+                presets.push(self.preset_row(preset, table, i == 0, i == last, modified));
         }
-        let mut quality = column![container(presets).style(group_style).width(Length::Fill)]
+        let mut quality = column![container(presets).style(card_style).width(Length::Fill)]
             .spacing(8);
         if self.config.active_preset == PresetKind::Custom {
             quality = quality.push(hint(
@@ -1161,7 +1242,8 @@ impl SettingsApp {
         let status_rows: Vec<Element<'_, Message>> = if !self.daemon_connected {
             vec![label_block(
                 "Демон не запущен",
-                "Настройки сохранятся в config.toml и применятся при следующем запуске.",
+                "Сохранённые настройки применятся при следующем запуске.",
+                true,
             )]
         } else {
             let mut rows = vec![value_row(
@@ -1198,7 +1280,7 @@ impl SettingsApp {
             titled("Качество графики", quality),
             group("Состояние", status_rows),
         ]
-        .spacing(28)
+        .spacing(24)
         .into()
     }
 
@@ -1208,36 +1290,51 @@ impl SettingsApp {
         table: &'a PresetTable,
         first: bool,
         last: bool,
+        modified: bool,
     ) -> Element<'a, Message> {
         let active = self.config.active_preset == preset;
         let q = table.get(preset);
         let about = match preset {
-            PresetKind::Pentium => "Слабые компьютеры, 30 FPS",
+            PresetKind::Pentium => "Слабые компьютеры",
             PresetKind::Low => "Ноутбуки и встроенная графика",
             PresetKind::Mid => "Баланс: иней и сосульки",
             PresetKind::High => "Мощные компьютеры, вьюга и оттенок",
             PresetKind::SuperMegaUltra => "Максимальное качество",
             PresetKind::Custom => "Свои настройки",
         };
+        let fps = if q.target_max_fps == 0 {
+            "без лимита FPS".to_string()
+        } else {
+            format!("{} FPS", q.target_max_fps)
+        };
         let specs = format!(
-            "{} частиц · сетка {} px",
-            format_thousands(q.max_particles_per_monitor),
-            q.grid_cell_size_px
+            "{} частиц · {fps}",
+            format_thousands(q.max_particles_per_monitor)
         );
+
+        let mut name = row![
+            text(preset.label())
+                .size(14)
+                .font(if active { SEMIBOLD } else { Font::DEFAULT })
+                .color(TEXT_PRIMARY),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if active && modified {
+            name = name.push(
+                container(text("Изменён").size(11).color(TEXT_SECONDARY))
+                    .padding([1, 6])
+                    .style(fill_style(BG_CONTROL, BORDER_SUBTLE, 5.0)),
+            );
+        }
 
         button(
             row![
                 radio_mark(active),
-                column![
-                    text(preset.label())
-                        .size(14)
-                        .font(if active { SEMIBOLD } else { Font::DEFAULT })
-                        .color(TEXT_PRIMARY),
-                    text(about).size(12).color(TEXT_MUTED),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
-                text(specs).size(12).color(TEXT_MUTED),
+                column![name, text(about).size(12).color(TEXT_SECONDARY)]
+                    .spacing(2)
+                    .width(Length::Fill),
+                text(specs).size(12).color(TEXT_SECONDARY),
             ]
             .spacing(12)
             .align_y(Alignment::Center),
@@ -1249,280 +1346,332 @@ impl SettingsApp {
         .into()
     }
 
+    /// Banner shown on tabs whose effect is not part of the current scene.
+    fn scene_off_banner(&self, snow: bool) -> Element<'_, Message> {
+        let (title, enable, together) = if snow {
+            (
+                "Снег выключен",
+                Message::SceneSelected(SceneMode::Snow),
+                "Вместе с дождём",
+            )
+        } else {
+            (
+                "Дождь выключен",
+                Message::SceneSelected(SceneMode::Rain),
+                "Вместе со снегом",
+            )
+        };
+        container(
+            row![
+                label_block(title, "Настройки ниже применятся, когда вы его включите.", true),
+                btn("Включить", Kind::Primary, Some(enable)),
+                btn(together, Kind::Secondary, Some(Message::MixToggled(true))),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([12, 16])
+        .style(card_style)
+        .width(Length::Fill)
+        .into()
+    }
+
     fn view_snow_physics(&self) -> Element<'_, Message> {
         let s = &self.config.snow;
+        let on = self.config.scene.has_snow();
         let max = self.config.quality.max_particles_per_monitor as f32;
         let approx_particles = (max * s.intensity).round().clamp(0.0, max) as u32;
         let deg = s.wind_direction_deg;
         let near = |target: f32| {
             let d = (deg - target).rem_euclid(360.0);
-            d.min(360.0 - d) < 12.0
+            d.min(360.0 - d) < 22.5
         };
 
-        column![
-            group(
-                "Снегопад",
-                vec![
-                    slider_row(
-                        "Интенсивность",
-                        format!(
-                            "{:.2}× · ~{} частиц",
-                            s.intensity,
-                            format_thousands(approx_particles)
-                        ),
-                        0.0..=2.0,
-                        s.intensity,
-                        0.02,
-                        Message::IntensityChanged,
-                    ),
-                    slider_row(
-                        "Размер снежинок",
-                        format!("{:.1} px", s.flake_size_px),
-                        1.5..=18.0,
-                        s.flake_size_px,
-                        0.2,
-                        Message::FlakeSizeChanged,
-                    ),
-                    slider_row(
-                        "Непрозрачность",
-                        format!("{:.0}%", s.opacity * 100.0),
-                        0.0..=1.0,
-                        s.opacity,
-                        0.02,
-                        Message::OpacityChanged,
-                    ),
-                    column![
-                        slider_row(
-                            "Форма снежинок",
-                            format!("{:.0}%", s.style_mix * 100.0),
-                            0.0..=1.0,
-                            s.style_mix,
-                            0.02,
-                            Message::StyleMixChanged,
-                        ),
-                        scale_hints("Мягкие пятна", "Кристаллы"),
-                    ]
-                    .spacing(6)
-                    .into(),
-                ],
-            ),
-            group(
-                "Ветер",
-                vec![
-                    slider_row(
-                        "Сила",
-                        format!("{:.0} px/с", s.wind_strength),
-                        -150.0..=150.0,
-                        s.wind_strength,
+        let mut page = column![].spacing(24);
+        if !on {
+            page = page.push(self.scene_off_banner(true));
+        }
+        page.push(group(
+            "Снежинки",
+            vec![
+                slider_row(
+                    "Интенсивность",
+                    format!("≈{} частиц", format_thousands(approx_particles)),
+                    format!("{:.2}×", s.intensity),
+                    0.0..=2.0,
+                    s.intensity,
+                    0.02,
+                    Message::IntensityChanged,
+                    on,
+                ),
+                slider_row(
+                    "Размер",
+                    "",
+                    format!("{:.1} px", s.flake_size_px),
+                    1.5..=18.0,
+                    s.flake_size_px,
+                    0.2,
+                    Message::FlakeSizeChanged,
+                    on,
+                ),
+                slider_row(
+                    "Непрозрачность",
+                    "",
+                    percent(s.opacity),
+                    0.0..=1.0,
+                    s.opacity,
+                    0.02,
+                    Message::OpacityChanged,
+                    on,
+                ),
+                wide_slider(
+                    "Форма",
+                    percent(s.style_mix),
+                    slider_widget(0.0..=1.0, s.style_mix, 0.02, Message::StyleMixChanged, on)
+                        .width(Length::Fill),
+                    scale_hints("Мягкие пятна", "Кристаллы"),
+                    on,
+                ),
+            ],
+        ))
+        .push(group(
+            "Ветер",
+            vec![
+                slider_row(
+                    "Сила",
+                    "",
+                    format!("{:.0} px/с", s.wind_strength),
+                    -150.0..=150.0,
+                    s.wind_strength,
+                    1.0,
+                    Message::WindStrengthChanged,
+                    on,
+                ),
+                slider_row(
+                    "Порывистость",
+                    "",
+                    percent(s.gustiness),
+                    0.0..=2.0,
+                    s.gustiness,
+                    0.05,
+                    Message::GustinessChanged,
+                    on,
+                ),
+                wide_slider(
+                    "Направление",
+                    format!("{deg:.0}° · {}", wind_compass(deg)),
+                    slider_widget(
+                        0.0..=180.0,
+                        wind_slider_pos(deg),
                         1.0,
-                        Message::WindStrengthChanged,
-                    ),
-                    slider_row(
-                        "Порывистость",
-                        format!("{:.2}", s.gustiness),
-                        0.0..=2.0,
-                        s.gustiness,
-                        0.05,
-                        Message::GustinessChanged,
-                    ),
-                    column![
-                        slider_row(
-                            "Направление",
-                            format!("{deg:.0}° · {}", wind_compass(deg)),
-                            0.0..=360.0,
-                            deg,
-                            1.0,
-                            Message::WindDirectionChanged,
-                        ),
-                        segmented(vec![
+                        |p| Message::WindDirectionChanged(180.0 - p),
+                        on,
+                    )
+                    .width(Length::Fill),
+                    segmented(
+                        vec![
                             ("Влево", near(180.0), Message::WindDirectionChanged(180.0)),
                             ("Влево-вниз", near(135.0), Message::WindDirectionChanged(135.0)),
                             ("Вниз", near(90.0), Message::WindDirectionChanged(90.0)),
                             ("Вправо-вниз", near(45.0), Message::WindDirectionChanged(45.0)),
                             ("Вправо", near(0.0), Message::WindDirectionChanged(0.0)),
-                        ]),
-                    ]
-                    .spacing(12)
-                    .into(),
-                ],
-            ),
-        ]
-        .spacing(28)
+                        ],
+                        on,
+                    ),
+                    on,
+                ),
+            ],
+        ))
         .into()
     }
 
     fn view_drifts_and_input(&self) -> Element<'_, Message> {
         let s = &self.config.snow;
+        let on = self.config.scene.has_snow();
 
-        let mut look = vec![toggle_row(
-            "Скруглённые углы окон",
-            "Снег повторяет форму углов.",
-            s.rounded_corners,
-            Message::RoundedCornersToggled,
-        )];
-        if s.rounded_corners {
-            look.push(slider_row(
-                "Радиус скругления",
-                format!("{:.0} px", s.corner_radius_px),
-                0.0..=18.0,
-                s.corner_radius_px,
-                1.0,
-                Message::CornerRadiusChanged,
-            ));
+        let mut page = column![].spacing(24);
+        if !on {
+            page = page.push(self.scene_off_banner(true));
         }
-        look.push(toggle_row(
-            "Блеск на сугробах",
-            "Редкие искры на гребнях.",
-            s.drift_sparkles,
-            Message::DriftSparklesToggled,
-        ));
-        look.push(toggle_row(
-            "Тени в цвет обоев",
-            "Тени сугробов берут оттенок обоев.",
-            s.wallpaper_shadow_tint,
-            Message::WallpaperShadowTintToggled,
-        ));
-
-        column![
-            group(
-                "Сугробы",
-                vec![
-                    slider_row(
-                        "Скорость накопления",
-                        format!("{:.2}×", s.accumulation_rate),
-                        0.0..=2.5,
-                        s.accumulation_rate,
-                        0.05,
-                        Message::AccumulationChanged,
-                    ),
-                    slider_row(
-                        "Максимальная высота",
-                        format!("{:.0} px", s.max_drift_height_px),
-                        0.0..=80.0,
-                        s.max_drift_height_px,
-                        1.0,
-                        Message::MaxDriftChanged,
-                    ),
-                    slider_row(
-                        "Осыпание с краёв",
-                        format!("{:.2}", s.avalanche_rate),
-                        0.0..=2.0,
-                        s.avalanche_rate,
-                        0.05,
-                        Message::AvalancheChanged,
-                    ),
-                    slider_row(
-                        "Таяние",
-                        format!("{:.2}", s.melt_rate),
-                        0.0..=1.5,
-                        s.melt_rate,
-                        0.02,
-                        Message::MeltRateChanged,
-                    ),
-                ],
-            ),
-            group(
-                "Курсор и окна",
-                vec![
-                    slider_row(
-                        "Радиус действия курсора",
-                        format!("{:.0} px", s.cursor_radius_px),
-                        0.0..=250.0,
-                        s.cursor_radius_px,
-                        5.0,
-                        Message::CursorRadiusChanged,
-                    ),
-                    slider_row(
-                        "Сила курсора",
-                        format!("{:.2}×", s.cursor_force),
-                        0.0..=3.0,
-                        s.cursor_force,
-                        0.05,
-                        Message::CursorForceChanged,
-                    ),
-                    slider_row(
-                        "Стряхивание при перемещении окна",
-                        format!("{:.2}×", s.window_shake_sensitivity),
-                        0.0..=3.0,
-                        s.window_shake_sensitivity,
-                        0.05,
-                        Message::ShakeSensitivityChanged,
-                    ),
-                ],
-            ),
-            group("Вид", look),
-        ]
-        .spacing(28)
+        page.push(group(
+            "Накопление",
+            vec![
+                slider_row(
+                    "Скорость накопления",
+                    "",
+                    format!("{:.2}×", s.accumulation_rate),
+                    0.0..=2.5,
+                    s.accumulation_rate,
+                    0.05,
+                    Message::AccumulationChanged,
+                    on,
+                ),
+                slider_row(
+                    "Максимальная высота",
+                    "",
+                    format!("{:.0} px", s.max_drift_height_px),
+                    0.0..=80.0,
+                    s.max_drift_height_px,
+                    1.0,
+                    Message::MaxDriftChanged,
+                    on,
+                ),
+                slider_row(
+                    "Осыпание с краёв",
+                    "",
+                    percent(s.avalanche_rate),
+                    0.0..=2.0,
+                    s.avalanche_rate,
+                    0.05,
+                    Message::AvalancheChanged,
+                    on,
+                ),
+                slider_row(
+                    "Таяние",
+                    "",
+                    percent(s.melt_rate),
+                    0.0..=1.5,
+                    s.melt_rate,
+                    0.02,
+                    Message::MeltRateChanged,
+                    on,
+                ),
+            ],
+        ))
+        .push(group(
+            "Курсор и окна",
+            vec![
+                slider_row(
+                    "Радиус курсора",
+                    "",
+                    format!("{:.0} px", s.cursor_radius_px),
+                    0.0..=250.0,
+                    s.cursor_radius_px,
+                    5.0,
+                    Message::CursorRadiusChanged,
+                    on,
+                ),
+                slider_row(
+                    "Сила курсора",
+                    "",
+                    format!("{:.2}×", s.cursor_force),
+                    0.0..=3.0,
+                    s.cursor_force,
+                    0.05,
+                    Message::CursorForceChanged,
+                    on,
+                ),
+                slider_row(
+                    "Стряхивание окном",
+                    "Сколько снега слетает при перемещении окна.",
+                    format!("{:.2}×", s.window_shake_sensitivity),
+                    0.0..=3.0,
+                    s.window_shake_sensitivity,
+                    0.05,
+                    Message::ShakeSensitivityChanged,
+                    on,
+                ),
+            ],
+        ))
+        .push(group(
+            "Вид",
+            vec![
+                toggle_row(
+                    "Скруглённые углы окон",
+                    "Снег повторяет форму углов.",
+                    s.rounded_corners,
+                    Message::RoundedCornersToggled,
+                    on,
+                ),
+                slider_row(
+                    "Радиус скругления",
+                    "",
+                    format!("{:.0} px", s.corner_radius_px),
+                    0.0..=18.0,
+                    s.corner_radius_px,
+                    1.0,
+                    Message::CornerRadiusChanged,
+                    on && s.rounded_corners,
+                ),
+                toggle_row(
+                    "Блеск на сугробах",
+                    "Редкие искры на гребнях.",
+                    s.drift_sparkles,
+                    Message::DriftSparklesToggled,
+                    on,
+                ),
+                toggle_row(
+                    "Тени в цвет обоев",
+                    "Тени сугробов берут оттенок обоев.",
+                    s.wallpaper_shadow_tint,
+                    Message::WallpaperShadowTintToggled,
+                    on,
+                ),
+            ],
+        ))
         .into()
     }
 
     fn view_rain(&self) -> Element<'_, Message> {
         let r = &self.config.rain;
-        let mut page = column![].spacing(28);
+        let on = self.config.scene.has_rain();
 
-        if !self.config.scene.has_rain() {
-            page = page.push(
-                container(
-                    row![
-                        label_block("Дождь выключен", "Включите его, чтобы видеть изменения."),
-                        btn(
-                            "Включить",
-                            Kind::Primary,
-                            Some(Message::SceneSelected(SceneMode::Rain)),
-                        ),
-                        btn("Вместе со снегом", Kind::Secondary, Some(Message::MixToggled(true))),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .padding([12, 16])
-                .style(group_style)
-                .width(Length::Fill),
-            );
+        let mut page = column![].spacing(24);
+        if !on {
+            page = page.push(self.scene_off_banner(false));
         }
-
         page.push(group(
-            "Дождь",
+            "Струи",
             vec![
                 slider_row(
                     "Интенсивность",
+                    "",
                     format!("{:.2}×", r.intensity),
                     0.0..=2.5,
                     r.intensity,
                     0.05,
                     Message::RainIntensityChanged,
+                    on,
                 ),
                 slider_row(
                     "Размер капель",
+                    "",
                     format!("{:.2}×", r.drop_size),
                     0.5..=2.2,
                     r.drop_size,
                     0.05,
                     Message::RainDropSizeChanged,
+                    on,
                 ),
                 slider_row(
                     "Непрозрачность",
-                    format!("{:.0}%", r.opacity * 100.0),
+                    "",
+                    percent(r.opacity),
                     0.0..=1.0,
                     r.opacity,
                     0.02,
                     Message::RainOpacityChanged,
+                    on,
                 ),
                 slider_row(
                     "Снос ветром",
+                    "",
                     format!("{:.1}×", r.wind_sensitivity),
                     0.0..=5.0,
                     r.wind_sensitivity,
                     0.1,
                     Message::RainWindSensitivityChanged,
+                    on,
                 ),
                 slider_row(
                     "Дымка",
-                    format!("{:.0}%", r.mist_intensity * 100.0),
+                    "Влажная пелена от ливня.",
+                    percent(r.mist_intensity),
                     0.0..=1.0,
                     r.mist_intensity,
                     0.02,
                     Message::RainMistChanged,
+                    on,
                 ),
             ],
         ))
@@ -1530,22 +1679,25 @@ impl SettingsApp {
             "Капли на окнах",
             vec![
                 toggle_row(
-                    "Капли на окнах",
-                    "Стекают по окнам и сливаются друг с другом.",
+                    "Стекающие капли",
+                    "Капли бегут по окнам и сливаются друг с другом.",
                     r.glass_drops_enabled,
                     Message::RainGlassDropsToggled,
+                    on,
                 ),
                 toggle_row(
                     "Брызги",
                     "Капли отскакивают от краёв окон и низа экрана.",
                     r.splashes_enabled,
                     Message::RainSplashesToggled,
+                    on,
                 ),
                 toggle_row(
                     "Курсор стирает капли",
                     "Быстрое движение мыши сметает капли.",
                     r.cursor_wiper_enabled,
                     Message::RainCursorWiperToggled,
+                    on,
                 ),
             ],
         ))
@@ -1555,64 +1707,75 @@ impl SettingsApp {
     fn view_atmosphere(&self) -> Element<'_, Message> {
         let a = &self.config.atmosphere;
 
-        let mut icicles = vec![toggle_row(
-            "Сосульки на окнах",
-            "Ломаются при резком движении окна.",
-            a.icicles_enabled,
-            Message::IciclesToggled,
-        )];
-        if a.icicles_enabled {
-            icicles.push(slider_row(
-                "Максимальная длина",
-                format!("{:.0} px", a.icicle_max_length_px),
-                6.0..=110.0,
-                a.icicle_max_length_px,
-                1.0,
-                Message::IcicleLengthChanged,
-            ));
-        }
-
-        let mut frost = vec![toggle_row(
-            "Иней по краям экрана",
-            "",
-            a.frost_enabled,
-            Message::FrostToggled,
-        )];
-        if a.frost_enabled {
-            frost.push(slider_row(
-                "Плотность",
-                format!("{:.0}%", a.frost_density * 100.0),
-                0.0..=1.0,
-                a.frost_density,
-                0.02,
-                Message::FrostDensityChanged,
-            ));
-        }
-
         column![
-            group("Сосульки", icicles),
-            group("Иней", frost),
             group(
-                "Дымка и освещение",
+                "Сосульки",
+                vec![
+                    toggle_row(
+                        "Сосульки на окнах",
+                        "Ломаются при резком движении окна.",
+                        a.icicles_enabled,
+                        Message::IciclesToggled,
+                        true,
+                    ),
+                    slider_row(
+                        "Максимальная длина",
+                        "",
+                        format!("{:.0} px", a.icicle_max_length_px),
+                        6.0..=110.0,
+                        a.icicle_max_length_px,
+                        1.0,
+                        Message::IcicleLengthChanged,
+                        a.icicles_enabled,
+                    ),
+                ],
+            ),
+            group(
+                "Иней",
+                vec![
+                    toggle_row(
+                        "Иней по краям экрана",
+                        "",
+                        a.frost_enabled,
+                        Message::FrostToggled,
+                        true,
+                    ),
+                    slider_row(
+                        "Плотность",
+                        "",
+                        percent(a.frost_density),
+                        0.0..=1.0,
+                        a.frost_density,
+                        0.02,
+                        Message::FrostDensityChanged,
+                        a.frost_enabled,
+                    ),
+                ],
+            ),
+            group(
+                "Вьюга и освещение",
                 vec![
                     slider_row(
                         "Вьюга",
-                        format!("{:.0}%", a.fog_blizzard_intensity * 100.0),
+                        "Снежная мгла поверх всего экрана.",
+                        percent(a.fog_blizzard_intensity),
                         0.0..=1.0,
                         a.fog_blizzard_intensity,
                         0.02,
                         Message::FogIntensityChanged,
+                        true,
                     ),
                     toggle_row(
                         "Оттенок по времени суток",
                         "Теплее на рассвете и закате, холоднее ночью.",
                         a.time_of_day_tint,
                         Message::TimeOfDayToggled,
+                        true,
                     ),
                 ],
             ),
         ]
-        .spacing(28)
+        .spacing(24)
         .into()
     }
 
@@ -1633,118 +1796,126 @@ impl SettingsApp {
         }
 
         let frame_rate: Vec<Element<'_, Message>> = vec![
-            column![
-                label_block("Режим", pace_hint),
-                segmented(vec![
-                    (
-                        "Адаптивный",
-                        p.pace_mode == PaceMode::Adaptive,
-                        Message::PaceModeSelected(PaceMode::Adaptive),
-                    ),
-                    (
-                        "Фиксированный",
-                        p.pace_mode == PaceMode::Fixed,
-                        Message::PaceModeSelected(PaceMode::Fixed),
-                    ),
-                ]),
-            ]
-            .spacing(10)
-            .into(),
-            slider_u32_row(
-                "Ограничение FPS",
-                if p.fps_cap == 0 {
-                    "Нет".to_string()
-                } else {
-                    format!("{} FPS", p.fps_cap)
-                },
-                0..=165,
-                p.fps_cap,
-                Message::FpsCapChanged,
+            stacked(
+                label_block("Режим", pace_hint, true),
+                segmented(
+                    vec![
+                        (
+                            "Адаптивный",
+                            p.pace_mode == PaceMode::Adaptive,
+                            Message::PaceModeSelected(PaceMode::Adaptive),
+                        ),
+                        (
+                            "Фиксированный",
+                            p.pace_mode == PaceMode::Fixed,
+                            Message::PaceModeSelected(PaceMode::Fixed),
+                        ),
+                    ],
+                    true,
+                ),
+            ),
+            stacked(
+                label_block("Ограничение FPS", "", true),
+                fps_segments(p.fps_cap, Message::FpsCapChanged, ("Без лимита", 0), true, true),
             ),
         ];
 
-        let mut fullscreen: Vec<Element<'_, Message>> = vec![
-            column![
-                label_block("Когда приложение развёрнуто на весь экран", ""),
-                segmented(vec![
-                    (
-                        "Пауза",
-                        fs_choice == FullscreenChoice::Pause,
-                        Message::FullscreenModeSelected(FullscreenChoice::Pause),
-                    ),
-                    (
-                        "Снизить FPS",
-                        fs_choice == FullscreenChoice::ReduceFps,
-                        Message::FullscreenModeSelected(FullscreenChoice::ReduceFps),
-                    ),
-                    (
-                        "Ничего не делать",
-                        fs_choice == FullscreenChoice::Ignore,
-                        Message::FullscreenModeSelected(FullscreenChoice::Ignore),
-                    ),
-                ]),
-            ]
-            .spacing(10)
-            .into(),
-        ];
-        if let FullscreenAction::ReduceFps(fps) = p.fullscreen_action {
-            fullscreen.push(slider_u32_row(
+        let reduce_fps = match p.fullscreen_action {
+            FullscreenAction::ReduceFps(fps) => fps,
+            _ => 15,
+        };
+        let fullscreen: Vec<Element<'_, Message>> = vec![
+            stacked(
+                label_block("Когда приложение развёрнуто на весь экран", "", true),
+                segmented(
+                    vec![
+                        (
+                            "Пауза",
+                            fs_choice == FullscreenChoice::Pause,
+                            Message::FullscreenModeSelected(FullscreenChoice::Pause),
+                        ),
+                        (
+                            "Снизить FPS",
+                            fs_choice == FullscreenChoice::ReduceFps,
+                            Message::FullscreenModeSelected(FullscreenChoice::ReduceFps),
+                        ),
+                        (
+                            "Ничего не делать",
+                            fs_choice == FullscreenChoice::Ignore,
+                            Message::FullscreenModeSelected(FullscreenChoice::Ignore),
+                        ),
+                    ],
+                    true,
+                ),
+            ),
+            slider_row(
                 "FPS в полноэкранном режиме",
-                format!("{fps} FPS"),
-                5..=60,
-                fps,
-                Message::FullscreenReduceFpsChanged,
-            ));
-        }
-        fullscreen.push(list_editor(
-            "Исключения",
-            "Для этих приложений эффект не останавливается.",
-            "Класс окна, например mpv",
-            &self.blacklist_input,
-            Message::BlacklistInputChanged,
-            Message::AddBlacklistEntry,
-            &p.fullscreen_blacklist,
-            Message::RemoveBlacklistEntry,
-        ));
-        fullscreen.push(list_editor(
-            "Всегда ставить на паузу",
-            "Например, игры в окне без рамки, которые не считаются полноэкранными.",
-            "Класс окна, например steam_app_1234",
-            &self.whitelist_input,
-            Message::WhitelistInputChanged,
-            Message::AddWhitelistEntry,
-            &p.fullscreen_whitelist,
-            Message::RemoveWhitelistEntry,
-        ));
-        fullscreen.push(self.open_windows_picker());
+                "",
+                format!("{reduce_fps} FPS"),
+                5.0..=60.0,
+                reduce_fps as f32,
+                1.0,
+                |v| Message::FullscreenReduceFpsChanged(v.round() as u32),
+                fs_choice == FullscreenChoice::ReduceFps,
+            ),
+            list_editor(
+                "Исключения",
+                "Для этих приложений эффект не останавливается.",
+                "Класс окна, например mpv",
+                &self.blacklist_input,
+                Message::BlacklistInputChanged,
+                Message::AddBlacklistEntry,
+                &p.fullscreen_blacklist,
+                Message::RemoveBlacklistEntry,
+            ),
+            list_editor(
+                "Всегда ставить на паузу",
+                "Например, игры в окне без рамки, которые не считаются полноэкранными.",
+                "Класс окна, например steam_app_1234",
+                &self.whitelist_input,
+                Message::WhitelistInputChanged,
+                Message::AddWhitelistEntry,
+                &p.fullscreen_whitelist,
+                Message::RemoveWhitelistEntry,
+            ),
+            self.open_windows_picker(),
+        ];
 
-        let mut battery = vec![toggle_row(
-            "Экономить заряд",
-            "На батарее переключаться на более лёгкий профиль.",
-            p.battery_saver_enabled,
-            Message::BatterySaverToggled,
-        )];
-        if p.battery_saver_enabled {
-            let presets: Vec<PresetChoice> =
-                PresetKind::BUILTINS.iter().copied().map(PresetChoice).collect();
-            battery.push(control_row(
+        let saver = p.battery_saver_enabled;
+        let presets: Vec<PresetChoice> =
+            PresetKind::BUILTINS.iter().copied().map(PresetChoice).collect();
+        let battery: Vec<Element<'_, Message>> = vec![
+            toggle_row(
+                "Экономить заряд",
+                "На батарее переключаться на более лёгкий профиль.",
+                saver,
+                Message::BatterySaverToggled,
+                true,
+            ),
+            control_row(
                 "Профиль на батарее",
                 "",
-                pick_list(presets, Some(PresetChoice(p.battery_preset)), |c| {
-                    Message::BatteryPresetSelected(c.0)
+                pick_list(presets, Some(PresetChoice(p.battery_preset)), move |c| {
+                    if saver {
+                        Message::BatteryPresetSelected(c.0)
+                    } else {
+                        Message::Noop
+                    }
                 })
-                .style(styled_pick_list)
+                .style(pick_list_style(saver))
                 .menu_style(styled_menu)
                 .text_size(13)
                 .padding([6, 12]),
-            ));
-            battery.push(toggle_row(
+                saver,
+            ),
+            toggle_row(
                 "Уведомлять о переключении",
                 "",
                 p.battery_notify,
                 Message::BatteryNotifyToggled,
-            ));
-        }
+                saver,
+            ),
+        ];
 
         column![
             group("Частота кадров", frame_rate),
@@ -1757,26 +1928,32 @@ impl SettingsApp {
                         "Работает в KWin и Windows.",
                         p.show_in_screenshots,
                         Message::ShowInScreenshotsToggled,
+                        true,
                     ),
                     toggle_row(
                         "Пауза при блокировке экрана",
                         "",
                         p.pause_on_screen_lock,
                         Message::PauseOnScreenLockToggled,
+                        true,
                     ),
                 ],
             ),
             group("Батарея", battery),
             group("Мониторы", self.monitor_rows()),
         ]
-        .spacing(28)
+        .spacing(24)
         .into()
     }
 
     fn open_windows_picker(&self) -> Element<'_, Message> {
         let mut col = column![
             row![
-                label_block("Открытые окна", "Добавьте приложение в один из списков выше."),
+                label_block(
+                    "Открытые окна",
+                    "Добавьте приложение в один из списков выше.",
+                    true,
+                ),
                 btn(
                     "Обновить",
                     Kind::Secondary,
@@ -1848,29 +2025,107 @@ impl SettingsApp {
 
             let toggle_name = name.clone();
             let fps_name = name.clone();
-            let mut col = column![toggle_row(
-                name,
-                about,
-                enabled,
-                move |v| Message::MonitorToggled(toggle_name.clone(), v),
-            )]
-            .spacing(12);
-            if enabled {
-                col = col.push(slider_u32_row(
-                    "Ограничение FPS",
-                    if fps_override == 0 {
-                        "Как в общих настройках".to_string()
-                    } else {
-                        format!("{fps_override} FPS")
-                    },
-                    0..=165,
+            rows.push(stacked(
+                toggle_row(
+                    name,
+                    about,
+                    enabled,
+                    move |v| Message::MonitorToggled(toggle_name.clone(), v),
+                    true,
+                ),
+                fps_segments(
                     fps_override,
                     move |v| Message::MonitorFpsCapChanged(fps_name.clone(), v),
-                ));
-            }
-            rows.push(col.into());
+                    ("Как везде", 0),
+                    false,
+                    enabled,
+                ),
+            ));
         }
         rows
+    }
+}
+
+/// Copies one tab's parameters from `from` into `to` (used by "Сбросить раздел").
+fn copy_section(tab: Tab, from: &Config, to: &mut Config) {
+    let (f, t) = (&from.snow, &mut to.snow);
+    match tab {
+        Tab::SnowPhysics => {
+            t.intensity = f.intensity;
+            t.flake_size_px = f.flake_size_px;
+            t.style_mix = f.style_mix;
+            t.opacity = f.opacity;
+            t.wind_strength = f.wind_strength;
+            t.wind_direction_deg = f.wind_direction_deg;
+            t.gustiness = f.gustiness;
+        }
+        Tab::DriftsAndInput => {
+            t.accumulation_rate = f.accumulation_rate;
+            t.max_drift_height_px = f.max_drift_height_px;
+            t.avalanche_rate = f.avalanche_rate;
+            t.melt_rate = f.melt_rate;
+            t.cursor_radius_px = f.cursor_radius_px;
+            t.cursor_force = f.cursor_force;
+            t.window_shake_sensitivity = f.window_shake_sensitivity;
+            t.rounded_corners = f.rounded_corners;
+            t.corner_radius_px = f.corner_radius_px;
+            t.drift_sparkles = f.drift_sparkles;
+            t.wallpaper_shadow_tint = f.wallpaper_shadow_tint;
+        }
+        Tab::Rain => to.rain = from.rain.clone(),
+        Tab::Atmosphere => {
+            to.atmosphere = from.atmosphere.clone();
+            to.quality = from.quality.clone();
+        }
+        Tab::General | Tab::Performance => {}
+    }
+}
+
+/// Slider position for a wind angle: left end = blowing left (180°), centre = down (90°),
+/// right end = blowing right (0°). Upward angles clamp to the nearest side.
+fn wind_slider_pos(deg: f32) -> f32 {
+    let d = deg.rem_euclid(360.0);
+    if d <= 180.0 {
+        180.0 - d
+    } else if d < 270.0 {
+        0.0
+    } else {
+        180.0
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn apply_dark_frame(window: &dyn window::Window) {
+    use iced::window::raw_window_handle::RawWindowHandle;
+
+    #[link(name = "dwmapi", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(hwnd: isize, attr: u32, value: *const u32, size: u32) -> i32;
+    }
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    // COLORREF is 0x00BBGGRR.
+    let colorref = |c: Color| {
+        let [r, g, b, _] = c.into_rgba8();
+        u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)
+    };
+
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = win32.hwnd.get();
+    for (attr, value) in [
+        (DWMWA_USE_IMMERSIVE_DARK_MODE, 1),
+        (DWMWA_CAPTION_COLOR, colorref(BG_WINDOW)),
+        (DWMWA_BORDER_COLOR, colorref(BORDER_SUBTLE)),
+    ] {
+        // Older Windows 10 builds reject 34/35; the HRESULT is ignored on purpose.
+        // SAFETY: `hwnd` is the live window handed to us by iced; `value` outlives the call.
+        let _ = unsafe { DwmSetWindowAttribute(hwnd, attr, &value, 4) };
     }
 }
 
@@ -1884,6 +2139,10 @@ fn format_thousands(n: u32) -> String {
         out.push(ch);
     }
     out.chars().rev().collect()
+}
+
+fn percent(v: f32) -> String {
+    format!("{:.0}%", v * 100.0)
 }
 
 fn wind_compass(deg: f32) -> &'static str {
@@ -1909,20 +2168,50 @@ fn wind_compass(deg: f32) -> &'static str {
 
 // ---------- Building blocks ----------
 
-fn nav_item<'a>(label: &'a str, tab: Tab, current: Tab) -> Element<'a, Message> {
-    button(text(label).size(14))
-        .on_press(Message::SelectTab(tab))
-        .padding([8, 12])
-        .width(Length::Fill)
-        .style(nav_button_style(tab == current))
+fn card_style(theme: &Theme) -> container::Style {
+    fill_style(BG_CARD, BORDER_SUBTLE, CARD_RADIUS)(theme)
+}
+
+fn status_dot<'a>(color: Color) -> Element<'a, Message> {
+    container(space::horizontal().width(8).height(8))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color)),
+            border: Border {
+                radius: 999.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
         .into()
+}
+
+fn nav_item<'a>(
+    glyph: &'static [u8],
+    label: &'a str,
+    tab: Tab,
+    current: Tab,
+) -> Element<'a, Message> {
+    let active = tab == current;
+    button(
+        row![
+            icon(glyph, if active { ACCENT_BRIGHT } else { TEXT_SECONDARY }),
+            text(label).size(14),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .on_press(Message::SelectTab(tab))
+    .padding([8, 10])
+    .width(Length::Fill)
+    .style(nav_button_style(active))
+    .into()
 }
 
 /// Drawn radio indicator; text glyphs (●/○) render at uneven widths across fonts.
 fn radio_mark<'a>(active: bool) -> Element<'a, Message> {
     let dot = container(space::horizontal().width(6).height(6)).style(move |_| {
         container::Style {
-            background: active.then_some(Background::Color(ON_ACCENT)),
+            background: active.then_some(Background::Color(ACCENT_BRIGHT)),
             border: Border {
                 radius: 999.0.into(),
                 ..Default::default()
@@ -1933,10 +2222,9 @@ fn radio_mark<'a>(active: bool) -> Element<'a, Message> {
     container(dot)
         .center(16)
         .style(move |_| container::Style {
-            background: active.then_some(Background::Color(ACCENT)),
             border: Border {
-                color: if active { ACCENT } else { BORDER_STRONG },
-                width: 1.5,
+                color: if active { ACCENT_BRIGHT } else { BORDER_STRONG },
+                width: if active { 2.0 } else { 1.5 },
                 radius: 999.0.into(),
             },
             ..Default::default()
@@ -1951,13 +2239,42 @@ fn btn<'a>(label: &'a str, kind: Kind, msg: Option<Message>) -> button::Button<'
         .style(action_button_style(kind))
 }
 
-fn full_width_btn<'a>(label: &'a str, kind: Kind, msg: Option<Message>) -> Element<'a, Message> {
-    button(text(label).size(13).width(Length::Fill).center())
-        .on_press_maybe(msg)
-        .padding([8, 12])
-        .width(Length::Fill)
-        .style(action_button_style(kind))
-        .into()
+fn icon_btn<'a>(
+    glyph: &'static [u8],
+    label: &'a str,
+    kind: Kind,
+    msg: Option<Message>,
+) -> Element<'a, Message> {
+    let color = if msg.is_some() { TEXT_SECONDARY } else { TEXT_MUTED };
+    button(
+        row![icon(glyph, color), text(label).size(13)]
+            .spacing(6)
+            .align_y(Alignment::Center),
+    )
+    .on_press_maybe(msg)
+    .padding([6, 10])
+    .style(action_button_style(kind))
+    .into()
+}
+
+fn compact_btn<'a>(glyph: &'static [u8], label: &'a str, msg: Option<Message>) -> Element<'a, Message> {
+    let color = if msg.is_some() { TEXT_SECONDARY } else { TEXT_MUTED };
+    button(
+        container(
+            row![
+                icon(glyph, color),
+                text(label).size(12).wrapping(iced::widget::text::Wrapping::None),
+            ]
+            .spacing(4)
+                .align_y(Alignment::Center),
+        )
+        .center_x(Length::Fill),
+    )
+    .on_press_maybe(msg)
+    .padding([7, 2])
+    .width(Length::Fill)
+    .style(action_button_style(Kind::Secondary))
+    .into()
 }
 
 fn small_btn<'a>(label: &'a str, msg: Message) -> Element<'a, Message> {
@@ -1968,22 +2285,49 @@ fn small_btn<'a>(label: &'a str, msg: Message) -> Element<'a, Message> {
         .into()
 }
 
-fn segmented<'a>(items: Vec<(&'a str, bool, Message)>) -> Element<'a, Message> {
-    let mut r = row![].spacing(2);
-    for (label, active, msg) in items {
+/// Segmented control with 1px dividers; disabled segments stay visible but inert.
+fn segmented<'a>(items: Vec<(&'a str, bool, Message)>, enabled: bool) -> Element<'a, Message> {
+    let mut r = row![].align_y(Alignment::Center);
+    for (i, (label, active, msg)) in items.into_iter().enumerate() {
+        if i > 0 {
+            r = r.push(
+                container(rule::vertical(1).style(rule_style(BORDER_STRONG))).height(16),
+            );
+        }
         r = r.push(
             button(text(label).size(13).width(Length::Fill).center())
-                .on_press(msg)
-                .padding([6, 10])
+                .on_press_maybe(enabled.then_some(msg))
+                .padding([6, 6])
                 .width(Length::Fill)
-                .style(segment_button_style(active)),
+                .style(segment_button_style(active, enabled)),
         );
     }
     container(r)
         .padding(3)
-        .style(rail_style)
+        .style(fill_style(BG_CONTROL, BORDER_SUBTLE, 8.0))
         .width(Length::Fill)
         .into()
+}
+
+fn fps_segments<'a>(
+    current: u32,
+    on_select: impl Fn(u32) -> Message + 'a,
+    special: (&'a str, u32),
+    special_last: bool,
+    enabled: bool,
+) -> Element<'a, Message> {
+    let mut items: Vec<(&'a str, bool, Message)> = [("30", 30), ("60", 60), ("120", 120), ("144", 144)]
+        .into_iter()
+        .map(|(label, fps)| (label, current == fps, on_select(fps)))
+        .collect();
+    let (label, value) = special;
+    let item = (label, current == value, on_select(value));
+    if special_last {
+        items.push(item);
+    } else {
+        items.insert(0, item);
+    }
+    segmented(items, enabled)
 }
 
 fn titled<'a>(title: &'a str, body: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
@@ -1995,42 +2339,59 @@ fn titled<'a>(title: &'a str, body: impl Into<Element<'a, Message>>) -> Element<
     .into()
 }
 
-/// A titled boxed list: one setting per row, rows split by hairlines.
+/// A titled card: one setting per row, rows split by hairlines.
 fn group<'a>(title: &'a str, items: Vec<Element<'a, Message>>) -> Element<'a, Message> {
     let mut list = column![];
     for (i, item) in items.into_iter().enumerate() {
         if i > 0 {
             list = list.push(divider());
         }
-        list = list.push(container(item).padding([14, 16]).width(Length::Fill));
+        list = list.push(container(item).padding([12, 16]).width(Length::Fill));
     }
-    titled(
-        title,
-        container(list).style(group_style).width(Length::Fill),
-    )
+    titled(title, container(list).style(card_style).width(Length::Fill))
 }
 
 fn hint<'a>(content: &'a str) -> Element<'a, Message> {
-    text(content).size(12).color(TEXT_MUTED).into()
+    text(content).size(12).color(TEXT_SECONDARY).into()
 }
 
-fn label_block<'a>(label: impl Into<String>, hint: impl Into<String>) -> Element<'a, Message> {
+fn label_block<'a>(
+    label: impl Into<String>,
+    hint: impl Into<String>,
+    enabled: bool,
+) -> Element<'a, Message> {
     let hint = hint.into();
-    let mut col = column![text(label.into()).size(14).color(TEXT_PRIMARY)]
-        .spacing(2)
-        .width(Length::Fill);
+    let mut col = column![
+        text(label.into())
+            .size(14)
+            .color(if enabled { TEXT_PRIMARY } else { TEXT_MUTED })
+    ]
+    .spacing(2)
+    .width(Length::Fill);
     if !hint.is_empty() {
-        col = col.push(text(hint).size(12).color(TEXT_MUTED));
+        col = col.push(
+            text(hint)
+                .size(12)
+                .color(if enabled { TEXT_SECONDARY } else { TEXT_MUTED }),
+        );
     }
     col.into()
+}
+
+fn stacked<'a>(
+    top: impl Into<Element<'a, Message>>,
+    bottom: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    column![top.into(), bottom.into()].spacing(10).into()
 }
 
 fn control_row<'a>(
     label: impl Into<String>,
     hint: impl Into<String>,
     control: impl Into<Element<'a, Message>>,
+    enabled: bool,
 ) -> Element<'a, Message> {
-    row![label_block(label, hint), control.into()]
+    row![label_block(label, hint, enabled), control.into()]
         .spacing(16)
         .align_y(Alignment::Center)
         .into()
@@ -2041,11 +2402,15 @@ fn toggle_row<'a>(
     hint: impl Into<String>,
     value: bool,
     on_toggle: impl Fn(bool) -> Message + 'a,
+    enabled: bool,
 ) -> Element<'a, Message> {
     control_row(
         label,
         hint,
-        toggler(value).on_toggle(on_toggle).style(styled_toggler),
+        toggler(value)
+            .on_toggle_maybe(enabled.then_some(on_toggle))
+            .style(styled_toggler),
+        enabled,
     )
 }
 
@@ -2061,51 +2426,82 @@ fn value_row<'a>(label: &'a str, value: String) -> Element<'a, Message> {
 
 fn scale_hints<'a>(left: &'a str, right: &'a str) -> Element<'a, Message> {
     row![
-        text(left).size(12).color(TEXT_MUTED),
+        text(left).size(12).color(TEXT_SECONDARY),
         space::horizontal(),
-        text(right).size(12).color(TEXT_MUTED),
+        text(right).size(12).color(TEXT_SECONDARY),
     ]
     .into()
 }
 
+/// Inert sliders still render (dimmed) and route changes to `Noop`.
+fn slider_widget<'a>(
+    range: std::ops::RangeInclusive<f32>,
+    value: f32,
+    step: f32,
+    on_change: impl Fn(f32) -> Message + 'a,
+    enabled: bool,
+) -> iced::widget::Slider<'a, f32, Message> {
+    slider(range, value, move |v| {
+        if enabled { on_change(v) } else { Message::Noop }
+    })
+    .step(step)
+    .style(slider_style(enabled))
+}
+
+fn value_text<'a>(value: String, enabled: bool) -> iced::widget::Text<'a> {
+    text(value)
+        .size(13)
+        .color(if enabled { TEXT_PRIMARY } else { TEXT_MUTED })
+}
+
+/// One-line slider: label (fills, wraps) · slider (fixed) · value (fixed, right-aligned).
+#[allow(clippy::too_many_arguments)]
 fn slider_row<'a>(
     label: &'a str,
+    hint: impl Into<String>,
     value_label: String,
     range: std::ops::RangeInclusive<f32>,
     value: f32,
     step: f32,
     on_change: impl Fn(f32) -> Message + 'a,
+    enabled: bool,
 ) -> Element<'a, Message> {
-    column![
+    row![
+        label_block(label, hint, enabled),
         row![
-            text(label).size(14).color(TEXT_PRIMARY).width(Length::Fill),
-            text(value_label).size(13).color(TEXT_SECONDARY),
+            slider_widget(range, value, step, on_change, enabled).width(SLIDER_WIDTH),
+            value_text(value_label, enabled)
+                .width(VALUE_WIDTH)
+                .align_x(Horizontal::Right),
         ]
-        .spacing(16)
+        .spacing(12)
         .align_y(Alignment::Center),
-        slider(range, value, on_change)
-            .step(step)
-            .style(styled_slider),
     ]
-    .spacing(10)
+    .spacing(16)
+    .align_y(Alignment::Center)
     .into()
 }
 
-fn slider_u32_row<'a>(
+/// Two-line slider for scales with end labels or preset buttons underneath.
+fn wide_slider<'a>(
     label: &'a str,
     value_label: String,
-    range: std::ops::RangeInclusive<u32>,
-    value: u32,
-    on_change: impl Fn(u32) -> Message + 'a,
+    slider: impl Into<Element<'a, Message>>,
+    below: Element<'a, Message>,
+    enabled: bool,
 ) -> Element<'a, Message> {
-    slider_row(
-        label,
-        value_label,
-        *range.start() as f32..=*range.end() as f32,
-        value as f32,
-        1.0,
-        move |v| on_change(v.round() as u32),
-    )
+    column![
+        row![
+            label_block(label, "", enabled),
+            value_text(value_label, enabled),
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center),
+        slider.into(),
+        below,
+    ]
+    .spacing(8)
+    .into()
 }
 
 /// Text field + "Добавить" + removable chips for an app-class list.
@@ -2122,7 +2518,7 @@ fn list_editor<'a>(
 ) -> Element<'a, Message> {
     let can_add = !input.trim().is_empty();
     let mut col = column![
-        label_block(label, hint_text),
+        label_block(label, hint_text, true),
         row![
             text_input(placeholder, input)
                 .on_input(on_input)
@@ -2289,8 +2685,8 @@ pub fn run_settings_ui() -> anyhow::Result<()> {
     .theme(SettingsApp::theme)
     .subscription(SettingsApp::subscription)
     .window(window::Settings {
-        size: Size::new(1080.0, 760.0),
-        min_size: Some(Size::new(820.0, 600.0)),
+        size: Size::new(960.0, 680.0),
+        min_size: Some(Size::new(820.0, 560.0)),
         icon: app_icon,
         platform_specific,
         ..Default::default()
@@ -2316,6 +2712,8 @@ mod tests {
             whitelist_input: "  steam_app_1  ".to_string(),
             open_window_classes: vec![],
             dirty_unsaved: false,
+            saved: Config::default(),
+            bar_dismissed: false,
             focus_rx: Arc::new(Mutex::new(rx)),
         };
 
@@ -2352,5 +2750,60 @@ mod tests {
                 .and_then(|o| o.fps_cap_override),
             Some(75)
         );
+    }
+
+    fn offline_app() -> SettingsApp {
+        let (_tx, rx) = mpsc::channel();
+        SettingsApp {
+            tab: Tab::SnowPhysics,
+            config: Config::default(),
+            status: RuntimeStatus::default(),
+            daemon_connected: false,
+            status_banner: String::new(),
+            blacklist_input: String::new(),
+            whitelist_input: String::new(),
+            open_window_classes: vec![],
+            dirty_unsaved: false,
+            saved: Config::default(),
+            bar_dismissed: false,
+            focus_rx: Arc::new(Mutex::new(rx)),
+        }
+    }
+
+    #[test]
+    fn unsaved_bar_tracks_difference_from_saved_config() {
+        let mut app = offline_app();
+        let _ = app.update(Message::IntensityChanged(1.5));
+        assert!(app.dirty_unsaved);
+        let _ = app.update(Message::DismissBar);
+        assert!(app.bar_dismissed);
+        // Any further edit brings the bar back; returning to the saved value hides it.
+        let _ = app.update(Message::IntensityChanged(1.0));
+        assert!(!app.bar_dismissed);
+        assert!(!app.dirty_unsaved);
+    }
+
+    #[test]
+    fn reset_section_only_touches_current_tab() {
+        let mut app = offline_app();
+        let _ = app.update(Message::IntensityChanged(1.7));
+        let _ = app.update(Message::AccumulationChanged(2.0));
+        assert!(app.section_differs(Tab::SnowPhysics));
+        assert!(app.preset_modified());
+
+        let _ = app.update(Message::ResetSection);
+        assert!((app.config.snow.intensity - 1.0).abs() < 1e-4);
+        assert!((app.config.snow.accumulation_rate - 2.0).abs() < 1e-4);
+        assert!(!app.section_differs(Tab::SnowPhysics));
+        assert!(app.section_differs(Tab::DriftsAndInput));
+    }
+
+    #[test]
+    fn wind_slider_runs_left_down_right() {
+        assert_eq!(wind_slider_pos(180.0), 0.0);
+        assert_eq!(wind_slider_pos(90.0), 90.0);
+        assert_eq!(wind_slider_pos(0.0), 180.0);
+        assert_eq!(wind_slider_pos(350.0), 180.0);
+        assert_eq!(wind_slider_pos(200.0), 0.0);
     }
 }
