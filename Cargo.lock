@@ -773,6 +773,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "de-core",
+ "de-platform",
  "iced",
  "tokio",
  "tracing",

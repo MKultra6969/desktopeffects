@@ -1,6 +1,9 @@
 //! Windows platform backend (click-through DirectComposition windows,
 //! `EnumWindows` + `DWMWA_EXTENDED_FRAME_BOUNDS`, `GetCursorPos`, `GetSystemPowerStatus`, `tray-icon`).
 
+#[cfg(target_os = "windows")]
+pub mod autostart;
+
 use de_core::types::{MonitorInfo, WindowRect};
 
 /// Computes Win32 extended window style flags for a topmost, click-through, toolwindow overlay.

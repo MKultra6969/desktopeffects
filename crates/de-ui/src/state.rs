@@ -45,6 +45,7 @@ pub enum SwitchId {
     TimeOfDay,
     ShowInScreenshots,
     PauseOnScreenLock,
+    Autostart,
     BatterySaver,
     BatteryNotify,
     Monitor(String),
@@ -128,6 +129,7 @@ pub enum Message {
     PaceModeSelected(PaceMode),
     ShowInScreenshotsToggled(bool),
     PauseOnScreenLockToggled(bool),
+    AutostartToggled(bool),
     FpsCapChanged(u32),
     FullscreenModeSelected(FullscreenChoice),
     FullscreenReduceFpsChanged(u32),
@@ -212,6 +214,8 @@ pub(crate) struct SettingsApp {
     pub(crate) config: Config,
     pub(crate) status: RuntimeStatus,
     pub(crate) daemon_connected: bool,
+    pub(crate) autostart: bool,
+    pub(crate) autostart_error: Option<String>,
     pub(crate) status_banner: String,
     pub(crate) blacklist_input: String,
     pub(crate) whitelist_input: String,
@@ -264,6 +268,11 @@ impl SettingsApp {
             config,
             status: RuntimeStatus::default(),
             daemon_connected: false,
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            autostart: de_platform::autostart::is_enabled(),
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            autostart: false,
+            autostart_error: None,
             status_banner: String::new(),
             blacklist_input: String::new(),
             whitelist_input: String::new(),
@@ -843,6 +852,20 @@ impl SettingsApp {
             Message::PauseOnScreenLockToggled(v) => {
                 self.config.performance.pause_on_screen_lock = v;
                 self.push_live_config();
+            }
+            Message::AutostartToggled(v) => {
+                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                match de_platform::autostart::set_enabled(v) {
+                    Ok(()) => {
+                        self.autostart = v;
+                        self.autostart_error = None;
+                    }
+                    Err(err) => {
+                        self.autostart_error = Some(format!("Не удалось изменить автозапуск: {err}"));
+                    }
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+                let _ = v;
             }
             Message::FpsCapChanged(v) => {
                 self.config.performance.fps_cap = v;

@@ -5,6 +5,11 @@
 pub mod linux;
 pub mod windows;
 
+#[cfg(target_os = "linux")]
+pub use linux::autostart;
+#[cfg(target_os = "windows")]
+pub use windows::autostart;
+
 use de_core::config::SceneConfig;
 use de_core::presets::PresetKind;
 use de_core::types::{

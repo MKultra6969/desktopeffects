@@ -6,7 +6,7 @@ use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Element, Font, Length};
 
 use crate::format::format_thousands;
-use crate::state::{Message, SettingsApp};
+use crate::state::{Message, SettingsApp, SwitchId};
 use crate::theme::{
     BG_CONTROL, BORDER_SUBTLE, TEXT_PRIMARY, TEXT_SECONDARY, SEMIBOLD, fill_style,
     list_button_style, card_style,
@@ -88,9 +88,29 @@ impl SettingsApp {
             rows
         };
 
+        let autostart_supported = cfg!(any(target_os = "linux", target_os = "windows"));
+        let autostart_hint = if !autostart_supported {
+            "Пока доступно только в Linux и Windows.".to_string()
+        } else {
+            self.autostart_error
+                .clone()
+                .unwrap_or_else(|| "Эффект появится сразу после входа в систему.".to_string())
+        };
+
         column![
             titled("Режим", mode),
             titled("Качество графики", quality),
+            group(
+                "Запуск",
+                vec![self.toggle_row(
+                    SwitchId::Autostart,
+                    "Запускать при входе в систему",
+                    autostart_hint,
+                    self.autostart,
+                    Message::AutostartToggled,
+                    autostart_supported,
+                )],
+            ),
             group("Состояние", status_rows),
         ]
         .spacing(24)
