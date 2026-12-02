@@ -3,6 +3,7 @@
 
 pub mod ledge;
 pub mod rain;
+pub mod snowball;
 
 use std::num::NonZeroU64;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -32,6 +33,7 @@ pub use ledge::{
     MAX_LEDGE_SLOTS, window_owner_id,
 };
 pub use rain::{GpuGlassBlob, GpuRainStreak, RainSim};
+pub use snowball::{GpuSnowballSprite, SnowballSim};
 
 const WINDOW_MASK_WGSL: &str = include_str!("../shaders/window_mask.wgsl");
 const LEDGE_SIM_WGSL: &str = include_str!("../shaders/ledge_sim.wgsl");
@@ -40,6 +42,7 @@ const ICICLES_FROST_WGSL: &str = include_str!("../shaders/icicles_frost.wgsl");
 const COMPOSITE_WGSL: &str = include_str!("../shaders/composite.wgsl");
 const RAIN_STREAKS_WGSL: &str = include_str!("../shaders/rain_streaks.wgsl");
 const RAIN_GLASS_WGSL: &str = include_str!("../shaders/rain_glass.wgsl");
+const SNOWBALL_WGSL: &str = include_str!("../shaders/snowball.wgsl");
 
 const MAX_GPU_WINDOWS: usize = 256;
 const SPAWN_RING_CAPACITY: u32 = 4096;
@@ -177,6 +180,14 @@ pub struct GlassUniforms {
     pub _pad1: u32,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct SnowballUniforms {
+    pub screen_size: [f32; 2],
+    pub sprite_count: u32,
+    pub premultiplied: u32,
+}
+
 /// Converts global `WindowRect`s into sorted monitor-local physical `GpuWindowRect`s.
 pub fn build_monitor_windows(monitor: &MonitorInfo, windows: &[WindowRect]) -> Vec<GpuWindowRect> {
     let scale = monitor.scale_factor.max(0.25);
@@ -298,6 +309,9 @@ struct SnowGpuResources {
     rain_streak_buf: Buffer,
     glass_uniform_buf: Buffer,
     glass_blob_buf: Buffer,
+    snowball_uniform_buf: Buffer,
+    snowball_sprite_buf: Buffer,
+    snowball_bg: BindGroup,
     _rain_field_tex: Texture,
     rain_field_view: TextureView,
     _rain_field_sampler: Sampler,
@@ -324,6 +338,7 @@ pub struct SnowMonitorScene {
     rain_streaks_bgl: BindGroupLayout,
     rain_field_bgl: BindGroupLayout,
     rain_glass_bgl: BindGroupLayout,
+    snowball_bgl: BindGroupLayout,
     mask_pipeline: ComputePipeline,
     ledge_sim_pipeline: ComputePipeline,
     particles_pipeline: ComputePipeline,
@@ -336,9 +351,13 @@ pub struct SnowMonitorScene {
     rain_streaks_pipeline: RenderPipeline,
     rain_field_pipeline: RenderPipeline,
     rain_glass_pipeline: RenderPipeline,
+    snowball_pipeline: RenderPipeline,
     resources: Option<SnowGpuResources>,
     ledge_tracker: LedgeTracker,
     rain_sim: RainSim,
+    snowball_sim: SnowballSim,
+    snowball_count: u32,
+    last_pickup_seq: Option<u64>,
     ping_pong: usize,
     elapsed_time: f32,
     frame_counter: u32,
@@ -388,6 +407,10 @@ impl SnowMonitorScene {
         let rain_glass_mod = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("rain-glass-wgsl"),
             source: ShaderSource::Wgsl(RAIN_GLASS_WGSL.into()),
+        });
+        let snowball_mod = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("snowball-wgsl"),
+            source: ShaderSource::Wgsl(SNOWBALL_WGSL.into()),
         });
 
         let mask_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -509,6 +532,17 @@ impl SnowMonitorScene {
                 },
             ],
         });
+        let snowball_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("snowball-bgl"),
+            entries: &[
+                uniform_entry(
+                    0,
+                    ShaderStages::VERTEX_FRAGMENT,
+                    std::mem::size_of::<SnowballUniforms>(),
+                ),
+                storage_entry(1, ShaderStages::VERTEX, true),
+            ],
+        });
 
         let mask_pipeline =
             create_compute_pipeline(device, "snow-mask-pipeline", &mask_bgl, &mask_mod, "main");
@@ -626,6 +660,16 @@ impl SnowMonitorScene {
             surface_format,
             BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
+        let snowball_pipeline = create_render_pipeline(
+            device,
+            "snowball-pipeline",
+            &snowball_bgl,
+            &snowball_mod,
+            "vs_snowball",
+            "fs_snowball",
+            surface_format,
+            BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        );
 
         Self {
             mask_bgl,
@@ -637,6 +681,7 @@ impl SnowMonitorScene {
             rain_streaks_bgl,
             rain_field_bgl,
             rain_glass_bgl,
+            snowball_bgl,
             mask_pipeline,
             ledge_sim_pipeline,
             particles_pipeline,
@@ -649,9 +694,13 @@ impl SnowMonitorScene {
             rain_streaks_pipeline,
             rain_field_pipeline,
             rain_glass_pipeline,
+            snowball_pipeline,
             resources: None,
             ledge_tracker: LedgeTracker::new(),
             rain_sim: RainSim::new(0x51A7_900Du32),
+            snowball_sim: SnowballSim::new(),
+            snowball_count: 0,
+            last_pickup_seq: None,
             ping_pong: 0,
             elapsed_time: 0.0,
             frame_counter: 1,
@@ -811,6 +860,18 @@ impl SnowMonitorScene {
         let glass_blob_buf = device.create_buffer(&BufferDescriptor {
             label: Some("rain-glass-blobs"),
             size: (MAX_GLASS_BLOBS * std::mem::size_of::<GpuGlassBlob>()) as u64,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let snowball_uniform_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("snowball-uniforms"),
+            size: std::mem::size_of::<SnowballUniforms>() as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let snowball_sprite_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("snowball-sprites"),
+            size: (snowball::MAX_SNOWBALL_SPRITES * std::mem::size_of::<GpuSnowballSprite>()) as u64,
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1022,6 +1083,21 @@ impl SnowMonitorScene {
             ],
         });
 
+        let snowball_bg = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("snowball-bg"),
+            layout: &self.snowball_bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: snowball_uniform_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: snowball_sprite_buf.as_entire_binding(),
+                },
+            ],
+        });
+
         self.resources = Some(SnowGpuResources {
             screen_w,
             screen_h,
@@ -1046,6 +1122,9 @@ impl SnowMonitorScene {
             rain_streak_buf,
             glass_uniform_buf,
             glass_blob_buf,
+            snowball_uniform_buf,
+            snowball_sprite_buf,
+            snowball_bg,
             _rain_field_tex: rain_field_tex,
             rain_field_view,
             _rain_field_sampler: rain_field_sampler,
@@ -1066,7 +1145,10 @@ impl SnowMonitorScene {
 
 impl OverlaySceneRenderer for SnowMonitorScene {
     fn desired_pace(&self) -> PaceHint {
-        if self.interactive_hold_secs > 0.0 || self.gust_timer > 0.0 {
+        if self.snowball_sim.is_active()
+            || self.interactive_hold_secs > 0.0
+            || self.gust_timer > 0.0
+        {
             PaceHint::Interactive
         } else if self.lively_hold_secs > 0.0 {
             PaceHint::Lively
@@ -1177,6 +1259,26 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             self.cursor_stale_secs = 0.0;
             self.smoothed_cursor_vel = [0.0, 0.0];
         }
+
+        let pickup_pressed = self
+            .last_pickup_seq
+            .replace(ctx.state.snowball_pickup_seq)
+            .is_some_and(|prev| prev != ctx.state.snowball_pickup_seq);
+
+        self.snowball_sim.step(
+            ctx.monitor,
+            &ctx.state.windows,
+            Vec2::new(cursor_local_x / scale, cursor_local_y / scale),
+            Vec2::new(
+                self.smoothed_cursor_vel[0] / scale,
+                self.smoothed_cursor_vel[1] / scale,
+            ),
+            ctx.dt_secs,
+            pickup_pressed,
+            cfg.snow.max_drift_height_px,
+            cfg.snow.opacity,
+            has_snow,
+        );
 
         let wind = wind_vector(cfg.snow.wind_direction_deg, cfg.snow.wind_strength);
         let gust_dir = if wind.x < -5.0 { -1.0 } else { 1.0 };
@@ -1300,6 +1402,22 @@ impl OverlaySceneRenderer for SnowMonitorScene {
         };
         ctx.queue
             .write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        self.snowball_count = self.snowball_sim.sprites().len() as u32;
+        if self.snowball_count > 0 {
+            let su = SnowballUniforms {
+                screen_size: [res.screen_w as f32, res.screen_h as f32],
+                sprite_count: self.snowball_count,
+                premultiplied: u32::from(ctx.alpha_mode == CompositeAlphaMode::PreMultiplied),
+            };
+            ctx.queue
+                .write_buffer(&res.snowball_uniform_buf, 0, bytemuck::bytes_of(&su));
+            ctx.queue.write_buffer(
+                &res.snowball_sprite_buf,
+                0,
+                bytemuck::cast_slice(self.snowball_sim.sprites()),
+            );
+        }
 
         let read_idx = self.ping_pong;
         let gx_groups = res.grid_w.div_ceil(8);
@@ -1489,6 +1607,12 @@ impl OverlaySceneRenderer for SnowMonitorScene {
                 pass.set_pipeline(&self.flakes_pipeline);
                 pass.set_bind_group(0, bg, &[]);
                 pass.draw(0..6, 0..self.active_particles);
+            }
+
+            if self.snowball_count > 0 {
+                pass.set_pipeline(&self.snowball_pipeline);
+                pass.set_bind_group(0, &res.snowball_bg, &[]);
+                pass.draw(0..6, 0..self.snowball_count);
             }
         }
 
@@ -1831,6 +1955,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuRainStreak>(), 32);
         assert_eq!(std::mem::size_of::<GlassUniforms>(), 32);
         assert_eq!(std::mem::size_of::<GpuGlassBlob>(), 32);
+        assert_eq!(std::mem::size_of::<SnowballUniforms>(), 16);
+        assert_eq!(std::mem::size_of::<GpuSnowballSprite>(), 32);
     }
 
     #[test]
@@ -1843,6 +1969,7 @@ mod tests {
             ("composite.wgsl", COMPOSITE_WGSL),
             ("rain_streaks.wgsl", RAIN_STREAKS_WGSL),
             ("rain_glass.wgsl", RAIN_GLASS_WGSL),
+            ("snowball.wgsl", SNOWBALL_WGSL),
         ] {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));

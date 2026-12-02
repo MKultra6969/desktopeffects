@@ -290,6 +290,9 @@ impl OverlayBackend for KdeWaylandOverlayBackend {
                     events.push(OverlayEvent::WindowsUpdated(windows));
                     events.push(OverlayEvent::CursorUpdated(cursor));
                 }
+                KWinBridgeUpdate::PickupSnowball => {
+                    events.push(OverlayEvent::PickupSnowball);
+                }
             }
         }
         self.services.drain_events(&mut events);

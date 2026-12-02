@@ -260,6 +260,7 @@ pub struct SharedSceneState {
     pub cursor: CursorState,
     pub wallpaper_tint: [f32; 3],
     pub blow_away_seq: u64,
+    pub snowball_pickup_seq: u64,
     pub debug_visual: bool,
     pub revision: u64,
 }
@@ -273,6 +274,7 @@ impl Default for SharedSceneState {
             cursor: CursorState::default(),
             wallpaper_tint: [0.76, 0.87, 0.98],
             blow_away_seq: 0,
+            snowball_pickup_seq: 0,
             debug_visual: false,
             revision: 0,
         }

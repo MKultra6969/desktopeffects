@@ -32,6 +32,7 @@
 ## Features
 
 - **GPU-first simulation (`wgpu` + WGSL):** Compute and render pipelines driving falling snow particles across depth layers, window/screen ledge snowdrifts, sliding avalanche puffs on fast window movement, icicles, frost crystals, wind turbulence, cursor wake interaction, blizzard haze, and optional time-of-day tint.
+- **Interactive snowballs:** Press Shift or right-click over a snowdrift to scoop one up (KDE Wayland uses the configurable `Meta+Shift+B` shortcut), then flick to throw it — the ball arcs with a powder trail and bursts on window ledges or the desktop floor.
 - **Rain & Liquid Glass + Dual-Scene Mixing:** Rain streaks, ballistic splashes, cursor wiper, and liquid-glass window droplets — runnable standalone or mixed simultaneously with snow.
 - **Click-through & multi-monitor ready:** Independent per-monitor render threads with mixed refresh-rate pacing (e.g., `144 Hz` + `60 Hz` simultaneously) and DPI/fractional-scale awareness.
 - **Window occlusion & smart resource policies:**
@@ -149,7 +150,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - [ ] Add English localization (`ENG` locale)
 - [ ] Rework settings UI/UX
 - [ ] Add a physics-based Christmas tree with the ability to decorate, drag, and throw it across all monitors
-- [ ] Add the ability to pick up snowballs from snowdrifts and throw them
+- [x] Add the ability to pick up snowballs from snowdrifts and throw them
 - [x] Rework/improve the glass effect on windows in rain mode
 
 ---

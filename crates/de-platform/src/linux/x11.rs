@@ -77,6 +77,8 @@ pub struct X11OverlayBackend {
     prev_cursor: CursorState,
     last_cursor_time: Instant,
     xinput2_enabled: bool,
+    prev_secondary: bool,
+    prev_shift: bool,
     services: LinuxServices,
 }
 
@@ -123,7 +125,11 @@ impl X11OverlayBackend {
             Some(_) => {
                 let masks = [xinput::EventMask {
                     deviceid: 1, // XIAllMasterDevices
-                    mask: vec![xinput::XIEventMask::RAW_MOTION],
+                    mask: vec![
+                        xinput::XIEventMask::RAW_MOTION
+                            | xinput::XIEventMask::RAW_BUTTON_PRESS
+                            | xinput::XIEventMask::RAW_KEY_PRESS,
+                    ],
                 }];
                 xinput::xi_select_events(&conn, root, &masks).is_ok()
             }
@@ -152,6 +158,8 @@ impl X11OverlayBackend {
             prev_cursor: CursorState::default(),
             last_cursor_time: Instant::now(),
             xinput2_enabled,
+            prev_secondary: false,
+            prev_shift: false,
             services,
         };
 
@@ -474,6 +482,12 @@ impl OverlayBackend for X11OverlayBackend {
                 Event::XinputRawMotion(_) => {
                     cursor_dirty = true;
                 }
+                Event::XinputRawButtonPress(ev) if ev.detail == 3 => {
+                    events.push(OverlayEvent::PickupSnowball);
+                }
+                Event::XinputRawKeyPress(ev) if ev.detail == 50 || ev.detail == 62 => {
+                    events.push(OverlayEvent::PickupSnowball);
+                }
                 _ => {}
             }
         }
@@ -487,6 +501,29 @@ impl OverlayBackend for X11OverlayBackend {
             && let Some(cursor) = self.query_cursor_state()
         {
             events.push(OverlayEvent::CursorUpdated(cursor));
+        }
+
+        if !self.xinput2_enabled {
+            let secondary = self
+                .conn
+                .query_pointer(self.root)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|r| u16::from(r.mask) & 0x0400 != 0);
+            let shift = self
+                .conn
+                .query_keymap()
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|r| {
+                    r.keys[50 / 8] & (1 << (50 % 8)) != 0
+                        || r.keys[62 / 8] & (1 << (62 % 8)) != 0
+                });
+            if (secondary && !self.prev_secondary) || (shift && !self.prev_shift) {
+                events.push(OverlayEvent::PickupSnowball);
+            }
+            self.prev_secondary = secondary;
+            self.prev_shift = shift;
         }
 
         self.services.drain_events(&mut events);

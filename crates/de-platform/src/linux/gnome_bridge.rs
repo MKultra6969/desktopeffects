@@ -21,6 +21,7 @@ pub enum GnomeBridgeUpdate {
         windows: Vec<WindowRect>,
         cursor: CursorState,
     },
+    PickupSnowball,
     Command(TrayCommand),
 }
 
@@ -53,6 +54,12 @@ impl GnomeBridgeIface {
         let (windows, cursor) = convert_bridge_payload(payload, guard.prev_cursor, dt);
         guard.prev_cursor = cursor;
         let _ = guard.tx.send(GnomeBridgeUpdate::State { windows, cursor });
+    }
+
+    async fn request_snowball_pickup(&self) {
+        if let Ok(guard) = self.state.lock() {
+            let _ = guard.tx.send(GnomeBridgeUpdate::PickupSnowball);
+        }
     }
 
     async fn trigger_command(&self, command: &str, arg: &str) {

@@ -86,6 +86,9 @@ mod win32_impl {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_RBUTTON, VK_SHIFT,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
         GetClassNameW, GetCursorPos, IsIconic, IsWindowVisible, LWA_ALPHA, MSG, PM_REMOVE,
@@ -111,6 +114,8 @@ mod win32_impl {
         pending_destroy: HashMap<u64, Win32OverlayWindow>,
         prev_cursor: CursorState,
         last_cursor_time: Instant,
+        prev_secondary: bool,
+        prev_shift: bool,
         last_on_battery: Option<bool>,
         last_window_poll: Instant,
         _tray_icon: Option<tray_icon::TrayIcon>,
@@ -167,6 +172,8 @@ mod win32_impl {
                     pending_destroy: HashMap::new(),
                     prev_cursor: CursorState::default(),
                     last_cursor_time: Instant::now(),
+                    prev_secondary: false,
+                    prev_shift: false,
                     last_on_battery: None,
                     last_window_poll: Instant::now(),
                     _tray_icon: tray_icon,
@@ -218,6 +225,17 @@ mod win32_impl {
                     self.prev_cursor = next;
                     events.push(OverlayEvent::CursorUpdated(next));
                 }
+
+                // Explicit snowball scoop: right mouse button or Shift.
+                let secondary_state = GetAsyncKeyState(VK_RBUTTON.0 as i32);
+                let shift_state = GetAsyncKeyState(VK_SHIFT.0 as i32);
+                let secondary = secondary_state < 0 || (secondary_state & 1) != 0;
+                let shift = shift_state < 0 || (shift_state & 1) != 0;
+                if (secondary && !self.prev_secondary) || (shift && !self.prev_shift) {
+                    events.push(OverlayEvent::PickupSnowball);
+                }
+                self.prev_secondary = secondary;
+                self.prev_shift = shift;
 
                 // Power status
                 let mut power = SYSTEM_POWER_STATUS::default();

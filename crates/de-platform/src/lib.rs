@@ -74,6 +74,8 @@ pub enum OverlayEvent {
     WindowsUpdated(Vec<WindowRect>),
     /// Updated global cursor position and velocity.
     CursorUpdated(CursorState),
+    /// User asked to scoop a snowball at the current cursor position.
+    PickupSnowball,
     /// System AC/battery status changed (`true` = running on battery).
     BatteryChanged(bool),
     /// Desktop screen lock / screensaver status changed (`true` = screen locked).

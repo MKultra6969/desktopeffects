@@ -5,7 +5,7 @@ use iced::widget::column;
 
 use crate::format::percent;
 use crate::state::{Message, SettingsApp, SwitchId};
-use crate::widgets::{group, slider_row};
+use crate::widgets::{group, hint, slider_row};
 
 impl SettingsApp {
     pub(crate) fn view_drifts_and_input(&self) -> Element<'_, Message> {
@@ -94,6 +94,7 @@ impl SettingsApp {
                     Message::ShakeSensitivityChanged,
                     on,
                 ),
+                hint("Снежок: Shift или ПКМ по сугробу; на KDE Wayland — Meta+Shift+B."),
             ],
         ))
         .push(group(

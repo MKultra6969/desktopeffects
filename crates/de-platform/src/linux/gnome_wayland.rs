@@ -298,6 +298,9 @@ impl OverlayBackend for GnomeWaylandOverlayBackend {
                     events.push(OverlayEvent::WindowsUpdated(windows));
                     events.push(OverlayEvent::CursorUpdated(cursor));
                 }
+                GnomeBridgeUpdate::PickupSnowball => {
+                    events.push(OverlayEvent::PickupSnowball);
+                }
                 GnomeBridgeUpdate::Command(cmd) => {
                     events.push(OverlayEvent::TrayCommand(cmd));
                 }

@@ -285,5 +285,16 @@
         workspace.cursorPosChanged.connect(scheduleSnapshot);
     }
 
+    if (typeof registerShortcut === "function") {
+        registerShortcut(
+            "desktopeffects-pickup-snowball",
+            "Взять снежок",
+            "Meta+Shift+B",
+            function () {
+                callDBus(DBUS_SERVICE, DBUS_PATH, DBUS_IFACE, "RequestSnowballPickup");
+            }
+        );
+    }
+
     sendSnapshotNow();
 })();

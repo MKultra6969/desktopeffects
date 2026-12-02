@@ -1,3 +1,4 @@
+import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
@@ -28,6 +29,7 @@ export default class DesktopEffectsExtension extends Extension {
         this._cursorTimerId = 0;
         this._lastCursorX = -1;
         this._lastCursorY = -1;
+        this._lastShift = false;
         this._lastSentMs = 0;
         this._sniWatchId = 0;
         this._panelButton = null;
@@ -94,7 +96,12 @@ export default class DesktopEffectsExtension extends Extension {
 
         // Light ~60 Hz pointer watcher: only emits D-Bus updates when pointer actually moves.
         this._cursorTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 16, () => {
-            const [cx, cy] = global.get_pointer();
+            const [cx, cy, mods] = global.get_pointer();
+            const shift = Boolean(mods & Clutter.ModifierType.SHIFT_MASK);
+            if (shift && !this._lastShift) {
+                this._requestSnowballPickup();
+            }
+            this._lastShift = shift;
             if (cx !== this._lastCursorX || cy !== this._lastCursorY) {
                 this._lastCursorX = cx;
                 this._lastCursorY = cy;
@@ -344,6 +351,21 @@ export default class DesktopEffectsExtension extends Extension {
             BRIDGE_IFACE,
             'UpdateState',
             new GLib.Variant('(s)', [payload]),
+            null,
+            Gio.DBusCallFlags.NO_AUTO_START,
+            500,
+            null,
+            null
+        );
+    }
+
+    _requestSnowballPickup() {
+        Gio.DBus.session.call(
+            BRIDGE_SERVICE,
+            BRIDGE_PATH,
+            BRIDGE_IFACE,
+            'RequestSnowballPickup',
+            null,
             null,
             Gio.DBusCallFlags.NO_AUTO_START,
             500,

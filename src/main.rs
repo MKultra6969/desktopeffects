@@ -284,6 +284,7 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
         cursor: Default::default(),
         wallpaper_tint: [0.76, 0.87, 0.98],
         blow_away_seq: 0,
+        snowball_pickup_seq: 0,
         debug_visual: cli.debug,
         revision: 1,
     }));
@@ -388,6 +389,13 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                                 );
                                 last_cursor_log = Instant::now();
                             }
+                        }
+                        OverlayEvent::PickupSnowball => {
+                            if let Ok(mut guard) = shared_state.write() {
+                                guard.snowball_pickup_seq =
+                                    guard.snowball_pickup_seq.wrapping_add(1);
+                            }
+                            tracing::debug!("Snowball pickup requested");
                         }
                         OverlayEvent::BatteryChanged(on_battery) => {
                             match policy.handle_battery_change(on_battery, &mut config) {

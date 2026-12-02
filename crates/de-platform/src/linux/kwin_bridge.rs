@@ -24,6 +24,7 @@ pub enum KWinBridgeUpdate {
         windows: Vec<WindowRect>,
         cursor: CursorState,
     },
+    PickupSnowball,
 }
 
 struct KWinBridgeState {
@@ -58,6 +59,12 @@ impl KWinBridgeIface {
         guard.prev_cursor = cursor;
         let _ = guard.tx.send(KWinBridgeUpdate::State { windows, cursor });
         show
+    }
+
+    async fn request_snowball_pickup(&self) {
+        if let Ok(guard) = self.state.lock() {
+            let _ = guard.tx.send(KWinBridgeUpdate::PickupSnowball);
+        }
     }
 }
 
@@ -112,6 +119,7 @@ impl KWinBridgeHandle {
 
         tracing::info!(
             script_id,
+            shortcut = "Meta+Shift+B",
             script = %script_path.display(),
             "Loaded and started KWin event-driven window/cursor bridge"
         );
