@@ -9,7 +9,7 @@ use std::time::Instant;
 use de_core::config::SceneConfig;
 use de_core::policy::update_cursor_velocity;
 use de_core::presets::PresetKind;
-use de_core::types::{CursorState, MonitorInfo, SessionBackend, WindowRect};
+use de_core::types::{CursorState, Language, MonitorInfo, SessionBackend, WindowRect};
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, XcbDisplayHandle, XcbWindowHandle,
 };
@@ -85,7 +85,7 @@ pub struct X11OverlayBackend {
 impl X11OverlayBackend {
     /// Connects to the X11 display, opens ARGB32 overlay windows, and subscribes to
     /// `_NET_CLIENT_LIST_STACKING` and XInput2 `XI_RawMotion`.
-    pub fn connect(initial_preset: PresetKind) -> Result<Self, PlatformError> {
+    pub fn connect(initial_preset: PresetKind, language: Language) -> Result<Self, PlatformError> {
         x11rb::xcb_ffi::load_libxcb().map_err(|e| {
             PlatformError::InitFailed(format!("failed to load libxcb.so.1 at runtime: {e}"))
         })?;
@@ -144,7 +144,7 @@ impl X11OverlayBackend {
             "Discovered X11 monitors with ARGB32 visual"
         );
 
-        let services = LinuxServices::start(initial_preset)?;
+        let services = LinuxServices::start(initial_preset, language)?;
 
         let mut backend = Self {
             conn,
@@ -536,6 +536,10 @@ impl OverlayBackend for X11OverlayBackend {
 
     fn sync_tray_scene(&self, scene: &SceneConfig) {
         self.services.sync_tray_scene(scene);
+    }
+
+    fn sync_tray_language(&mut self, language: Language) {
+        self.services.sync_tray_language(language);
     }
 
     fn ack_surface_destroyed(&mut self, monitor_id: u64) {

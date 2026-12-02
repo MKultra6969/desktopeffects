@@ -72,7 +72,7 @@ mod win32_impl {
 
     use de_core::policy::{is_own_overlay_class, update_cursor_velocity};
     use de_core::presets::PresetKind;
-    use de_core::types::{CursorState, MonitorInfo, SessionBackend, WindowRect};
+    use de_core::types::{CursorState, Language, MonitorInfo, SessionBackend, WindowRect};
     use raw_window_handle::{
         RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
     };
@@ -121,12 +121,13 @@ mod win32_impl {
         prev_shift: bool,
         last_on_battery: Option<bool>,
         last_window_poll: Instant,
-        _tray_icon: Option<tray_icon::TrayIcon>,
+        tray_icon: Option<tray_icon::TrayIcon>,
         tray_ids: HashMap<String, TrayCommand>,
+        language: Language,
     }
 
     impl WindowsOverlayBackend {
-        pub fn connect(initial_preset: PresetKind) -> Result<Self, PlatformError> {
+        pub fn connect(language: Language) -> Result<Self, PlatformError> {
             unsafe {
                 let hinstance = GetModuleHandleW(None)
                     .map_err(|e| PlatformError::InitFailed(format!("GetModuleHandleW: {e}")))?;
@@ -167,7 +168,7 @@ mod win32_impl {
                     windows.insert(mon.id, Win32OverlayWindow { monitor: mon, hwnd });
                 }
 
-                let (tray_icon, tray_ids) = create_win32_tray(initial_preset);
+                let (tray_icon, tray_ids) = create_win32_tray(language);
 
                 Ok(Self {
                     hinstance: hinstance.0 as isize,
@@ -179,8 +180,9 @@ mod win32_impl {
                     prev_shift: false,
                     last_on_battery: None,
                     last_window_poll: Instant::now(),
-                    _tray_icon: tray_icon,
+                    tray_icon,
                     tray_ids,
+                    language,
                 })
             }
         }
@@ -265,6 +267,16 @@ mod win32_impl {
             Ok(events)
         }
 
+        fn sync_tray_language(&mut self, language: Language) {
+            if self.language == language {
+                return;
+            }
+            self.language = language;
+            let (tray_icon, tray_ids) = create_win32_tray(language);
+            self.tray_icon = tray_icon;
+            self.tray_ids = tray_ids;
+        }
+
         fn ack_surface_destroyed(&mut self, monitor_id: u64) {
             if let Some(win) = self.pending_destroy.remove(&monitor_id) {
                 unsafe {
@@ -294,15 +306,22 @@ mod win32_impl {
     }
 
     fn create_win32_tray(
-        _initial_preset: PresetKind,
+        language: Language,
     ) -> (Option<tray_icon::TrayIcon>, HashMap<String, TrayCommand>) {
         let mut map = HashMap::new();
         let menu = Menu::new();
-        let pause_item = MenuItem::new("Пауза / Возобновить", true, None);
+        let pause_item = MenuItem::new(
+            language.t("Pause / Resume", "Пауза / Возобновить"),
+            true,
+            None,
+        );
         map.insert(pause_item.id().0.clone(), TrayCommand::TogglePaused);
         let _ = menu.append(&pause_item);
 
-        let presets_menu = Submenu::new("Пресет графики", true);
+        let presets_menu = Submenu::new(
+            language.t("Graphics preset", "Пресет графики"),
+            true,
+        );
         for &p in &PresetKind::BUILTINS {
             let item = MenuItem::new(p.label(), true, None);
             map.insert(item.id().0.clone(), TrayCommand::SelectPreset(p));
@@ -310,16 +329,20 @@ mod win32_impl {
         }
         let _ = menu.append(&presets_menu);
 
-        let settings_item = MenuItem::new("Настройки...", true, None);
+        let settings_item = MenuItem::new(language.t("Settings...", "Настройки..."), true, None);
         map.insert(settings_item.id().0.clone(), TrayCommand::OpenSettings);
         let _ = menu.append(&settings_item);
         let _ = menu.append(&PredefinedMenuItem::separator());
 
-        let reload_item = MenuItem::new("Перезагрузить конфиг", true, None);
+        let reload_item = MenuItem::new(
+            language.t("Reload config", "Перезагрузить конфиг"),
+            true,
+            None,
+        );
         map.insert(reload_item.id().0.clone(), TrayCommand::ReloadConfig);
         let _ = menu.append(&reload_item);
 
-        let quit_item = MenuItem::new("Выход", true, None);
+        let quit_item = MenuItem::new(language.t("Quit", "Выход"), true, None);
         map.insert(quit_item.id().0.clone(), TrayCommand::Quit);
         let _ = menu.append(&quit_item);
 

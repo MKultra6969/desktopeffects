@@ -14,7 +14,7 @@ use std::sync::mpsc;
 
 use de_core::config::SceneConfig;
 use de_core::presets::PresetKind;
-use de_core::types::{GnomeExtensionStatus, MonitorInfo, SessionBackend};
+use de_core::types::{GnomeExtensionStatus, Language, MonitorInfo, SessionBackend};
 use directories::BaseDirs;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
@@ -188,13 +188,13 @@ pub struct GnomeWaylandOverlayBackend {
     extension_status: GnomeExtensionStatus,
     services: LinuxServices,
     gnome_rx: mpsc::Receiver<GnomeBridgeUpdate>,
-    _gnome_bridge: Option<GnomeBridgeHandle>,
+    gnome_bridge: Option<GnomeBridgeHandle>,
 }
 
 impl GnomeWaylandOverlayBackend {
     /// Installs/verifies the bundled GNOME Shell extension, then creates per-monitor `xdg_toplevel` overlays.
-    pub fn connect(initial_preset: PresetKind) -> Result<Self, PlatformError> {
-        let extension_status = ensure_gnome_extension_installed();
+    pub fn connect(initial_preset: PresetKind, language: Language) -> Result<Self, PlatformError> {
+        let extension_status = ensure_gnome_extension_installed(language);
         tracing::info!(?extension_status, "GNOME Shell extension check complete");
 
         let conn = Connection::connect_to_env().map_err(|e| {
@@ -249,9 +249,9 @@ impl GnomeWaylandOverlayBackend {
             "Initialized GNOME Wayland xdg_toplevel overlays"
         );
 
-        let services = LinuxServices::start(initial_preset)?;
+        let services = LinuxServices::start(initial_preset, language)?;
         let (gnome_tx, gnome_rx) = mpsc::channel();
-        let gnome_bridge = match GnomeBridgeHandle::start(services.runtime(), gnome_tx) {
+        let gnome_bridge = match GnomeBridgeHandle::start(services.runtime(), gnome_tx, language) {
             Ok(bridge) => Some(bridge),
             Err(err) => {
                 tracing::warn!(?err, "GnomeBridge failed to start; window/cursor tracking disabled");
@@ -266,7 +266,7 @@ impl GnomeWaylandOverlayBackend {
             extension_status,
             services,
             gnome_rx,
-            _gnome_bridge: gnome_bridge,
+            gnome_bridge,
         })
     }
 }
@@ -318,6 +318,13 @@ impl OverlayBackend for GnomeWaylandOverlayBackend {
         self.services.sync_tray_scene(scene);
     }
 
+    fn sync_tray_language(&mut self, language: Language) {
+        self.services.sync_tray_language(language);
+        if let Some(bridge) = &self.gnome_bridge {
+            bridge.set_language(language);
+        }
+    }
+
     fn ack_surface_destroyed(&mut self, monitor_id: u64) {
         if let Some(win) = self.state.pending_destroy.remove(&monitor_id) {
             if let Some(fs) = win.fractional_scale {
@@ -334,10 +341,10 @@ impl OverlayBackend for GnomeWaylandOverlayBackend {
 
 /// Ensures the embedded GNOME Shell extension is installed and enabled.
 /// Emits a one-time notification if installed for the first time in an active Wayland session.
-pub fn ensure_gnome_extension_installed() -> GnomeExtensionStatus {
+pub fn ensure_gnome_extension_installed(language: Language) -> GnomeExtensionStatus {
     let system_dir = PathBuf::from("/usr/share/gnome-shell/extensions").join(EXTENSION_UUID);
     if system_dir.join("extension.js").exists() && system_dir.join("metadata.json").exists() {
-        return enable_and_check_gnome_extension(false);
+        return enable_and_check_gnome_extension(false, language);
     }
 
     let Some(base_dirs) = BaseDirs::new() else {
@@ -357,23 +364,27 @@ pub fn ensure_gnome_extension_installed() -> GnomeExtensionStatus {
     if let Err(err) = sync_file_if_changed(&user_dir.join("metadata.json"), EXTENSION_METADATA) {
         return GnomeExtensionStatus::Error(format!("write metadata.json: {err}"));
     }
-    if let Err(err) = sync_file_if_changed(&user_dir.join("extension.js"), EXTENSION_JS) {
-        return GnomeExtensionStatus::Error(format!("write extension.js: {err}"));
-    }
+    let extension_js_changed = match sync_file_if_changed(&user_dir.join("extension.js"), EXTENSION_JS)
+    {
+        Ok(changed) => changed,
+        Err(err) => return GnomeExtensionStatus::Error(format!("write extension.js: {err}")),
+    };
 
-    enable_and_check_gnome_extension(first_install)
+    enable_and_check_gnome_extension(first_install || extension_js_changed, language)
 }
 
-fn sync_file_if_changed(path: &PathBuf, expected: &str) -> std::io::Result<()> {
+/// Writes `expected` when the file differs; returns whether the file was rewritten.
+fn sync_file_if_changed(path: &PathBuf, expected: &str) -> std::io::Result<bool> {
     if let Ok(existing) = fs::read_to_string(path)
         && existing == expected
     {
-        return Ok(());
+        return Ok(false);
     }
-    fs::write(path, expected)
+    fs::write(path, expected)?;
+    Ok(true)
 }
 
-fn enable_and_check_gnome_extension(first_install: bool) -> GnomeExtensionStatus {
+fn enable_and_check_gnome_extension(needs_reload: bool, language: Language) -> GnomeExtensionStatus {
     let _ = Command::new("gnome-extensions")
         .args(["enable", EXTENSION_UUID])
         .output();
@@ -383,39 +394,45 @@ fn enable_and_check_gnome_extension(first_install: bool) -> GnomeExtensionStatus
         .output()
     {
         if !output.status.success() {
-            if first_install {
-                notify_relogin_required();
+            if needs_reload {
+                notify_relogin_required(language);
             }
             return GnomeExtensionStatus::NeedsRelogin;
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
         if stdout.contains("State: ACTIVE") || stdout.contains("Enabled: Yes") {
+            if needs_reload {
+                notify_relogin_required(language);
+                return GnomeExtensionStatus::NeedsRelogin;
+            }
             return GnomeExtensionStatus::Active;
-        }
-        if first_install {
-            notify_relogin_required();
-            return GnomeExtensionStatus::NeedsRelogin;
         }
         if stdout.contains("State: INITIALIZED") || stdout.contains("State: DISABLED") {
             return GnomeExtensionStatus::Disabled;
         }
-    } else if first_install {
-        notify_relogin_required();
+    } else if needs_reload {
+        notify_relogin_required(language);
         return GnomeExtensionStatus::NeedsRelogin;
     }
 
-    if first_install {
-        notify_relogin_required();
+    if needs_reload {
+        notify_relogin_required(language);
         GnomeExtensionStatus::NeedsRelogin
     } else {
         GnomeExtensionStatus::Active
     }
 }
 
-fn notify_relogin_required() {
+fn notify_relogin_required(language: Language) {
     let res = notify_rust::Notification::new()
-        .summary("DesktopEffects: Перезайдите в сессию GNOME")
-        .body("Расширение desktopeffects установлено впервые. Перелогиньтесь один раз, чтобы активировать оверлей поверх окон.")
+        .summary(language.t(
+            "DesktopEffects: Sign out of GNOME",
+            "DesktopEffects: Перезайдите в сессию GNOME",
+        ))
+        .body(language.t(
+            "The desktopeffects extension was installed or updated. Sign out and back in once to apply the changes.",
+            "Расширение desktopeffects установлено или обновлено. Перелогиньтесь один раз, чтобы применить изменения.",
+        ))
         .appname("desktopeffects")
         .show();
     if let Err(err) = res {

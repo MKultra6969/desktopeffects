@@ -6,7 +6,7 @@ use de_core::policy::{
     visible_top_edge_segments,
 };
 use de_core::presets::{DriftSmoothing, PresetKind, PresetTable};
-use de_core::types::{CursorState, GnomeExtensionStatus, MonitorInfo, RuntimeStatus, SessionBackend, WindowRect};
+use de_core::types::{CursorState, GnomeExtensionStatus, Language, MonitorInfo, RuntimeStatus, SessionBackend, WindowRect};
 use std::io::{BufReader, Cursor};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -56,7 +56,9 @@ fn builtin_presets_match_architecture_targets() {
 fn config_toml_roundtrip_and_preset_application() {
     let mut cfg = Config::default();
     assert_eq!(cfg.active_preset, PresetKind::Mid);
+    assert_eq!(cfg.language, Language::Eng);
     assert_eq!(cfg.quality.max_particles_per_monitor, 15000);
+    cfg.language = Language::Rus;
 
     cfg.apply_preset(PresetKind::Pentium);
     assert_eq!(cfg.active_preset, PresetKind::Pentium);
@@ -81,10 +83,13 @@ fn config_toml_roundtrip_and_preset_application() {
     let temp_file = temp_dir.join("config.toml");
 
     cfg.save_to_path(&temp_file).expect("save_to_path should succeed");
+    let saved = std::fs::read_to_string(&temp_file).expect("saved TOML should be readable");
+    assert!(saved.contains("language = \"rus\""));
     let loaded = Config::load_from_path(&temp_file).expect("load_from_path should succeed");
     std::fs::remove_dir_all(&temp_dir).ok();
 
     assert_eq!(loaded.active_preset, PresetKind::SuperMegaUltra);
+    assert_eq!(loaded.language, Language::Rus);
     assert_eq!(loaded.performance.fullscreen_action, FullscreenAction::ReduceFps(15));
     assert_eq!(loaded.performance.fullscreen_blacklist, vec!["mpv"]);
     assert_eq!(loaded.snow.intensity, 3.0);
@@ -102,6 +107,7 @@ intensity = 1.4
     let mut parsed: Config = toml::from_str(partial).expect("partial TOML should deserialize");
     parsed.validate();
     assert_eq!(parsed.active_preset, PresetKind::SuperMegaUltra);
+    assert_eq!(parsed.language, Language::Eng);
     assert!((parsed.snow.intensity - 1.4).abs() < 1e-6);
     assert!((parsed.snow.opacity - 1.0).abs() < 1e-6);
     assert!(parsed.is_monitor_enabled("DP-1"));

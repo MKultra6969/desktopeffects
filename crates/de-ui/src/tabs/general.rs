@@ -19,16 +19,20 @@ impl SettingsApp {
         let mode = segmented(
             vec![
                 (
-                    "Снег",
+                    self.t("Snow", "Снег"),
                     !scene.mix_enabled && scene.primary == SceneMode::Snow,
                     Message::SceneSelected(SceneMode::Snow),
                 ),
                 (
-                    "Дождь",
+                    self.t("Rain", "Дождь"),
                     !scene.mix_enabled && scene.primary == SceneMode::Rain,
                     Message::SceneSelected(SceneMode::Rain),
                 ),
-                ("Снег и дождь", scene.mix_enabled, Message::MixToggled(true)),
+                (
+                    self.t("Snow + rain", "Снег и дождь"),
+                    scene.mix_enabled,
+                    Message::MixToggled(true),
+                ),
             ],
             true,
         );
@@ -47,71 +51,97 @@ impl SettingsApp {
         let mut quality = column![container(presets).style(card_style).width(Length::Fill)]
             .spacing(8);
         if self.config.active_preset == PresetKind::Custom {
-            quality = quality.push(hint(
+            quality = quality.push(hint(self.t(
+                "Custom settings are in use. Choose a preset to restore its ready-made values.",
                 "Сейчас используются свои настройки. Выберите профиль, чтобы вернуть готовые значения.",
-            ));
+            )));
         }
 
         let status_rows: Vec<Element<'_, Message>> = if !self.daemon_connected {
             vec![label_block(
-                "Демон не запущен",
-                "Сохранённые настройки применятся при следующем запуске.",
+                self.t("Daemon not running", "Демон не запущен"),
+                self.t(
+                    "Saved settings will apply on the next launch.",
+                    "Сохранённые настройки применятся при следующем запуске.",
+                ),
                 true,
             )]
         } else {
             let mut rows = vec![value_row(
-                "Окружение",
+                self.t("Environment", "Окружение"),
                 self.status.backend.display_name().to_string(),
             )];
             let gnome = match &self.status.gnome_extension_status {
                 GnomeExtensionStatus::NotApplicable => None,
-                GnomeExtensionStatus::Active => Some("Активно".to_string()),
-                GnomeExtensionStatus::NeedsRelogin => Some("Нужно перезайти в систему".to_string()),
-                GnomeExtensionStatus::NotInstalled => Some("Не установлено".to_string()),
-                GnomeExtensionStatus::Disabled => Some("Отключено".to_string()),
-                GnomeExtensionStatus::Error(err) => Some(format!("Ошибка: {err}")),
+                GnomeExtensionStatus::Active => Some(self.t("Active", "Активно").to_string()),
+                GnomeExtensionStatus::NeedsRelogin => Some(
+                    self.t("Sign out and back in required", "Нужно перезайти в систему")
+                        .to_string(),
+                ),
+                GnomeExtensionStatus::NotInstalled => {
+                    Some(self.t("Not installed", "Не установлено").to_string())
+                }
+                GnomeExtensionStatus::Disabled => {
+                    Some(self.t("Disabled", "Отключено").to_string())
+                }
+                GnomeExtensionStatus::Error(err) => {
+                    Some(format!("{} {err}", self.t("Error:", "Ошибка:")))
+                }
             };
             if let Some(g) = gnome {
-                rows.push(value_row("Расширение GNOME", g));
+                rows.push(value_row(self.t("GNOME extension", "Расширение GNOME"), g));
             }
             rows.push(value_row(
-                "Питание",
-                if self.status.on_battery { "Батарея" } else { "Сеть" }.to_string(),
+                self.t("Power", "Питание"),
+                if self.status.on_battery {
+                    self.t("Battery", "Батарея")
+                } else {
+                    self.t("AC", "Сеть")
+                }
+                .to_string(),
             ));
             rows.push(value_row(
-                "Пауза из-за полноэкранного окна",
+                self.t("Paused by fullscreen window", "Пауза из-за полноэкранного окна"),
                 self.status
                     .fullscreen_paused_by
                     .clone()
-                    .unwrap_or_else(|| "Нет".to_string()),
+                    .unwrap_or_else(|| self.t("None", "Нет").to_string()),
             ));
             rows
         };
 
         let autostart_supported = cfg!(any(target_os = "linux", target_os = "windows"));
         let autostart_hint = if !autostart_supported {
-            "Пока доступно только в Linux и Windows.".to_string()
+            self.t(
+                "Currently available on Linux and Windows only.",
+                "Пока доступно только в Linux и Windows.",
+            )
+            .to_string()
         } else {
-            self.autostart_error
-                .clone()
-                .unwrap_or_else(|| "Эффект появится сразу после входа в систему.".to_string())
+            self.autostart_error.clone().unwrap_or_else(|| {
+                self.t(
+                    "The effect starts right after you sign in.",
+                    "Эффект появится сразу после входа в систему.",
+                )
+                .to_string()
+            })
         };
 
         column![
-            titled("Режим", mode),
-            titled("Качество графики", quality),
+            titled(self.t("Mode", "Режим"), mode),
+            titled(self.t("Graphics quality", "Качество графики"), quality),
             group(
-                "Запуск",
+                self.t("Startup", "Запуск"),
                 vec![self.toggle_row(
                     SwitchId::Autostart,
-                    "Запускать при входе в систему",
+                    self.t("Start at sign-in", "Запускать при входе в систему"),
                     autostart_hint,
                     self.autostart,
                     Message::AutostartToggled,
                     autostart_supported,
                 )],
             ),
-            group("Состояние", status_rows),
+            group(self.t("Status", "Состояние"), status_rows),
         ]
         .spacing(24)
         .into()
@@ -128,21 +158,29 @@ impl SettingsApp {
         let active = self.config.active_preset == preset;
         let q = table.get(preset);
         let about = match preset {
-            PresetKind::Pentium => "Слабые компьютеры",
-            PresetKind::Low => "Ноутбуки и встроенная графика",
-            PresetKind::Mid => "Баланс: иней и сосульки",
-            PresetKind::High => "Мощные компьютеры, вьюга и оттенок",
-            PresetKind::SuperMegaUltra => "Максимальное качество",
-            PresetKind::Custom => "Свои настройки",
+            PresetKind::Pentium => self.t("Weak computers", "Слабые компьютеры"),
+            PresetKind::Low => {
+                self.t("Laptops and integrated graphics", "Ноутбуки и встроенная графика")
+            }
+            PresetKind::Mid => self.t("Balanced: frost and icicles", "Баланс: иней и сосульки"),
+            PresetKind::High => self.t(
+                "Powerful computers, blizzard and tint",
+                "Мощные компьютеры, вьюга и оттенок",
+            ),
+            PresetKind::SuperMegaUltra => {
+                self.t("Maximum quality", "Максимальное качество")
+            }
+            PresetKind::Custom => self.t("Custom settings", "Свои настройки"),
         };
         let fps = if q.target_max_fps == 0 {
-            "без лимита FPS".to_string()
+            self.t("no FPS cap", "без лимита FPS").to_string()
         } else {
             format!("{} FPS", q.target_max_fps)
         };
         let specs = format!(
-            "{} частиц · {fps}",
-            format_thousands(q.max_particles_per_monitor)
+            "{} {} · {fps}",
+            format_thousands(q.max_particles_per_monitor),
+            self.t("particles", "частиц")
         );
 
         let mut name = row![
@@ -155,7 +193,7 @@ impl SettingsApp {
         .align_y(Alignment::Center);
         if active && modified {
             name = name.push(
-                container(text("Изменён").size(11).color(TEXT_SECONDARY))
+                container(text(self.t("Modified", "Изменён")).size(11).color(TEXT_SECONDARY))
                     .padding([1, 6])
                     .style(fill_style(BG_CONTROL, BORDER_SUBTLE, 5.0)),
             );

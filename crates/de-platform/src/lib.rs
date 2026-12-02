@@ -13,7 +13,7 @@ pub use windows::autostart;
 use de_core::config::SceneConfig;
 use de_core::presets::PresetKind;
 use de_core::types::{
-    CursorState, GnomeExtensionStatus, MonitorInfo, SceneMode, SessionBackend, WindowRect,
+    CursorState, GnomeExtensionStatus, Language, MonitorInfo, SceneMode, SessionBackend, WindowRect,
 };
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use thiserror::Error;
@@ -113,6 +113,9 @@ pub trait OverlayBackend {
     /// Updates tray/panel active weather scene & mix state.
     fn sync_tray_scene(&self, _scene: &SceneConfig) {}
 
+    /// Updates the tray/panel menu language.
+    fn sync_tray_language(&mut self, _language: Language) {}
+
     /// Updates whether the overlay is visible in screenshots / screen captures.
     fn set_show_in_screenshots(&mut self, _show: bool) {}
 
@@ -127,13 +130,22 @@ pub trait PlatformBackend {
 }
 
 /// Sends a non-fatal desktop notification when Battery Saver lowers the graphics preset.
-pub fn notify_battery_saver(preset: PresetKind) {
-    let body = format!(
-        "Питание от батареи: качество снега автоматически снижено до пресета {}.",
-        preset.label()
-    );
+pub fn notify_battery_saver(preset: PresetKind, language: Language) {
+    let body = match language {
+        Language::Eng => format!(
+            "Running on battery: snow quality was automatically lowered to the {} preset.",
+            preset.label()
+        ),
+        Language::Rus => format!(
+            "Питание от батареи: качество снега автоматически снижено до пресета {}.",
+            preset.label()
+        ),
+    };
     if let Err(err) = notify_rust::Notification::new()
-        .summary("DesktopEffects: Режим экономии батареи")
+        .summary(language.t(
+            "DesktopEffects: Battery saver",
+            "DesktopEffects: Режим экономии батареи",
+        ))
         .body(&body)
         .appname("desktopeffects")
         .show()
@@ -146,21 +158,22 @@ pub fn notify_battery_saver(preset: PresetKind) {
 pub fn create_platform_overlay_backend(
     override_backend: Option<SessionBackend>,
     initial_preset: PresetKind,
+    language: Language,
 ) -> Result<Box<dyn OverlayBackend>, PlatformError> {
     #[cfg(target_os = "linux")]
     {
-        linux::create_linux_overlay_backend(override_backend, initial_preset)
+        linux::create_linux_overlay_backend(override_backend, initial_preset, language)
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = override_backend;
+        let _ = (override_backend, initial_preset);
         Ok(Box::new(windows::WindowsOverlayBackend::connect(
-            initial_preset,
+            language,
         )?))
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        let _ = (override_backend, initial_preset);
+        let _ = (override_backend, initial_preset, language);
         Err(PlatformError::UnsupportedSession(
             "current OS is not supported".to_string(),
         ))

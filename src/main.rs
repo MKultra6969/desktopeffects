@@ -264,7 +264,11 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
         .context("failed to bind local IPC endpoint")?;
 
     let mut backend: Box<dyn OverlayBackend> =
-        create_platform_overlay_backend(cli.backend_override, config.active_preset)
+        create_platform_overlay_backend(
+            cli.backend_override,
+            config.active_preset,
+            config.language,
+        )
             .context("failed to initialize platform overlay backend")?;
     backend.set_show_in_screenshots(config.performance.show_in_screenshots);
     backend.sync_tray_scene(&config.scene);
@@ -405,7 +409,7 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                                 } => {
                                     tracing::info!(preset = preset.label(), "Battery saver activated");
                                     if should_notify {
-                                        notify_battery_saver(preset);
+                                        notify_battery_saver(preset, config.language);
                                     }
                                     backend.sync_tray_state(applied_paused, config.active_preset);
                                     config_dirty = true;
@@ -619,6 +623,7 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
         if config_dirty {
             backend.set_show_in_screenshots(config.performance.show_in_screenshots);
             backend.sync_tray_scene(&config.scene);
+            backend.sync_tray_language(config.language);
             if let Ok(mut guard) = shared_state.write() {
                 guard.config = config.clone();
                 guard.revision = guard.revision.wrapping_add(1);

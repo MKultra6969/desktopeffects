@@ -4,8 +4,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use de_core::config::Config;
 use de_core::ipc::IpcResponse;
 use de_core::presets::PresetKind;
-use de_core::types::RuntimeStatus;
-use de_core::types::SceneMode;
+use de_core::types::{Language, RuntimeStatus, SceneMode};
 use iced::time::Instant;
 use iced::{Animation, window};
 
@@ -289,6 +288,39 @@ fn edit_disarms_close() {
     assert!(app.close_armed);
     let _ = app.update(Message::IntensityChanged(1.2));
     assert!(!app.close_armed);
+}
+
+#[test]
+fn language_defaults_to_english_and_switches_at_runtime() {
+    let mut app = offline_app();
+    assert_eq!(app.lang(), Language::Eng);
+    assert_eq!(app.t("Snow", "Снег"), "Snow");
+
+    let _ = app.update(Message::LanguageSelected(Language::Rus));
+    assert_eq!(app.lang(), Language::Rus);
+    assert_eq!(app.t("Snow", "Снег"), "Снег");
+
+    let _ = app.update(Message::LanguageSelected(Language::Eng));
+    assert_eq!(app.lang(), Language::Eng);
+}
+
+#[test]
+fn every_tab_renders_in_both_languages() {
+    let mut app = offline_app();
+    for language in [Language::Eng, Language::Rus] {
+        let _ = app.update(Message::LanguageSelected(language));
+        for tab in [
+            Tab::General,
+            Tab::SnowPhysics,
+            Tab::DriftsAndInput,
+            Tab::Rain,
+            Tab::Atmosphere,
+            Tab::Performance,
+        ] {
+            app.tab = tab;
+            let _ = app.view();
+        }
+    }
 }
 
 #[test]

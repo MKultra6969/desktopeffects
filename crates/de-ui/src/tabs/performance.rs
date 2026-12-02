@@ -23,25 +23,42 @@ impl SettingsApp {
         };
 
         let mut pace_hint = match p.pace_mode {
-            PaceMode::Adaptive => "В покое 24–30 FPS, при движении — до частоты монитора.".to_string(),
-            PaceMode::Fixed => "Всегда максимальная частота кадров.".to_string(),
-        };
+            PaceMode::Adaptive => self.t(
+                "24–30 FPS at rest, up to monitor refresh while moving.",
+                "В покое 24–30 FPS, при движении — до частоты монитора.",
+            ),
+            PaceMode::Fixed => self.t(
+                "Always maximum frame rate.",
+                "Всегда максимальная частота кадров.",
+            ),
+        }
+        .to_string();
         if self.daemon_connected && !self.status.current_pace.is_empty() {
-            pace_hint = format!("{pace_hint} Сейчас: {}.", self.status.current_pace);
+            let pace = match self.status.current_pace.as_str() {
+                "Calm" => self.t("Calm", "Спокойно"),
+                "Lively" => self.t("Lively", "Активно"),
+                "Interactive" => self.t("Interactive", "Максимум"),
+                "Fixed" => self.t("Fixed", "Фиксированный"),
+                other => other,
+            };
+            pace_hint = format!(
+                "{pace_hint} {} {pace}.",
+                self.t("Now:", "Сейчас:")
+            );
         }
 
         let frame_rate: Vec<Element<'_, Message>> = vec![
             stacked(
-                label_block("Режим", pace_hint, true),
+                label_block(self.t("Mode", "Режим"), pace_hint, true),
                 segmented(
                     vec![
                         (
-                            "Адаптивный",
+                            self.t("Adaptive", "Адаптивный"),
                             p.pace_mode == PaceMode::Adaptive,
                             Message::PaceModeSelected(PaceMode::Adaptive),
                         ),
                         (
-                            "Фиксированный",
+                            self.t("Fixed", "Фиксированный"),
                             p.pace_mode == PaceMode::Fixed,
                             Message::PaceModeSelected(PaceMode::Fixed),
                         ),
@@ -50,8 +67,14 @@ impl SettingsApp {
                 ),
             ),
             stacked(
-                label_block("Ограничение FPS", "", true),
-                fps_segments(p.fps_cap, Message::FpsCapChanged, ("Без лимита", 0), true, true),
+                label_block(self.t("FPS limit", "Ограничение FPS"), "", true),
+                fps_segments(
+                    p.fps_cap,
+                    Message::FpsCapChanged,
+                    (self.t("No limit", "Без лимита"), 0),
+                    true,
+                    true,
+                ),
             ),
         ];
 
@@ -61,21 +84,28 @@ impl SettingsApp {
         };
         let fullscreen: Vec<Element<'_, Message>> = vec![
             stacked(
-                label_block("Когда приложение развёрнуто на весь экран", "", true),
+                label_block(
+                    self.t(
+                        "When an app is fullscreen",
+                        "Когда приложение развёрнуто на весь экран",
+                    ),
+                    "",
+                    true,
+                ),
                 segmented(
                     vec![
                         (
-                            "Пауза",
+                            self.t("Pause", "Пауза"),
                             fs_choice == FullscreenChoice::Pause,
                             Message::FullscreenModeSelected(FullscreenChoice::Pause),
                         ),
                         (
-                            "Снизить FPS",
+                            self.t("Reduce FPS", "Снизить FPS"),
                             fs_choice == FullscreenChoice::ReduceFps,
                             Message::FullscreenModeSelected(FullscreenChoice::ReduceFps),
                         ),
                         (
-                            "Ничего не делать",
+                            self.t("Do nothing", "Ничего не делать"),
                             fs_choice == FullscreenChoice::Ignore,
                             Message::FullscreenModeSelected(FullscreenChoice::Ignore),
                         ),
@@ -84,7 +114,7 @@ impl SettingsApp {
                 ),
             ),
             slider_row(
-                "FPS в полноэкранном режиме",
+                self.t("Fullscreen FPS", "FPS в полноэкранном режиме"),
                 "",
                 format!("{reduce_fps} FPS"),
                 5.0..=60.0,
@@ -94,9 +124,13 @@ impl SettingsApp {
                 fs_choice == FullscreenChoice::ReduceFps,
             ),
             list_editor(
-                "Исключения",
-                "Для этих приложений эффект не останавливается.",
-                "Класс окна, например mpv",
+                self.t("Exceptions", "Исключения"),
+                self.t(
+                    "The effect keeps running for these apps.",
+                    "Для этих приложений эффект не останавливается.",
+                ),
+                self.t("Window class, e.g. mpv", "Класс окна, например mpv"),
+                self.t("Add", "Добавить"),
                 &self.blacklist_input,
                 Message::BlacklistInputChanged,
                 Message::AddBlacklistEntry,
@@ -104,9 +138,16 @@ impl SettingsApp {
                 Message::RemoveBlacklistEntry,
             ),
             list_editor(
-                "Всегда ставить на паузу",
-                "Например, игры в окне без рамки, которые не считаются полноэкранными.",
-                "Класс окна, например steam_app_1234",
+                self.t("Always pause", "Всегда ставить на паузу"),
+                self.t(
+                    "For example, borderless windowed games that aren't detected as fullscreen.",
+                    "Например, игры в окне без рамки, которые не считаются полноэкранными.",
+                ),
+                self.t(
+                    "Window class, e.g. steam_app_1234",
+                    "Класс окна, например steam_app_1234",
+                ),
+                self.t("Add", "Добавить"),
                 &self.whitelist_input,
                 Message::WhitelistInputChanged,
                 Message::AddWhitelistEntry,
@@ -122,14 +163,17 @@ impl SettingsApp {
         let battery: Vec<Element<'_, Message>> = vec![
             self.toggle_row(
                 SwitchId::BatterySaver,
-                "Экономить заряд",
-                "На батарее переключаться на более лёгкий профиль.",
+                self.t("Save battery", "Экономить заряд"),
+                self.t(
+                    "Switch to a lighter preset on battery.",
+                    "На батарее переключаться на более лёгкий профиль.",
+                ),
                 saver,
                 Message::BatterySaverToggled,
                 true,
             ),
             control_row(
-                "Профиль на батарее",
+                self.t("Battery preset", "Профиль на батарее"),
                 "",
                 pick_list(presets, Some(PresetChoice(p.battery_preset)), move |c| {
                     if saver {
@@ -146,7 +190,7 @@ impl SettingsApp {
             ),
             self.toggle_row(
                 SwitchId::BatteryNotify,
-                "Уведомлять о переключении",
+                self.t("Notify on switch", "Уведомлять о переключении"),
                 "",
                 p.battery_notify,
                 Message::BatteryNotifyToggled,
@@ -155,22 +199,31 @@ impl SettingsApp {
         ];
 
         column![
-            group("Частота кадров", frame_rate),
-            group("Полноэкранные приложения", fullscreen),
+            group(self.t("Frame rate", "Частота кадров"), frame_rate),
             group(
-                "Система",
+                self.t("Fullscreen apps", "Полноэкранные приложения"),
+                fullscreen,
+            ),
+            group(
+                self.t("System", "Система"),
                 vec![
                     self.toggle_row(
                         SwitchId::ShowInScreenshots,
-                        "Показывать на скриншотах и записи экрана",
-                        "Работает в KWin и Windows.",
+                        self.t(
+                            "Show in screenshots and screen recordings",
+                            "Показывать на скриншотах и записи экрана",
+                        ),
+                        self.t("Works on KWin and Windows.", "Работает в KWin и Windows."),
                         p.show_in_screenshots,
                         Message::ShowInScreenshotsToggled,
                         true,
                     ),
                     self.toggle_row(
                         SwitchId::PauseOnScreenLock,
-                        "Пауза при блокировке экрана",
+                        self.t(
+                            "Pause when the screen is locked",
+                            "Пауза при блокировке экрана",
+                        ),
                         "",
                         p.pause_on_screen_lock,
                         Message::PauseOnScreenLockToggled,
@@ -178,8 +231,8 @@ impl SettingsApp {
                     ),
                 ],
             ),
-            group("Батарея", battery),
-            group("Мониторы", self.monitor_rows()),
+            group(self.t("Battery", "Батарея"), battery),
+            group(self.t("Monitors", "Мониторы"), self.monitor_rows()),
         ]
         .spacing(24)
         .into()
@@ -189,12 +242,15 @@ impl SettingsApp {
         let mut col = column![
             row![
                 label_block(
-                    "Открытые окна",
-                    "Добавьте приложение в один из списков выше.",
+                    self.t("Open windows", "Открытые окна"),
+                    self.t(
+                        "Add an app to one of the lists above.",
+                        "Добавьте приложение в один из списков выше.",
+                    ),
                     true,
                 ),
                 btn(
-                    "Обновить",
+                    self.t("Refresh", "Обновить"),
                     Kind::Secondary,
                     self.daemon_connected.then_some(Message::FetchOpenWindows),
                 ),
@@ -206,9 +262,12 @@ impl SettingsApp {
 
         if self.open_window_classes.is_empty() {
             col = col.push(hint(if self.daemon_connected {
-                "Список пуст."
+                self.t("The list is empty.", "Список пуст.")
             } else {
-                "Доступно, когда демон запущен."
+                self.t(
+                    "Available while the daemon is running.",
+                    "Доступно, когда демон запущен.",
+                )
             }));
         }
         for class in &self.open_window_classes {
@@ -220,11 +279,11 @@ impl SettingsApp {
                         .width(Length::Fill)
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                     small_btn(
-                        "В исключения",
+                        self.t("Add to exceptions", "В исключения"),
                         Message::AddWindowClassFromPicker(class.clone()),
                     ),
                     small_btn(
-                        "Всегда на паузе",
+                        self.t("Always pause", "Всегда на паузе"),
                         Message::AddWindowClassToWhitelist(class.clone()),
                     ),
                 ]
@@ -237,7 +296,10 @@ impl SettingsApp {
 
     pub(crate) fn monitor_rows(&self) -> Vec<Element<'_, Message>> {
         if self.derived.monitors.is_empty() {
-            return vec![hint("Список мониторов появится, когда демон запущен.")];
+            return vec![hint(self.t(
+                "The monitor list appears while the daemon is running.",
+                "Список мониторов появится, когда демон запущен.",
+            ))];
         }
 
         self.derived
@@ -258,7 +320,7 @@ impl SettingsApp {
                     fps_segments(
                         m.fps_override,
                         move |v| Message::MonitorFpsCapChanged(fps_name.clone(), v),
-                        ("Как везде", 0),
+                        (self.t("Same as global", "Как везде"), 0),
                         false,
                         m.enabled,
                     ),

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::presets::{PresetKind, PresetTable, SnowQualitySettings};
-use crate::types::{PaceMode, SceneMode};
+use crate::types::{Language, PaceMode, SceneMode};
 
 /// Errors encountered while reading or writing configuration files.
 #[derive(Debug, Error)]
@@ -293,6 +293,7 @@ impl Default for MonitorOverride {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub language: Language,
     pub active_preset: PresetKind,
     pub scene: SceneConfig,
     pub quality: SnowQualitySettings,
@@ -306,6 +307,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         let mut cfg = Self {
+            language: Language::default(),
             active_preset: PresetKind::Mid,
             scene: SceneConfig::default(),
             quality: SnowQualitySettings::default(),

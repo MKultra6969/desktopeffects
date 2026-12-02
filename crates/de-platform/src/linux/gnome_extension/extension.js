@@ -33,6 +33,8 @@ export default class DesktopEffectsExtension extends Extension {
         this._lastSentMs = 0;
         this._sniWatchId = 0;
         this._panelButton = null;
+        this._language = 'eng';
+        this._menuLabelItems = [];
 
         // Exclude desktopeffects overlay windows from GNOME Overview.
         if (Workspace?.prototype?._isOverviewWindow) {
@@ -374,10 +376,81 @@ export default class DesktopEffectsExtension extends Extension {
         );
     }
 
+    _readLanguage() {
+        try {
+            const result = Gio.DBus.session.call_sync(
+                BRIDGE_SERVICE,
+                BRIDGE_PATH,
+                BRIDGE_IFACE,
+                'GetLanguage',
+                null,
+                new GLib.VariantType('(s)'),
+                Gio.DBusCallFlags.NO_AUTO_START,
+                500,
+                null
+            );
+            const [language] = result.deep_unpack();
+            return language === 'rus' ? 'rus' : 'eng';
+        } catch (_e) {
+            // Daemon not running yet: fall back to the saved config below.
+        }
+        try {
+            const path = GLib.build_filenamev([
+                GLib.get_user_config_dir(),
+                'desktopeffects',
+                'config.toml',
+            ]);
+            const [ok, contents] = GLib.file_get_contents(path);
+            if (ok && contents) {
+                const text = new TextDecoder().decode(contents);
+                const match = text.match(/^\s*language\s*=\s*"([^"]+)"/m);
+                if (match && match[1].toLowerCase() === 'rus') {
+                    return 'rus';
+                }
+            }
+        } catch (_e) {
+            // Missing or unreadable config defaults to English.
+        }
+        return 'eng';
+    }
+
+    _tr(en, ru) {
+        return this._language === 'rus' ? ru : en;
+    }
+
+    _addMenuAction(menu, en, ru, callback) {
+        const item = new PopupMenu.PopupMenuItem(this._tr(en, ru));
+        item.connect('activate', () => callback());
+        menu.addMenuItem(item);
+        this._menuLabelItems.push({item, en, ru});
+        return item;
+    }
+
+    _syncPanelMenuLanguage() {
+        const language = this._readLanguage();
+        if (language === this._language) {
+            return;
+        }
+        this._language = language;
+        for (const {item, en, ru} of this._menuLabelItems) {
+            const label = item.label;
+            if (!label) {
+                continue;
+            }
+            if (typeof label.set_text === 'function') {
+                label.set_text(this._tr(en, ru));
+            } else if ('text' in label) {
+                label.text = this._tr(en, ru);
+            }
+        }
+    }
+
     _ensurePanelButton() {
         if (this._panelButton) {
             return;
         }
+        this._language = this._readLanguage();
+        this._menuLabelItems = [];
         const button = new PanelMenu.Button(0.0, 'DesktopEffects', false);
         const icon = new St.Icon({
             icon_name: 'weather-snow-symbolic',
@@ -385,21 +458,44 @@ export default class DesktopEffectsExtension extends Extension {
         });
         button.add_child(icon);
 
-        button.menu.addAction('Пауза / Возобновить', () => {
+        this._addMenuAction(button.menu, 'Pause / Resume', 'Пауза / Возобновить', () => {
             this._sendCommand('toggle_pause', '');
         });
 
-        const sceneItem = new PopupMenu.PopupSubMenuMenuItem('Режим эффекта');
-        sceneItem.menu.addAction('Снег', () => this._sendCommand('set_scene', 'snow'));
-        sceneItem.menu.addAction('Дождь', () => this._sendCommand('set_scene', 'rain'));
-        sceneItem.menu.addAction('Микс (Снег + Дождь)', () => this._sendCommand('toggle_mix', ''));
+        const sceneItem = new PopupMenu.PopupSubMenuMenuItem(
+            this._tr('Effect mode', 'Режим эффекта')
+        );
+        this._menuLabelItems.push({
+            item: sceneItem,
+            en: 'Effect mode',
+            ru: 'Режим эффекта',
+        });
+        this._addMenuAction(sceneItem.menu, 'Snow', 'Снег', () =>
+            this._sendCommand('set_scene', 'snow')
+        );
+        this._addMenuAction(sceneItem.menu, 'Rain', 'Дождь', () =>
+            this._sendCommand('set_scene', 'rain')
+        );
+        this._addMenuAction(
+            sceneItem.menu,
+            'Mix (Snow + Rain)',
+            'Микс (Снег + Дождь)',
+            () => this._sendCommand('toggle_mix', '')
+        );
         button.menu.addMenuItem(sceneItem);
 
-        button.menu.addAction('Сдуть порывом ветра', () => {
+        this._addMenuAction(button.menu, 'Blow away', 'Сдуть порывом ветра', () => {
             this._sendCommand('blow_away', '');
         });
 
-        const presetsItem = new PopupMenu.PopupSubMenuMenuItem('Пресет качества');
+        const presetsItem = new PopupMenu.PopupSubMenuMenuItem(
+            this._tr('Graphics preset', 'Пресет графики')
+        );
+        this._menuLabelItems.push({
+            item: presetsItem,
+            en: 'Graphics preset',
+            ru: 'Пресет графики',
+        });
         for (const preset of ['Pentium', 'Low', 'Mid', 'High', 'SUPERMEGAULTRA']) {
             presetsItem.menu.addAction(preset, () => {
                 this._sendCommand('set_preset', preset);
@@ -407,12 +503,18 @@ export default class DesktopEffectsExtension extends Extension {
         }
         button.menu.addMenuItem(presetsItem);
 
-        button.menu.addAction('Настройки...', () => {
+        this._addMenuAction(button.menu, 'Settings...', 'Настройки...', () => {
             this._sendCommand('open_settings', '');
         });
         button.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-        button.menu.addAction('Выход', () => {
+        this._addMenuAction(button.menu, 'Quit', 'Выход', () => {
             this._sendCommand('quit', '');
+        });
+
+        button.menu.connect('open-state-changed', (_menu, open) => {
+            if (open) {
+                this._syncPanelMenuLanguage();
+            }
         });
 
         Main.panel.addToStatusArea('desktopeffects', button);
@@ -423,6 +525,7 @@ export default class DesktopEffectsExtension extends Extension {
         if (this._panelButton) {
             this._panelButton.destroy();
             this._panelButton = null;
+            this._menuLabelItems = [];
         }
     }
 

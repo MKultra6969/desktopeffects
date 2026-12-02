@@ -23,11 +23,11 @@ impl SettingsApp {
             page = page.push(self.scene_off_banner(false));
         }
         page.push(group(
-            "Струи",
+            self.t("Streaks", "Струи"),
             vec![
                 slider_row(
-                    "Интенсивность",
-                    "Только плотность падающих струй.",
+                    self.t("Intensity", "Интенсивность"),
+                    self.t("Falling-streak density only.", "Только плотность падающих струй."),
                     format!("{:.2}×", r.intensity),
                     0.0..=2.5,
                     r.intensity,
@@ -36,7 +36,7 @@ impl SettingsApp {
                     on,
                 ),
                 slider_row(
-                    "Размер капель",
+                    self.t("Drop size", "Размер капель"),
                     "",
                     format!("{:.2}×", r.drop_size),
                     0.5..=2.2,
@@ -46,7 +46,7 @@ impl SettingsApp {
                     on,
                 ),
                 slider_row(
-                    "Непрозрачность",
+                    self.t("Opacity", "Непрозрачность"),
                     "",
                     percent(r.opacity),
                     0.0..=1.0,
@@ -56,9 +56,12 @@ impl SettingsApp {
                     on,
                 ),
                 slider_row(
-                    "Сила ветра",
-                    "Собственный ветер дождя, не снежный.",
-                    format!("{:.0} px/с", r.wind_strength),
+                    self.t("Wind strength", "Сила ветра"),
+                    self.t(
+                        "Rain's own wind, independent of snow.",
+                        "Собственный ветер дождя, не снежный.",
+                    ),
+                    format!("{:.0} {}", r.wind_strength, self.t("px/s", "px/с")),
                     0.0..=300.0,
                     r.wind_strength,
                     1.0,
@@ -66,8 +69,8 @@ impl SettingsApp {
                     on,
                 ),
                 wide_slider(
-                    "Направление",
-                    format!("{deg:.0}° · {}", wind_compass(deg)),
+                    self.t("Direction", "Направление"),
+                    format!("{deg:.0}° · {}", wind_compass(deg, self.lang())),
                     slider_widget(
                         0.0..=180.0,
                         wind_slider_pos(deg),
@@ -78,19 +81,39 @@ impl SettingsApp {
                     .width(Length::Fill),
                     segmented(
                         vec![
-                            ("Влево", near(180.0), Message::RainWindDirectionChanged(180.0)),
-                            ("Влево-вниз", near(135.0), Message::RainWindDirectionChanged(135.0)),
-                            ("Вниз", near(90.0), Message::RainWindDirectionChanged(90.0)),
-                            ("Вправо-вниз", near(45.0), Message::RainWindDirectionChanged(45.0)),
-                            ("Вправо", near(0.0), Message::RainWindDirectionChanged(0.0)),
+                            (
+                                self.t("Left", "Влево"),
+                                near(180.0),
+                                Message::RainWindDirectionChanged(180.0),
+                            ),
+                            (
+                                self.t("Down-left", "Влево-вниз"),
+                                near(135.0),
+                                Message::RainWindDirectionChanged(135.0),
+                            ),
+                            (
+                                self.t("Down", "Вниз"),
+                                near(90.0),
+                                Message::RainWindDirectionChanged(90.0),
+                            ),
+                            (
+                                self.t("Down-right", "Вправо-вниз"),
+                                near(45.0),
+                                Message::RainWindDirectionChanged(45.0),
+                            ),
+                            (
+                                self.t("Right", "Вправо"),
+                                near(0.0),
+                                Message::RainWindDirectionChanged(0.0),
+                            ),
                         ],
                         on,
                     ),
                     on,
                 ),
                 slider_row(
-                    "Дымка",
-                    "Влажная пелена от ливня.",
+                    self.t("Mist", "Дымка"),
+                    self.t("Wet haze from the downpour.", "Влажная пелена от ливня."),
                     percent(r.mist_intensity),
                     0.0..=1.0,
                     r.mist_intensity,
@@ -101,11 +124,14 @@ impl SettingsApp {
             ],
         ))
         .push(group(
-            "Капли на окнах",
+            self.t("Window droplets", "Капли на окнах"),
             vec![
                 slider_row(
-                    "Мокрое стекло",
-                    "Частота и количество капель на окнах.",
+                    self.t("Wet glass", "Мокрое стекло"),
+                    self.t(
+                        "Window droplet spawn rate and count.",
+                        "Частота и количество капель на окнах.",
+                    ),
                     format!("{:.2}×", r.glass_density),
                     0.0..=2.0,
                     r.glass_density,
@@ -115,24 +141,33 @@ impl SettingsApp {
                 ),
                 self.toggle_row(
                     SwitchId::RainGlassDrops,
-                    "Стекающие капли",
-                    "Капли бегут по окнам и сливаются друг с другом.",
+                    self.t("Running droplets", "Стекающие капли"),
+                    self.t(
+                        "Droplets run down windows and merge.",
+                        "Капли бегут по окнам и сливаются друг с другом.",
+                    ),
                     r.glass_drops_enabled,
                     Message::RainGlassDropsToggled,
                     on,
                 ),
                 self.toggle_row(
                     SwitchId::RainSplashes,
-                    "Брызги",
-                    "Капли отскакивают от краёв окон и низа экрана.",
+                    self.t("Splashes", "Брызги"),
+                    self.t(
+                        "Droplets bounce off window edges and the bottom of the screen.",
+                        "Капли отскакивают от краёв окон и низа экрана.",
+                    ),
                     r.splashes_enabled,
                     Message::RainSplashesToggled,
                     on,
                 ),
                 self.toggle_row(
                     SwitchId::RainCursorWiper,
-                    "Курсор стирает капли",
-                    "Быстрое движение мыши сметает капли.",
+                    self.t("Cursor wipes droplets", "Курсор стирает капли"),
+                    self.t(
+                        "A fast pointer sweep wipes droplets away.",
+                        "Быстрое движение мыши сметает капли.",
+                    ),
                     r.cursor_wiper_enabled,
                     Message::RainCursorWiperToggled,
                     on,

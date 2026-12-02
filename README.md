@@ -6,6 +6,8 @@
 
 **GPU-accelerated, click-through desktop snow, rain, and atmospheric overlay for multi-monitor desktops.**
 
+**ENG** · [RUS](README.ru.md)
+
 [![Release](https://img.shields.io/github/v/release/MKultra6969/desktopeffects?include_prereleases&style=for-the-badge&logo=github&color=58a6ff&label=Release)](https://github.com/MKultra6969/desktopeffects/releases)
 [![License: WTFPL](https://img.shields.io/badge/License-WTFPL-brightgreen.svg?style=for-the-badge)](LICENSE)
 
@@ -42,6 +44,7 @@
   - **Battery saver:** Automatically switches to a lighter preset (default `Low`) on battery power and restores the previous preset on AC.
 - **5 Built-in Quality Presets:** `Pentium`, `Low`, `Mid`, `High`, and `SUPERMEGAULTRA` (plus automatic `Custom` when tweaked).
 - **Lightweight daemon + on-demand GUI (`iced`):** Background daemon with minimal memory footprint; `desktopeffects --settings` launches a single-instance native settings window over local IPC, alongside live hot-reload of `~/.config/desktopeffects/config.toml`.
+- **Two UI languages:** English (`ENG`, the default) and Russian (`RUS`), switchable in the settings window; the system tray and GNOME panel menus follow the same setting.
 
 ---
 
@@ -147,7 +150,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## Roadmap
 
-- [ ] Add English localization (`ENG` locale)
+- [x] Add English and Russian localization (`ENG` / `RUS`, English by default)
 - [ ] Rework settings UI/UX
 - [ ] Add a physics-based Christmas tree with the ability to decorate, drag, and throw it across all monitors
 - [x] Add the ability to pick up snowballs from snowdrifts and throw them

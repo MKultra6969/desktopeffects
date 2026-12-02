@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use de_core::config::SceneConfig;
 use de_core::presets::PresetKind;
+use de_core::types::Language;
 use futures_util::StreamExt;
 use tokio::runtime::Runtime;
 use zbus::Connection;
@@ -26,7 +27,7 @@ pub struct LinuxServices {
 }
 
 impl LinuxServices {
-    pub fn start(initial_preset: PresetKind) -> Result<Self, PlatformError> {
+    pub fn start(initial_preset: PresetKind, language: Language) -> Result<Self, PlatformError> {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
@@ -41,7 +42,8 @@ impl LinuxServices {
         let (lock_tx, lock_rx) = mpsc::channel();
         let (wallpaper_tx, wallpaper_rx) = mpsc::channel();
 
-        let tray_handle = spawn_tray_with_backoff(&runtime, false, initial_preset, tray_tx);
+        let tray_handle =
+            spawn_tray_with_backoff(&runtime, false, initial_preset, language, tray_tx);
         spawn_power_monitor(&runtime, power_tx);
         spawn_screensaver_monitor(&runtime, lock_tx);
         spawn_wallpaper_sampler(wallpaper_tx);
@@ -69,6 +71,12 @@ impl LinuxServices {
     pub fn sync_tray_scene(&self, scene: &SceneConfig) {
         if let Ok(guard) = self.tray_handle.lock() {
             guard.update_scene(&self.runtime, scene.clone());
+        }
+    }
+
+    pub fn sync_tray_language(&self, language: Language) {
+        if let Ok(guard) = self.tray_handle.lock() {
+            guard.update_language(&self.runtime, language);
         }
     }
 

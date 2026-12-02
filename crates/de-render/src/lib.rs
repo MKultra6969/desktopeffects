@@ -243,9 +243,9 @@ impl PaceHint {
 
     pub fn label_from_code(code: u32) -> &'static str {
         match code {
-            0 => "Calm (эконом)",
-            1 => "Lively (активно)",
-            2 => "Interactive (макс)",
+            0 => "Calm",
+            1 => "Lively",
+            2 => "Interactive",
             _ => "Fixed",
         }
     }

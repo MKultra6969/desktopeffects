@@ -24,11 +24,15 @@ impl SettingsApp {
             page = page.push(self.scene_off_banner(true));
         }
         page.push(group(
-            "Снежинки",
+            self.t("Snowflakes", "Снежинки"),
             vec![
                 slider_row(
-                    "Интенсивность",
-                    format!("≈{} частиц", format_thousands(approx_particles)),
+                    self.t("Intensity", "Интенсивность"),
+                    format!(
+                        "≈{} {}",
+                        format_thousands(approx_particles),
+                        self.t("particles", "частиц")
+                    ),
                     format!("{:.2}×", s.intensity),
                     0.0..=2.0,
                     s.intensity,
@@ -37,7 +41,7 @@ impl SettingsApp {
                     on,
                 ),
                 slider_row(
-                    "Размер",
+                    self.t("Size", "Размер"),
                     "",
                     format!("{:.1} px", s.flake_size_px),
                     1.5..=18.0,
@@ -47,7 +51,7 @@ impl SettingsApp {
                     on,
                 ),
                 slider_row(
-                    "Непрозрачность",
+                    self.t("Opacity", "Непрозрачность"),
                     "",
                     percent(s.opacity),
                     0.0..=1.0,
@@ -57,22 +61,25 @@ impl SettingsApp {
                     on,
                 ),
                 wide_slider(
-                    "Форма",
+                    self.t("Shape", "Форма"),
                     percent(s.style_mix),
                     slider_widget(0.0..=1.0, s.style_mix, 0.02, Message::StyleMixChanged, on)
                         .width(Length::Fill),
-                    scale_hints("Мягкие пятна", "Кристаллы"),
+                    scale_hints(
+                        self.t("Soft bokeh", "Мягкие пятна"),
+                        self.t("Crystals", "Кристаллы"),
+                    ),
                     on,
                 ),
             ],
         ))
         .push(group(
-            "Ветер",
+            self.t("Wind", "Ветер"),
             vec![
                 slider_row(
-                    "Сила",
+                    self.t("Strength", "Сила"),
                     "",
-                    format!("{:.0} px/с", s.wind_strength),
+                    format!("{:.0} {}", s.wind_strength, self.t("px/s", "px/с")),
                     -150.0..=150.0,
                     s.wind_strength,
                     1.0,
@@ -80,7 +87,7 @@ impl SettingsApp {
                     on,
                 ),
                 slider_row(
-                    "Порывистость",
+                    self.t("Gustiness", "Порывистость"),
                     "",
                     percent(s.gustiness),
                     0.0..=2.0,
@@ -90,8 +97,8 @@ impl SettingsApp {
                     on,
                 ),
                 wide_slider(
-                    "Направление",
-                    format!("{deg:.0}° · {}", wind_compass(deg)),
+                    self.t("Direction", "Направление"),
+                    format!("{deg:.0}° · {}", wind_compass(deg, self.lang())),
                     slider_widget(
                         0.0..=180.0,
                         wind_slider_pos(deg),
@@ -102,11 +109,31 @@ impl SettingsApp {
                     .width(Length::Fill),
                     segmented(
                         vec![
-                            ("Влево", near(180.0), Message::WindDirectionChanged(180.0)),
-                            ("Влево-вниз", near(135.0), Message::WindDirectionChanged(135.0)),
-                            ("Вниз", near(90.0), Message::WindDirectionChanged(90.0)),
-                            ("Вправо-вниз", near(45.0), Message::WindDirectionChanged(45.0)),
-                            ("Вправо", near(0.0), Message::WindDirectionChanged(0.0)),
+                            (
+                                self.t("Left", "Влево"),
+                                near(180.0),
+                                Message::WindDirectionChanged(180.0),
+                            ),
+                            (
+                                self.t("Down-left", "Влево-вниз"),
+                                near(135.0),
+                                Message::WindDirectionChanged(135.0),
+                            ),
+                            (
+                                self.t("Down", "Вниз"),
+                                near(90.0),
+                                Message::WindDirectionChanged(90.0),
+                            ),
+                            (
+                                self.t("Down-right", "Вправо-вниз"),
+                                near(45.0),
+                                Message::WindDirectionChanged(45.0),
+                            ),
+                            (
+                                self.t("Right", "Вправо"),
+                                near(0.0),
+                                Message::WindDirectionChanged(0.0),
+                            ),
                         ],
                         on,
                     ),

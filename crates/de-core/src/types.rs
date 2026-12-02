@@ -6,6 +6,25 @@ use std::time::Duration;
 
 use crate::presets::PresetKind;
 
+/// User interface language; English is the default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    Eng,
+    Rus,
+}
+
+impl Language {
+    /// Picks the string for this language; English comes first.
+    pub fn t(self, en: &'static str, ru: &'static str) -> &'static str {
+        match self {
+            Self::Eng => en,
+            Self::Rus => ru,
+        }
+    }
+}
+
 /// Physical monitor descriptor reported by the platform backend.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MonitorInfo {

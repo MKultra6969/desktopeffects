@@ -1,12 +1,12 @@
 //! Linux system tray (`ksni` StatusNotifierItem) with startup retry/backoff.
 
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use de_core::config::SceneConfig;
 use de_core::icon::{generate_snowflake_rgba, rgba_to_argb_pixmap};
 use de_core::presets::PresetKind;
-use de_core::types::SceneMode;
+use de_core::types::{Language, SceneMode};
 use ksni::TrayMethods;
 use tokio::runtime::Runtime;
 use zbus::Connection;
@@ -18,7 +18,21 @@ struct DesktopEffectsTray {
     paused: bool,
     preset: PresetKind,
     scene: SceneConfig,
+    language: Language,
     tx: mpsc::Sender<TrayCommand>,
+}
+
+impl DesktopEffectsTray {
+    fn tr(&self, en: &'static str, ru: &'static str) -> &'static str {
+        self.language.t(en, ru)
+    }
+
+    fn scene_label(&self, mode: SceneMode) -> &'static str {
+        match mode {
+            SceneMode::Snow => self.tr("Snow", "Снег"),
+            SceneMode::Rain => self.tr("Rain", "Дождь"),
+        }
+    }
 }
 
 impl ksni::Tray for DesktopEffectsTray {
@@ -46,12 +60,15 @@ impl ksni::Tray for DesktopEffectsTray {
 
     fn title(&self) -> String {
         let mode = if self.scene.mix_enabled {
-            "Снег + Дождь"
+            self.tr("Snow + Rain", "Снег + Дождь")
         } else {
-            self.scene.primary.label()
+            self.scene_label(self.scene.primary)
         };
         if self.paused {
-            format!("DesktopEffects — {mode} (Пауза)")
+            format!(
+                "DesktopEffects — {mode} ({})",
+                self.tr("Paused", "Пауза")
+            )
         } else {
             format!("DesktopEffects — {mode} ({})", self.preset.label())
         }
@@ -83,22 +100,24 @@ impl ksni::Tray for DesktopEffectsTray {
 
         let scene_options = vec![
             RadioItem {
-                label: "Снег".to_string(),
+                label: self.scene_label(SceneMode::Snow).to_string(),
                 ..Default::default()
             },
             RadioItem {
-                label: "Дождь".to_string(),
+                label: self.scene_label(SceneMode::Rain).to_string(),
                 ..Default::default()
             },
             RadioItem {
-                label: "Микс (Снег + Дождь)".to_string(),
+                label: self
+                    .tr("Mix (Snow + Rain)", "Микс (Снег + Дождь)")
+                    .to_string(),
                 ..Default::default()
             },
         ];
 
         vec![
             CheckmarkItem {
-                label: "Пауза".to_string(),
+                label: self.tr("Pause", "Пауза").to_string(),
                 checked: self.paused,
                 activate: Box::new(|this: &mut Self| {
                     this.paused = !this.paused;
@@ -108,7 +127,7 @@ impl ksni::Tray for DesktopEffectsTray {
             }
             .into(),
             SubMenu {
-                label: "Режим эффекта".to_string(),
+                label: self.tr("Effect mode", "Режим эффекта").to_string(),
                 submenu: vec![
                     RadioGroup {
                         selected: scene_idx,
@@ -137,7 +156,7 @@ impl ksni::Tray for DesktopEffectsTray {
             }
             .into(),
             StandardItem {
-                label: "Сдуть порывом ветра".to_string(),
+                label: self.tr("Blow away", "Сдуть порывом ветра").to_string(),
                 icon_name: "weather-windy".to_string(),
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.tx.send(TrayCommand::BlowAway);
@@ -146,7 +165,7 @@ impl ksni::Tray for DesktopEffectsTray {
             }
             .into(),
             SubMenu {
-                label: "Пресет графики".to_string(),
+                label: self.tr("Graphics preset", "Пресет графики").to_string(),
                 submenu: vec![
                     RadioGroup {
                         selected: selected_idx,
@@ -164,7 +183,7 @@ impl ksni::Tray for DesktopEffectsTray {
             }
             .into(),
             StandardItem {
-                label: "Настройки...".to_string(),
+                label: self.tr("Settings...", "Настройки...").to_string(),
                 icon_name: "preferences-system".to_string(),
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.tx.send(TrayCommand::OpenSettings);
@@ -174,7 +193,7 @@ impl ksni::Tray for DesktopEffectsTray {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "Перезагрузить конфиг".to_string(),
+                label: self.tr("Reload config", "Перезагрузить конфиг").to_string(),
                 icon_name: "view-refresh".to_string(),
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.tx.send(TrayCommand::ReloadConfig);
@@ -183,7 +202,7 @@ impl ksni::Tray for DesktopEffectsTray {
             }
             .into(),
             StandardItem {
-                label: "Выход".to_string(),
+                label: self.tr("Quit", "Выход").to_string(),
                 icon_name: "application-exit".to_string(),
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.tx.send(TrayCommand::Quit);
@@ -195,14 +214,28 @@ impl ksni::Tray for DesktopEffectsTray {
     }
 }
 
+/// Latest tray state; also kept while the tray is still spawning so early updates are not lost.
+#[derive(Debug, Clone, Default)]
+struct TraySnapshot {
+    paused: bool,
+    preset: PresetKind,
+    scene: SceneConfig,
+    language: Language,
+}
+
 /// Handle for updating the tray icon/menu state from the daemon loop.
 #[derive(Clone, Default)]
 pub struct TrayHandle {
     handle: Option<ksni::Handle<DesktopEffectsTray>>,
+    snapshot: Arc<Mutex<TraySnapshot>>,
 }
 
 impl TrayHandle {
     pub fn update(&self, runtime: &Runtime, paused: bool, preset: PresetKind) {
+        if let Ok(mut snapshot) = self.snapshot.lock() {
+            snapshot.paused = paused;
+            snapshot.preset = preset;
+        }
         let Some(handle) = self.handle.clone() else {
             return;
         };
@@ -217,6 +250,9 @@ impl TrayHandle {
     }
 
     pub fn update_scene(&self, runtime: &Runtime, scene: SceneConfig) {
+        if let Ok(mut snapshot) = self.snapshot.lock() {
+            snapshot.scene = scene.clone();
+        }
         let Some(handle) = self.handle.clone() else {
             return;
         };
@@ -224,6 +260,22 @@ impl TrayHandle {
             handle
                 .update(move |tray: &mut DesktopEffectsTray| {
                     tray.scene = scene;
+                })
+                .await;
+        });
+    }
+
+    pub fn update_language(&self, runtime: &Runtime, language: Language) {
+        if let Ok(mut snapshot) = self.snapshot.lock() {
+            snapshot.language = language;
+        }
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        runtime.spawn(async move {
+            handle
+                .update(move |tray: &mut DesktopEffectsTray| {
+                    tray.language = language;
                 })
                 .await;
         });
@@ -236,28 +288,50 @@ pub fn spawn_tray_with_backoff(
     runtime: &Runtime,
     initial_paused: bool,
     initial_preset: PresetKind,
+    initial_language: Language,
     cmd_tx: mpsc::Sender<TrayCommand>,
-) -> std::sync::Arc<std::sync::Mutex<TrayHandle>> {
-    let slot = std::sync::Arc::new(std::sync::Mutex::new(TrayHandle::default()));
-    let slot_clone = std::sync::Arc::clone(&slot);
+) -> Arc<Mutex<TrayHandle>> {
+    let snapshot = Arc::new(Mutex::new(TraySnapshot {
+        paused: initial_paused,
+        preset: initial_preset,
+        scene: SceneConfig::default(),
+        language: initial_language,
+    }));
+    let slot = Arc::new(Mutex::new(TrayHandle {
+        handle: None,
+        snapshot: Arc::clone(&snapshot),
+    }));
+    let slot_clone = Arc::clone(&slot);
 
     runtime.spawn(async move {
         let mut backoff = Duration::from_millis(250);
         for attempt in 1..=5 {
             let watcher_ready = has_status_notifier_watcher().await;
             if watcher_ready {
+                let state = snapshot.lock().map(|s| s.clone()).unwrap_or_default();
                 let tray = DesktopEffectsTray {
-                    paused: initial_paused,
-                    preset: initial_preset,
-                    scene: SceneConfig::default(),
+                    paused: state.paused,
+                    preset: state.preset,
+                    scene: state.scene.clone(),
+                    language: state.language,
                     tx: cmd_tx.clone(),
                 };
                 match tray.spawn().await {
                     Ok(handle) => {
                         tracing::info!(attempt, "StatusNotifierItem system tray registered");
                         if let Ok(mut guard) = slot_clone.lock() {
-                            guard.handle = Some(handle);
+                            guard.handle = Some(handle.clone());
                         }
+                        // Apply anything that changed between the snapshot and registration.
+                        let state = snapshot.lock().map(|s| s.clone()).unwrap_or_default();
+                        handle
+                            .update(move |tray: &mut DesktopEffectsTray| {
+                                tray.paused = state.paused;
+                                tray.preset = state.preset;
+                                tray.scene = state.scene;
+                                tray.language = state.language;
+                            })
+                            .await;
                         return;
                     }
                     Err(err) => {
@@ -292,4 +366,71 @@ async fn has_status_notifier_watcher() -> bool {
     dbus.name_has_owner("org.kde.StatusNotifierWatcher".try_into().unwrap())
         .await
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ksni::Tray as _;
+
+    fn tray(language: Language) -> DesktopEffectsTray {
+        let (tx, _rx) = mpsc::channel();
+        DesktopEffectsTray {
+            paused: false,
+            preset: PresetKind::Mid,
+            scene: SceneConfig::default(),
+            language,
+            tx,
+        }
+    }
+
+    fn labels(menu: &[ksni::MenuItem<DesktopEffectsTray>]) -> Vec<String> {
+        menu.iter()
+            .filter_map(|item| match item {
+                ksni::MenuItem::Standard(item) => Some(item.label.clone()),
+                ksni::MenuItem::Checkmark(item) => Some(item.label.clone()),
+                ksni::MenuItem::SubMenu(item) => Some(item.label.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn early_updates_are_kept_before_the_tray_spawns() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let handle = TrayHandle::default();
+        handle.update_language(&runtime, Language::Rus);
+        handle.update_scene(
+            &runtime,
+            SceneConfig {
+                primary: SceneMode::Rain,
+                mix_enabled: true,
+                secondary: SceneMode::Snow,
+            },
+        );
+        let snapshot = handle.snapshot.lock().expect("snapshot lock");
+        assert_eq!(snapshot.language, Language::Rus);
+        assert!(snapshot.scene.mix_enabled);
+        assert_eq!(snapshot.scene.primary, SceneMode::Rain);
+    }
+
+    #[test]
+    fn tray_menu_and_title_follow_the_ui_language() {
+        let english = tray(Language::Eng);
+        assert!(english.title().contains("Snow"));
+        let english_labels = labels(&english.menu());
+        assert!(english_labels.iter().any(|l| l == "Effect mode"));
+        assert!(!english_labels.iter().any(|l| {
+            l.chars()
+                .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+        }));
+
+        let russian = tray(Language::Rus);
+        assert!(russian.title().contains("Снег"));
+        let russian_labels = labels(&russian.menu());
+        assert!(russian_labels.iter().any(|l| l == "Режим эффекта"));
+    }
 }

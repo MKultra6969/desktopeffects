@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 use de_core::config::{AtmosphereConfig, Config, FullscreenAction, RainConfig, SnowConfig};
 use de_core::ipc::{IpcRequest, IpcResponse};
 use de_core::presets::PresetKind;
-use de_core::types::{MonitorInfo, PaceMode, RuntimeStatus, SceneMode};
+use de_core::types::{Language, MonitorInfo, PaceMode, RuntimeStatus, SceneMode};
 use iced::animation::Easing;
 use iced::keyboard::{self, key};
 use iced::time::Instant;
@@ -54,6 +54,7 @@ pub enum SwitchId {
 #[derive(Debug, Clone)]
 pub enum Message {
     SelectTab(Tab),
+    LanguageSelected(Language),
     PollDaemon,
     ApplyPreset(PresetKind),
     ResetSection,
@@ -305,6 +306,16 @@ impl SettingsApp {
         build_theme()
     }
 
+    /// Active UI language (English unless the user saved another one).
+    pub(crate) fn lang(&self) -> Language {
+        self.config.language
+    }
+
+    /// English/Russian string for the active UI language.
+    pub(crate) fn t(&self, en: &'static str, ru: &'static str) -> &'static str {
+        self.lang().t(en, ru)
+    }
+
     pub(crate) fn subscription(&self) -> Subscription<Message> {
         let animating = self.bar.is_animating(self.now)
             || self.switches.values().any(|a| a.is_animating(self.now));
@@ -424,7 +435,10 @@ impl SettingsApp {
                 self.live_in_flight = false;
                 self.daemon_connected = reply.is_ok();
                 if let Ok(IpcResponse::Error(err)) = reply {
-                    self.status_banner = format!("Не удалось применить: {err}");
+                    self.status_banner = format!(
+                        "{} {err}",
+                        self.t("Could not apply:", "Не удалось применить:")
+                    );
                 }
             }
             IpcOp::Save(snapshot) => {
@@ -438,12 +452,19 @@ impl SettingsApp {
                     }
                     Ok(IpcResponse::Error(err)) => {
                         self.daemon_connected = true;
-                        self.status_banner = format!("Не удалось сохранить: {err}");
+                        self.status_banner = format!(
+                            "{} {err}",
+                            self.t("Could not save:", "Не удалось сохранить:")
+                        );
                     }
                     Ok(_) => {
                         self.daemon_connected = true;
-                        self.status_banner =
-                            "Не удалось сохранить: неожиданный ответ демона".to_string();
+                        self.status_banner = self
+                            .t(
+                                "Could not save: unexpected daemon response",
+                                "Не удалось сохранить: неожиданный ответ демона",
+                            )
+                            .to_string();
                     }
                     Err(_) => {
                         // Daemon vanished mid-save: write the same snapshot directly.
@@ -454,7 +475,10 @@ impl SettingsApp {
                                 self.disk_mtime = config_mtime();
                             }
                             Err(err) => {
-                                self.status_banner = format!("Не удалось сохранить: {err}");
+                                self.status_banner = format!(
+                                    "{} {err}",
+                                    self.t("Could not save:", "Не удалось сохранить:")
+                                );
                             }
                         }
                     }
@@ -528,6 +552,12 @@ impl SettingsApp {
                     return Task::done(Message::FetchOpenWindows);
                 }
             }
+            Message::LanguageSelected(language) => {
+                if self.config.language != language {
+                    self.config.language = language;
+                    self.push_live_config();
+                }
+            }
             Message::PollDaemon => {
                 let mut should_focus = false;
                 if let Ok(rx) = self.focus_rx.lock() {
@@ -578,7 +608,10 @@ impl SettingsApp {
                     self.push_live_config();
                 }
                 Err(e) => {
-                    self.status_banner = format!("config.toml не читается: {e}");
+                    self.status_banner = format!(
+                        "{} {e}",
+                        self.t("Could not read config.toml:", "config.toml не читается:")
+                    );
                     self.bar_dismissed = false;
                 }
             },
@@ -659,7 +692,12 @@ impl SettingsApp {
                         self.saved = snapshot;
                         self.disk_mtime = config_mtime();
                     }
-                    Err(err) => self.status_banner = format!("Не удалось сохранить: {err}"),
+                    Err(err) => {
+                        self.status_banner = format!(
+                            "{} {err}",
+                            self.t("Could not save:", "Не удалось сохранить:")
+                        );
+                    }
                 }
                 self.finish_save();
             }
@@ -861,7 +899,10 @@ impl SettingsApp {
                         self.autostart_error = None;
                     }
                     Err(err) => {
-                        self.autostart_error = Some(format!("Не удалось изменить автозапуск: {err}"));
+                        self.autostart_error = Some(format!(
+                            "{} {err}",
+                            self.t("Could not change autostart:", "Не удалось изменить автозапуск:")
+                        ));
                     }
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -1071,10 +1112,21 @@ impl SettingsApp {
                     .unwrap_or(0);
                 let mut about = info
                     .get(name.as_str())
-                    .map(|m| format!("{}×{}, {:.0} Гц", m.width, m.height, m.refresh_hz))
-                    .unwrap_or_else(|| "Не подключён".to_string());
+                    .map(|m| {
+                        format!(
+                            "{}×{}, {:.0} {}",
+                            m.width,
+                            m.height,
+                            m.refresh_hz,
+                            self.t("Hz", "Гц")
+                        )
+                    })
+                    .unwrap_or_else(|| self.t("Not connected", "Не подключён").to_string());
                 if let Some((_, fps)) = self.status.per_monitor_fps.iter().find(|(n, _)| *n == name) {
-                    about = format!("{about} · сейчас {fps:.0} FPS");
+                    about = format!(
+                        "{about} · {} {fps:.0} FPS",
+                        self.t("now", "сейчас")
+                    );
                 }
                 MonitorRow {
                     name,

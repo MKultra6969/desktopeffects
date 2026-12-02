@@ -9,7 +9,7 @@ use std::sync::mpsc;
 
 use de_core::config::SceneConfig;
 use de_core::presets::PresetKind;
-use de_core::types::{MonitorInfo, SessionBackend};
+use de_core::types::{Language, MonitorInfo, SessionBackend};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
@@ -187,7 +187,7 @@ pub struct KdeWaylandOverlayBackend {
 impl KdeWaylandOverlayBackend {
     /// Connects to the Wayland compositor, creates overlay layer surfaces on all outputs,
     /// starts `KWinBridge`, tray, and UPower monitoring, and waits for initial configures.
-    pub fn connect(initial_preset: PresetKind) -> Result<Self, PlatformError> {
+    pub fn connect(initial_preset: PresetKind, language: Language) -> Result<Self, PlatformError> {
         let conn = Connection::connect_to_env().map_err(|e| {
             PlatformError::InitFailed(format!("failed to connect to Wayland display: {e}"))
         })?;
@@ -246,7 +246,7 @@ impl KdeWaylandOverlayBackend {
             "Initialized KDE Wayland layer-shell overlays"
         );
 
-        let services = LinuxServices::start(initial_preset)?;
+        let services = LinuxServices::start(initial_preset, language)?;
         let (kwin_tx, kwin_rx) = mpsc::channel();
         let kwin_bridge = match KWinBridgeHandle::start(services.runtime().clone(), kwin_tx) {
             Ok(bridge) => Some(bridge),
@@ -305,6 +305,10 @@ impl OverlayBackend for KdeWaylandOverlayBackend {
 
     fn sync_tray_scene(&self, scene: &SceneConfig) {
         self.services.sync_tray_scene(scene);
+    }
+
+    fn sync_tray_language(&mut self, language: Language) {
+        self.services.sync_tray_language(language);
     }
 
     fn set_show_in_screenshots(&mut self, show: bool) {

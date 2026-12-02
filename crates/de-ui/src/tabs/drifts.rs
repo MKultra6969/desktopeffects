@@ -17,10 +17,10 @@ impl SettingsApp {
             page = page.push(self.scene_off_banner(true));
         }
         page.push(group(
-            "Накопление",
+            self.t("Accumulation", "Накопление"),
             vec![
                 slider_row(
-                    "Скорость накопления",
+                    self.t("Accumulation rate", "Скорость накопления"),
                     "",
                     format!("{:.2}×", s.accumulation_rate),
                     0.0..=2.5,
@@ -30,7 +30,7 @@ impl SettingsApp {
                     on,
                 ),
                 slider_row(
-                    "Максимальная высота",
+                    self.t("Maximum height", "Максимальная высота"),
                     "",
                     format!("{:.0} px", s.max_drift_height_px),
                     0.0..=80.0,
@@ -40,7 +40,7 @@ impl SettingsApp {
                     on,
                 ),
                 slider_row(
-                    "Осыпание с краёв",
+                    self.t("Edge shedding", "Осыпание с краёв"),
                     "",
                     percent(s.avalanche_rate),
                     0.0..=2.0,
@@ -50,7 +50,7 @@ impl SettingsApp {
                     on,
                 ),
                 slider_row(
-                    "Таяние",
+                    self.t("Melting", "Таяние"),
                     "",
                     percent(s.melt_rate),
                     0.0..=1.5,
@@ -62,10 +62,10 @@ impl SettingsApp {
             ],
         ))
         .push(group(
-            "Курсор и окна",
+            self.t("Cursor and windows", "Курсор и окна"),
             vec![
                 slider_row(
-                    "Радиус курсора",
+                    self.t("Cursor radius", "Радиус курсора"),
                     "",
                     format!("{:.0} px", s.cursor_radius_px),
                     0.0..=250.0,
@@ -75,7 +75,7 @@ impl SettingsApp {
                     on,
                 ),
                 slider_row(
-                    "Сила курсора",
+                    self.t("Cursor force", "Сила курсора"),
                     "",
                     format!("{:.2}×", s.cursor_force),
                     0.0..=3.0,
@@ -85,8 +85,11 @@ impl SettingsApp {
                     on,
                 ),
                 slider_row(
-                    "Стряхивание окном",
-                    "Сколько снега слетает при перемещении окна.",
+                    self.t("Window shake", "Стряхивание окном"),
+                    self.t(
+                        "How much snow falls off when a window moves.",
+                        "Сколько снега слетает при перемещении окна.",
+                    ),
                     format!("{:.2}×", s.window_shake_sensitivity),
                     0.0..=3.0,
                     s.window_shake_sensitivity,
@@ -94,22 +97,28 @@ impl SettingsApp {
                     Message::ShakeSensitivityChanged,
                     on,
                 ),
-                hint("Снежок: Shift или ПКМ по сугробу; на KDE Wayland — Meta+Shift+B."),
+                hint(self.t(
+                    "Snowball: Shift or right-click a drift; on KDE Wayland use Meta+Shift+B.",
+                    "Снежок: Shift или ПКМ по сугробу; на KDE Wayland — Meta+Shift+B.",
+                )),
             ],
         ))
         .push(group(
-            "Вид",
+            self.t("Appearance", "Вид"),
             vec![
                 self.toggle_row(
                     SwitchId::RoundedCorners,
-                    "Скруглённые углы окон",
-                    "Снег повторяет форму углов.",
+                    self.t("Rounded window corners", "Скруглённые углы окон"),
+                    self.t(
+                        "Snow follows the corner shape.",
+                        "Снег повторяет форму углов.",
+                    ),
                     s.rounded_corners,
                     Message::RoundedCornersToggled,
                     on,
                 ),
                 slider_row(
-                    "Радиус скругления",
+                    self.t("Corner radius", "Радиус скругления"),
                     "",
                     format!("{:.0} px", s.corner_radius_px),
                     0.0..=18.0,
@@ -120,16 +129,19 @@ impl SettingsApp {
                 ),
                 self.toggle_row(
                     SwitchId::DriftSparkles,
-                    "Блеск на сугробах",
-                    "Редкие искры на гребнях.",
+                    self.t("Drift sparkle", "Блеск на сугробах"),
+                    self.t("Occasional sparks on the crests.", "Редкие искры на гребнях."),
                     s.drift_sparkles,
                     Message::DriftSparklesToggled,
                     on,
                 ),
                 self.toggle_row(
                     SwitchId::WallpaperTint,
-                    "Тени в цвет обоев",
-                    "Тени сугробов берут оттенок обоев.",
+                    self.t("Wallpaper-tinted shadows", "Тени в цвет обоев"),
+                    self.t(
+                        "Drift shadows take the wallpaper's tint.",
+                        "Тени сугробов берут оттенок обоев.",
+                    ),
                     s.wallpaper_shadow_tint,
                     Message::WallpaperShadowTintToggled,
                     on,

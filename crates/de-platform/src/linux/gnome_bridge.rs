@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use de_core::presets::PresetKind;
-use de_core::types::{CursorState, SceneMode, WindowRect};
+use de_core::types::{CursorState, Language, SceneMode, WindowRect};
 use tokio::runtime::Runtime;
 use zbus::{Connection, interface};
 
@@ -28,6 +28,7 @@ pub enum GnomeBridgeUpdate {
 struct GnomeBridgeState {
     prev_cursor: CursorState,
     last_update: Instant,
+    language: Language,
     tx: mpsc::Sender<GnomeBridgeUpdate>,
 }
 
@@ -59,6 +60,18 @@ impl GnomeBridgeIface {
     async fn request_snowball_pickup(&self) {
         if let Ok(guard) = self.state.lock() {
             let _ = guard.tx.send(GnomeBridgeUpdate::PickupSnowball);
+        }
+    }
+
+    async fn get_language(&self) -> String {
+        let language = self
+            .state
+            .lock()
+            .map(|state| state.language)
+            .unwrap_or_default();
+        match language {
+            Language::Eng => "eng".to_string(),
+            Language::Rus => "rus".to_string(),
         }
     }
 
@@ -96,28 +109,38 @@ impl GnomeBridgeIface {
 /// Owns the D-Bus service connection for `org.desktopeffects.GnomeBridge`.
 pub struct GnomeBridgeHandle {
     _conn: Connection,
+    state: Arc<Mutex<GnomeBridgeState>>,
 }
 
 impl GnomeBridgeHandle {
     pub fn start(
         runtime: &Arc<Runtime>,
         tx: mpsc::Sender<GnomeBridgeUpdate>,
+        language: Language,
     ) -> anyhow::Result<Self> {
         let state = Arc::new(Mutex::new(GnomeBridgeState {
             prev_cursor: CursorState::default(),
             last_update: Instant::now(),
+            language,
             tx,
         }));
 
+        let iface_state = Arc::clone(&state);
         let conn = runtime.block_on(async move {
             zbus::connection::Builder::session()
                 .name(GNOME_BRIDGE_SERVICE)
-                .serve_at(GNOME_BRIDGE_PATH, GnomeBridgeIface { state })
+                .serve_at(GNOME_BRIDGE_PATH, GnomeBridgeIface { state: iface_state })
                 .build()
                 .await
         })?;
 
         tracing::info!("Registered GNOME Shell D-Bus bridge org.desktopeffects.GnomeBridge");
-        Ok(Self { _conn: conn })
+        Ok(Self { _conn: conn, state })
+    }
+
+    pub fn set_language(&self, language: Language) {
+        if let Ok(mut state) = self.state.lock() {
+            state.language = language;
+        }
     }
 }

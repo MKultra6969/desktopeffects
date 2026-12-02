@@ -13,18 +13,21 @@ impl SettingsApp {
 
         column![
             group(
-                "Сосульки",
+                self.t("Icicles", "Сосульки"),
                 vec![
                     self.toggle_row(
                         SwitchId::Icicles,
-                        "Сосульки на окнах",
-                        "Ломаются при резком движении окна.",
+                        self.t("Window icicles", "Сосульки на окнах"),
+                        self.t(
+                            "Break when a window moves sharply.",
+                            "Ломаются при резком движении окна.",
+                        ),
                         a.icicles_enabled,
                         Message::IciclesToggled,
                         true,
                     ),
                     slider_row(
-                        "Максимальная длина",
+                        self.t("Maximum length", "Максимальная длина"),
                         "",
                         format!("{:.0} px", a.icicle_max_length_px),
                         6.0..=110.0,
@@ -36,18 +39,18 @@ impl SettingsApp {
                 ],
             ),
             group(
-                "Иней",
+                self.t("Frost", "Иней"),
                 vec![
                     self.toggle_row(
                         SwitchId::Frost,
-                        "Иней по краям экрана",
+                        self.t("Screen-edge frost", "Иней по краям экрана"),
                         "",
                         a.frost_enabled,
                         Message::FrostToggled,
                         true,
                     ),
                     slider_row(
-                        "Плотность",
+                        self.t("Density", "Плотность"),
                         "",
                         percent(a.frost_density),
                         0.0..=1.0,
@@ -59,11 +62,14 @@ impl SettingsApp {
                 ],
             ),
             group(
-                "Вьюга и освещение",
+                self.t("Blizzard and lighting", "Вьюга и освещение"),
                 vec![
                     slider_row(
-                        "Вьюга",
-                        "Снежная мгла поверх всего экрана.",
+                        self.t("Blizzard", "Вьюга"),
+                        self.t(
+                            "Snow haze over the whole screen.",
+                            "Снежная мгла поверх всего экрана.",
+                        ),
                         percent(a.fog_blizzard_intensity),
                         0.0..=1.0,
                         a.fog_blizzard_intensity,
@@ -73,8 +79,11 @@ impl SettingsApp {
                     ),
                     self.toggle_row(
                         SwitchId::TimeOfDay,
-                        "Оттенок по времени суток",
-                        "Теплее на рассвете и закате, холоднее ночью.",
+                        self.t("Time-of-day tint", "Оттенок по времени суток"),
+                        self.t(
+                            "Warmer at dawn and dusk, colder at night.",
+                            "Теплее на рассвете и закате, холоднее ночью.",
+                        ),
                         a.time_of_day_tint,
                         Message::TimeOfDayToggled,
                         true,

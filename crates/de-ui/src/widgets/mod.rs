@@ -372,12 +372,13 @@ pub(crate) fn wide_slider<'a>(
     .into()
 }
 
-/// Text field + "Добавить" + removable chips for an app-class list.
+/// Text field + add button + removable chips for an app-class list.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn list_editor<'a>(
     label: &'a str,
     hint_text: &'a str,
     placeholder: &'a str,
+    add_label: &'a str,
     input: &'a str,
     on_input: fn(String) -> Message,
     on_add: Message,
@@ -394,7 +395,7 @@ pub(crate) fn list_editor<'a>(
                 .size(13)
                 .padding([7, 10])
                 .style(styled_text_input),
-            btn("Добавить", Kind::Secondary, can_add.then_some(on_add)),
+            btn(add_label, Kind::Secondary, can_add.then_some(on_add)),
         ]
         .spacing(8)
         .align_y(Alignment::Center),

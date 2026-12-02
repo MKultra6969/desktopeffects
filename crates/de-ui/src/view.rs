@@ -1,6 +1,6 @@
 //! Top-level view: sidebar, save bar and the tab switch.
 
-use de_core::types::SceneMode;
+use de_core::types::{Language, SceneMode};
 use iced::widget::{button, column, container, float, mouse_area, row, scrollable, space, stack, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Vector, mouse};
 
@@ -12,22 +12,52 @@ use crate::theme::{
     CONTENT_MAX_WIDTH, SIDEBAR_WIDTH, BAR_CLEARANCE, BAR_SLIDE, Kind, fill_style,
     styled_scrollable, card_style, faded_button,
 };
-use crate::widgets::{status_dot, nav_item, soft_shadow, btn, icon_btn, compact_btn, label_block};
+use crate::widgets::{status_dot, nav_item, soft_shadow, btn, icon_btn, compact_btn, label_block, segmented};
 
 impl SettingsApp {
     pub(crate) fn view(&self) -> Element<'_, Message> {
         let (title, subtitle) = match self.tab {
-            Tab::General => ("Обзор", "Режим эффекта, качество графики и состояние."),
-            Tab::SnowPhysics => ("Снегопад", "Плотность, форма снежинок и ветер."),
-            Tab::DriftsAndInput => (
-                "Сугробы и курсор",
-                "Как снег копится на окнах и реагирует на мышь.",
+            Tab::General => (
+                self.t("Overview", "Обзор"),
+                self.t(
+                    "Effect mode, graphics quality and status.",
+                    "Режим эффекта, качество графики и состояние.",
+                ),
             ),
-            Tab::Rain => ("Дождь", "Струи, капли на окнах и брызги."),
-            Tab::Atmosphere => ("Атмосфера", "Сосульки, иней, вьюга и освещение."),
+            Tab::SnowPhysics => (
+                self.t("Snowfall", "Снегопад"),
+                self.t(
+                    "Density, flake shape and wind.",
+                    "Плотность, форма снежинок и ветер.",
+                ),
+            ),
+            Tab::DriftsAndInput => (
+                self.t("Drifts & cursor", "Сугробы и курсор"),
+                self.t(
+                    "How snow builds up on windows and reacts to the pointer.",
+                    "Как снег копится на окнах и реагирует на мышь.",
+                ),
+            ),
+            Tab::Rain => (
+                self.t("Rain", "Дождь"),
+                self.t(
+                    "Streaks, window droplets and splashes.",
+                    "Струи, капли на окнах и брызги.",
+                ),
+            ),
+            Tab::Atmosphere => (
+                self.t("Atmosphere", "Атмосфера"),
+                self.t(
+                    "Icicles, frost, blizzard and lighting.",
+                    "Сосульки, иней, вьюга и освещение.",
+                ),
+            ),
             Tab::Performance => (
-                "Производительность",
-                "Частота кадров, правила для приложений, батарея и мониторы.",
+                self.t("Performance", "Производительность"),
+                self.t(
+                    "Frame rate, app rules, battery and monitors.",
+                    "Частота кадров, правила для приложений, батарея и мониторы.",
+                ),
             ),
         };
 
@@ -44,7 +74,7 @@ impl SettingsApp {
         if let Some(i) = section_index(self.tab) {
             header = header.push(icon_btn(
                 Icon::Reset,
-                "Сбросить раздел",
+                self.t("Reset section", "Сбросить раздел"),
                 Kind::Ghost,
                 self.derived.section_dirty[i].then_some(Message::ResetSection),
             ));
@@ -127,16 +157,18 @@ impl SettingsApp {
         let content = if self.saved_at.is_some() {
             row![
                 icon(Icon::Check, fade(ACCENT_BRIGHT)),
-                text("Сохранено").size(13).color(fade(TEXT_PRIMARY)),
+                text(self.t("Saved", "Сохранено"))
+                    .size(13)
+                    .color(fade(TEXT_PRIMARY)),
             ]
             .spacing(8)
             .height(30)
             .align_y(Alignment::Center)
         } else {
             let question = if self.close_armed {
-                "Закрыть без сохранения?"
+                self.t("Close without saving?", "Закрыть без сохранения?")
             } else {
-                "Есть несохранённые изменения"
+                self.t("Unsaved changes", "Есть несохранённые изменения")
             };
             let (message, color) = if self.status_banner.is_empty() {
                 (question.to_string(), TEXT_PRIMARY)
@@ -152,13 +184,13 @@ impl SettingsApp {
             if self.close_armed {
                 bar_row
                     .push(
-                        button(text("Сохранить и закрыть").size(13))
+                        button(text(self.t("Save and close", "Сохранить и закрыть")).size(13))
                             .on_press(Message::SaveAndClose)
                             .padding([7, 14])
                             .style(faded_button(Kind::Primary, alpha)),
                     )
                     .push(
-                        button(text("Закрыть без сохранения").size(13))
+                        button(text(self.t("Close without saving", "Закрыть без сохранения")).size(13))
                             .on_press(Message::CloseWithoutSaving)
                             .padding([7, 14])
                             .style(faded_button(Kind::Ghost, alpha)),
@@ -172,13 +204,13 @@ impl SettingsApp {
             } else {
                 bar_row
                     .push(
-                        button(text("Сбросить").size(13))
+                        button(text(self.t("Discard", "Сбросить")).size(13))
                             .on_press(Message::DiscardChanges)
                             .padding([7, 14])
                             .style(faded_button(Kind::Ghost, alpha)),
                     )
                     .push(
-                        button(text("Сохранить").size(13))
+                        button(text(self.t("Save", "Сохранить")).size(13))
                             .on_press(Message::SaveConfig)
                             .padding([7, 14])
                             .style(faded_button(Kind::Primary, alpha)),
@@ -210,12 +242,16 @@ impl SettingsApp {
     pub(crate) fn view_sidebar(&self) -> Element<'_, Message> {
         let online = self.daemon_connected;
         let (status_label, dot) = if !online {
-            ("Демон не запущен".to_string(), TEXT_MUTED)
+            (self.t("Daemon not running", "Демон не запущен").to_string(), TEXT_MUTED)
         } else if self.status.paused {
-            ("На паузе".to_string(), STATUS_WARN)
+            (self.t("Paused", "На паузе").to_string(), STATUS_WARN)
         } else {
             (
-                format!("Работает · {:.0} FPS", self.status.average_fps),
+                format!(
+                    "{} · {:.0} FPS",
+                    self.t("Running", "Работает"),
+                    self.status.average_fps
+                ),
                 STATUS_ACTIVE,
             )
         };
@@ -231,27 +267,66 @@ impl SettingsApp {
         .padding([4, 10]);
 
         let nav = column![
-            nav_item(Icon::Overview, "Обзор", Tab::General, self.tab),
-            nav_item(Icon::Snow, "Снегопад", Tab::SnowPhysics, self.tab),
-            nav_item(Icon::Cursor, "Сугробы и курсор", Tab::DriftsAndInput, self.tab),
-            nav_item(Icon::Rain, "Дождь", Tab::Rain, self.tab),
-            nav_item(Icon::Atmosphere, "Атмосфера", Tab::Atmosphere, self.tab),
-            nav_item(Icon::Performance, "Производительность", Tab::Performance, self.tab),
+            nav_item(Icon::Overview, self.t("Overview", "Обзор"), Tab::General, self.tab),
+            nav_item(Icon::Snow, self.t("Snowfall", "Снегопад"), Tab::SnowPhysics, self.tab),
+            nav_item(
+                Icon::Cursor,
+                self.t("Drifts & cursor", "Сугробы и курсор"),
+                Tab::DriftsAndInput,
+                self.tab,
+            ),
+            nav_item(Icon::Rain, self.t("Rain", "Дождь"), Tab::Rain, self.tab),
+            nav_item(
+                Icon::Atmosphere,
+                self.t("Atmosphere", "Атмосфера"),
+                Tab::Atmosphere,
+                self.tab,
+            ),
+            nav_item(
+                Icon::Performance,
+                self.t("Performance", "Производительность"),
+                Tab::Performance,
+                self.tab,
+            ),
         ]
         .spacing(2);
+
+        let language = segmented(
+            vec![
+                (
+                    "ENG",
+                    self.lang() == Language::Eng,
+                    Message::LanguageSelected(Language::Eng),
+                ),
+                (
+                    "RUS",
+                    self.lang() == Language::Rus,
+                    Message::LanguageSelected(Language::Rus),
+                ),
+            ],
+            true,
+        );
 
         let controls = row![
             compact_btn(
                 if self.status.paused { Icon::Play } else { Icon::Pause },
-                if self.status.paused { "Пуск" } else { "Пауза" },
+                if self.status.paused {
+                    self.t("Resume", "Пуск")
+                } else {
+                    self.t("Pause", "Пауза")
+                },
                 online.then_some(Message::TogglePaused),
             ),
-            compact_btn(Icon::Wind, "Порыв", online.then_some(Message::BlowAway)),
+            compact_btn(
+                Icon::Wind,
+                self.t("Gust", "Порыв"),
+                online.then_some(Message::BlowAway),
+            ),
         ]
         .spacing(6);
 
         container(
-            column![status, nav, space::vertical(), controls]
+            column![status, nav, space::vertical(), language, controls]
                 .spacing(16)
                 .padding(10),
         )
@@ -267,21 +342,28 @@ impl SettingsApp {
     pub(crate) fn scene_off_banner(&self, snow: bool) -> Element<'_, Message> {
         let (title, enable, together) = if snow {
             (
-                "Снег выключен",
+                self.t("Snow is off", "Снег выключен"),
                 Message::SceneSelected(SceneMode::Snow),
-                "Вместе с дождём",
+                self.t("Mix with rain", "Вместе с дождём"),
             )
         } else {
             (
-                "Дождь выключен",
+                self.t("Rain is off", "Дождь выключен"),
                 Message::SceneSelected(SceneMode::Rain),
-                "Вместе со снегом",
+                self.t("Mix with snow", "Вместе со снегом"),
             )
         };
         container(
             row![
-                label_block(title, "Настройки ниже применятся, когда вы его включите.", true),
-                btn("Включить", Kind::Primary, Some(enable)),
+                label_block(
+                    title,
+                    self.t(
+                        "The settings below apply once you enable it.",
+                        "Настройки ниже применятся, когда вы его включите.",
+                    ),
+                    true,
+                ),
+                btn(self.t("Enable", "Включить"), Kind::Primary, Some(enable)),
                 btn(together, Kind::Secondary, Some(Message::MixToggled(true))),
             ]
             .spacing(8)
