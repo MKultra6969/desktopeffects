@@ -533,6 +533,12 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                                 last_config_mtime = read_config_mtime();
                             }
                             Err(err) => {
+                                // The live config was accepted; keep the tray and runtime policy
+                                // in sync even if persisting it failed.
+                                backend.sync_tray_state(applied_paused, config.active_preset);
+                                config_dirty = true;
+                                policy_dirty = true;
+                                caps_dirty = true;
                                 let _ = reply_tx.send(IpcResponse::Error(format!(
                                     "failed to save config: {err}"
                                 )));

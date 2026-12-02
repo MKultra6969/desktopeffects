@@ -343,11 +343,15 @@ impl OverlayBackend for GnomeWaylandOverlayBackend {
 /// Emits a one-time notification if installed for the first time in an active Wayland session.
 pub fn ensure_gnome_extension_installed(language: Language) -> GnomeExtensionStatus {
     let system_dir = PathBuf::from("/usr/share/gnome-shell/extensions").join(EXTENSION_UUID);
-    if system_dir.join("extension.js").exists() && system_dir.join("metadata.json").exists() {
-        return enable_and_check_gnome_extension(false, language);
-    }
+    let system_matches = fs::read_to_string(system_dir.join("extension.js"))
+        .is_ok_and(|js| js == EXTENSION_JS)
+        && fs::read_to_string(system_dir.join("metadata.json"))
+            .is_ok_and(|metadata| metadata == EXTENSION_METADATA);
 
     let Some(base_dirs) = BaseDirs::new() else {
+        if system_matches {
+            return enable_and_check_gnome_extension(false, language);
+        }
         return GnomeExtensionStatus::Error("unable to locate XDG data directory".to_string());
     };
     let user_dir = base_dirs
@@ -355,7 +359,19 @@ pub fn ensure_gnome_extension_installed(language: Language) -> GnomeExtensionSta
         .join("gnome-shell/extensions")
         .join(EXTENSION_UUID);
 
-    let first_install = !user_dir.join("extension.js").exists();
+    let user_js = user_dir.join("extension.js");
+    // A partial user directory still shadows the system copy, so repair it too.
+    let user_present = user_dir.exists();
+    let user_matches = fs::read_to_string(&user_js).is_ok_and(|js| js == EXTENSION_JS)
+        && fs::read_to_string(user_dir.join("metadata.json"))
+            .is_ok_and(|metadata| metadata == EXTENSION_METADATA);
+    // A stale user copy overrides a matching system copy, so only take the fast path
+    // when no user copy exists or the user copy is current.
+    if system_matches && (!user_present || user_matches) {
+        return enable_and_check_gnome_extension(false, language);
+    }
+
+    let first_install = !user_present;
 
     if let Err(err) = fs::create_dir_all(&user_dir) {
         return GnomeExtensionStatus::Error(format!("create extension dir: {err}"));
