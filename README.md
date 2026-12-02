@@ -51,7 +51,7 @@
 | **Linux X11** | `x11rb` ARGB32 + XFixes/Shape click-through | `_NET_CLIENT_LIST_STACKING`, RandR, `XIQueryPointer` | `StatusNotifierItem` (`ksni`) |
 | **Linux KDE Wayland** | `wlr-layer-shell` | Temporary runtime KWin D-Bus script (unloaded on exit) | `StatusNotifierItem` (`ksni`) |
 | **Linux GNOME Wayland** | `xdg-shell` + GNOME Shell 45–50 extension | Bundled `GnomeBridge` D-Bus extension (`desktopeffects@desktopeffects.org`) | Top-panel snowflake button (or AppIndicator) |
-| **Windows 10 / 11** | Win32 layered topmost toolwindow + DWM | `EnumDisplayMonitors`, `EnumWindows`, `GetCursorPos` | Native system tray + power status |
+| **Windows 10 / 11** | Win32 click-through + Direct3D 12 / DirectComposition | `EnumDisplayMonitors`, `EnumWindows`, `GetCursorPos` | Native system tray + power status |
 
 ---
 

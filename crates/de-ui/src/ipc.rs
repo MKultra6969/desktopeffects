@@ -49,9 +49,14 @@ pub fn send_daemon_request(request: IpcRequest) -> Result<IpcResponse, String> {
     exchange(stream, request)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn send_daemon_request(request: IpcRequest) -> Result<IpcResponse, String> {
+    de_core::ipc::windows::send_daemon_request(request).map_err(|error| error.to_string())
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn send_daemon_request(_request: IpcRequest) -> Result<IpcResponse, String> {
-    Err("Named Pipe IPC client not yet enabled on non-Unix OS".to_string())
+    Err("IPC client not enabled on this OS".to_string())
 }
 
 /// Async request to the daemon; the blocking socket I/O runs on tokio's blocking pool.
@@ -78,9 +83,20 @@ pub(crate) async fn request(request: IpcRequest) -> Result<IpcResponse, String> 
     }
 }
 
-#[cfg(all(not(unix), not(test)))]
+/// Named-pipe request; the blocking pipe client runs off the UI thread.
+#[cfg(all(windows, not(test)))]
+pub(crate) async fn request(request: IpcRequest) -> Result<IpcResponse, String> {
+    match tokio::task::spawn_blocking(move || de_core::ipc::windows::send_daemon_request(request))
+        .await
+    {
+        Ok(result) => result.map_err(|error| error.to_string()),
+        Err(error) => Err(format!("IPC task: {error}")),
+    }
+}
+
+#[cfg(all(not(any(unix, windows)), not(test)))]
 pub(crate) async fn request(_request: IpcRequest) -> Result<IpcResponse, String> {
-    Err("Named Pipe IPC client not yet enabled on non-Unix OS".to_string())
+    Err("IPC client not enabled on this OS".to_string())
 }
 
 #[cfg(unix)]
