@@ -1,5 +1,5 @@
 //! Native settings UI powered by `iced` (launched on demand via `--settings`).
-//! Communicates with the background `desktopeffects` daemon over the local IPC socket
+//! Communicates with the background `desktopeffects` daemon over local IPC
 //! for live parameter updates, open-window picking, and real-time FPS telemetry.
 
 use std::collections::{BTreeSet, HashMap};
@@ -634,6 +634,7 @@ impl SettingsApp {
         let mut status = RuntimeStatus::default();
         let config = match send_daemon_request(IpcRequest::GetState) {
             Ok(IpcResponse::State { config, status: st }) => {
+                tracing::debug!("Connected to the overlay daemon");
                 daemon_connected = true;
                 status = *st;
                 *config
@@ -641,18 +642,12 @@ impl SettingsApp {
             _ => Config::load_or_default().unwrap_or_default(),
         };
 
-        let status_banner = if daemon_connected {
-            "Live IPC активен".to_string()
-        } else {
-            "Демон не запущен".to_string()
-        };
-
         let app = Self {
             tab: Tab::General,
             config,
             status,
             daemon_connected,
-            status_banner,
+            status_banner: String::new(),
             blacklist_input: String::new(),
             whitelist_input: String::new(),
             open_window_classes: Vec::new(),
@@ -1255,6 +1250,13 @@ impl SettingsApp {
             "Сохранить конфиг"
         };
 
+        let status_banner = if !self.status_banner.is_empty() {
+            self.status_banner.as_str()
+        } else if self.daemon_connected {
+            "Live IPC активен"
+        } else {
+            "Нет связи с демоном"
+        };
         let mut dock_actions = row![
             button(text(save_label).size(13).width(Length::Fill).center())
                 .on_press(Message::SaveConfig)
@@ -1283,7 +1285,7 @@ impl SettingsApp {
                         } else {
                             STATUS_OK
                         }),
-                    text(&self.status_banner)
+                    text(status_banner)
                         .size(11)
                         .color(if self.dirty_unsaved {
                             STATUS_WARN
@@ -2657,9 +2659,14 @@ pub fn send_daemon_request(request: IpcRequest) -> Result<IpcResponse, String> {
     read_message::<_, IpcResponse>(&mut reader).map_err(|e| format!("read IPC: {e}"))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn send_daemon_request(request: IpcRequest) -> Result<IpcResponse, String> {
+    de_core::ipc::windows::send_daemon_request(request).map_err(|error| error.to_string())
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn send_daemon_request(_request: IpcRequest) -> Result<IpcResponse, String> {
-    Err("Named Pipe IPC client not yet enabled on non-Unix OS".to_string())
+    Err("IPC client not enabled on this OS".to_string())
 }
 
 #[cfg(unix)]

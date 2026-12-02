@@ -59,15 +59,15 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
-    /// Initializes a `wgpu` instance prioritizing Vulkan on Linux.
+    /// Initializes the graphics backend with a composited swapchain on Windows.
     pub fn new() -> Self {
-        let backends = if cfg!(target_os = "linux") {
-            Backends::VULKAN
-        } else {
-            Backends::PRIMARY
-        };
         let mut desc = InstanceDescriptor::new_without_display_handle();
-        desc.backends = backends;
+        if cfg!(target_os = "windows") {
+            desc.backends = Backends::DX12;
+            desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+        } else {
+            desc.backends = Backends::VULKAN;
+        }
         let instance = Instance::new(desc);
         Self {
             instance,
