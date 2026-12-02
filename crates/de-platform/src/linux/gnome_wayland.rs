@@ -361,16 +361,21 @@ pub fn ensure_gnome_extension_installed(language: Language) -> GnomeExtensionSta
         return GnomeExtensionStatus::Error(format!("create extension dir: {err}"));
     }
 
-    if let Err(err) = sync_file_if_changed(&user_dir.join("metadata.json"), EXTENSION_METADATA) {
-        return GnomeExtensionStatus::Error(format!("write metadata.json: {err}"));
-    }
+    let metadata_changed =
+        match sync_file_if_changed(&user_dir.join("metadata.json"), EXTENSION_METADATA) {
+            Ok(changed) => changed,
+            Err(err) => return GnomeExtensionStatus::Error(format!("write metadata.json: {err}")),
+        };
     let extension_js_changed = match sync_file_if_changed(&user_dir.join("extension.js"), EXTENSION_JS)
     {
         Ok(changed) => changed,
         Err(err) => return GnomeExtensionStatus::Error(format!("write extension.js: {err}")),
     };
 
-    enable_and_check_gnome_extension(first_install || extension_js_changed, language)
+    enable_and_check_gnome_extension(
+        first_install || metadata_changed || extension_js_changed,
+        language,
+    )
 }
 
 /// Writes `expected` when the file differs; returns whether the file was rewritten.
@@ -408,6 +413,10 @@ fn enable_and_check_gnome_extension(needs_reload: bool, language: Language) -> G
             return GnomeExtensionStatus::Active;
         }
         if stdout.contains("State: INITIALIZED") || stdout.contains("State: DISABLED") {
+            if needs_reload {
+                notify_relogin_required(language);
+                return GnomeExtensionStatus::NeedsRelogin;
+            }
             return GnomeExtensionStatus::Disabled;
         }
     } else if needs_reload {
