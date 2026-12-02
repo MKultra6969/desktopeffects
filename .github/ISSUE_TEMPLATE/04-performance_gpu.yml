@@ -1,0 +1,50 @@
+name: Performance & GPU Issue
+description: Report high CPU/GPU/VRAM usage, low FPS, adaptive pacing stutter, or Vulkan/wgpu backend errors
+title: "[Perf/GPU]: "
+labels: ["performance", "gpu", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Report framerate drops, stuttering, excessive power drain, battery-policy issues, or `wgpu`/Vulkan device & shader errors.
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU & Driver Version
+      placeholder: e.g., NVIDIA RTX 3060 (565.77), Intel Xe (Mesa 24.2), AMD RADV
+    validations:
+      required: true
+
+  - type: dropdown
+    id: preset
+    attributes:
+      label: Preset & Pacing Mode
+      multiple: true
+      options:
+        - Pentium
+        - Low
+        - Mid
+        - High
+        - SUPERMEGAULTRA
+        - Custom
+        - Adaptive Pace
+        - Fixed FPS
+    validations:
+      required: true
+
+  - type: textarea
+    id: metrics
+    attributes:
+      label: Observed Metrics
+      description: Share observed FPS, GPU/CPU usage, VRAM, or power draw (e.g., from `--settings` Performance tab, `nvtop`, `radeontop`, `btop`).
+      placeholder: e.g., 18 FPS on Mid preset with 1440p monitor; GPU usage stays at 45% when idle.
+    validations:
+      required: true
+
+  - type: textarea
+    id: config_and_logs
+    attributes:
+      label: Config & Debug Logs
+      description: Paste relevant sections of `~/.config/desktopeffects/config.toml` and `desktopeffects --debug` output.
+      render: shell

@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::sync::mpsc;
 
+use de_core::config::SceneConfig;
 use de_core::presets::PresetKind;
 use de_core::types::{MonitorInfo, SessionBackend};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
@@ -297,6 +298,16 @@ impl OverlayBackend for KdeWaylandOverlayBackend {
 
     fn sync_tray_state(&self, paused: bool, preset: PresetKind) {
         self.services.sync_tray(paused, preset);
+    }
+
+    fn sync_tray_scene(&self, scene: &SceneConfig) {
+        self.services.sync_tray_scene(scene);
+    }
+
+    fn set_show_in_screenshots(&mut self, show: bool) {
+        if let Some(bridge) = &self._kwin_bridge {
+            bridge.set_show_in_screenshots(show);
+        }
     }
 
     fn ack_surface_destroyed(&mut self, monitor_id: u64) {

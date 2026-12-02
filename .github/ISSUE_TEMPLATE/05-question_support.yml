@@ -1,0 +1,19 @@
+name: Question / Setup Help
+description: Ask about installation, configuration, GNOME extension activation, or CLI usage
+title: "[Question]: "
+labels: ["question"]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: What do you need help with?
+      description: Describe your question or setup blocker clearly.
+      placeholder: e.g., How do I enable the GNOME extension after installing the tar.gz bundle?
+    validations:
+      required: true
+
+  - type: input
+    id: system
+    attributes:
+      label: OS / Desktop Environment
+      placeholder: e.g., Fedora 41 GNOME Wayland, Alpine Linux musl, Windows 11

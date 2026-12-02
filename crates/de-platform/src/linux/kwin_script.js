@@ -1,17 +1,22 @@
 // Event-driven KWin 5/6 bridge script for desktopeffects.
-// Emits window stacking order, geometry, states, and cursor coordinates over D-Bus
-// to org.desktopeffects.KWinBridge (/Bridge).
+// Emits window stacking order, geometry, workspace/maximized states, and cursor coordinates over D-Bus
+// to org.desktopeffects.KWinBridge (/Bridge), applies screenshot capture exclusion to own overlays,
+// and backs off if the daemon disappears (circuit breaker).
 
 (function () {
     const DBUS_SERVICE = "org.desktopeffects.KWinBridge";
     const DBUS_PATH = "/Bridge";
     const DBUS_IFACE = "org.desktopeffects.KWinBridge";
     const THROTTLE_MS = 16;
+    const BACKOFF_MS = 30000;
+    const MAX_UNANSWERED = 5;
 
     const trackedWindows = new Set();
     let lastSendMs = 0;
     let pendingTimer = null;
     let dirty = false;
+    let unanswered = 0;
+    let showInScreenshots = false;
 
     function getAllWindows() {
         if (typeof workspace.stackingOrder !== "undefined" && workspace.stackingOrder) {
@@ -24,6 +29,50 @@
             return workspace.clientList();
         }
         return [];
+    }
+
+    function isOwnOverlay(w, appClass, caption) {
+        if (
+            appClass === "desktopeffects" ||
+            appClass === "org.desktopeffects.overlay" ||
+            caption.indexOf("desktopeffects-overlay-") === 0
+        ) {
+            return true;
+        }
+        return false;
+    }
+
+    function applyCapturePrivacy(w) {
+        try {
+            if (typeof w.excludeFromCapture !== "undefined") {
+                w.excludeFromCapture = !showInScreenshots;
+            }
+        } catch (_e) {
+            // Older KWin versions may not expose excludeFromCapture.
+        }
+    }
+
+    function isWindowOnOtherDesktop(w) {
+        if (w.onAllDesktops) {
+            return false;
+        }
+        if (Array.isArray(w.desktops) && workspace.currentDesktop) {
+            return w.desktops.indexOf(workspace.currentDesktop) === -1;
+        }
+        if (typeof w.desktop === "number" && typeof workspace.currentDesktop === "number") {
+            return w.desktop !== -1 && w.desktop !== workspace.currentDesktop;
+        }
+        return false;
+    }
+
+    function isWindowMaximized(w) {
+        if (w.fullScreen) {
+            return true;
+        }
+        if (typeof w.maximizeMode === "number") {
+            return w.maximizeMode >= 3;
+        }
+        return false;
     }
 
     function sendSnapshotNow() {
@@ -41,10 +90,15 @@
 
             const appClass = String(w.resourceClass || w.resourceName || "");
             const caption = String(w.caption || "");
+            if (isOwnOverlay(w, appClass, caption)) {
+                applyCapturePrivacy(w);
+                continue;
+            }
+
+            // Filter invisible utility/screencast bridge windows so snow never rests in mid-air.
             if (
-                appClass === "desktopeffects" ||
-                appClass === "org.desktopeffects.overlay" ||
-                caption.indexOf("desktopeffects-overlay-") === 0
+                (typeof w.opacity === "number" && w.opacity < 0.05) ||
+                appClass === "xwaylandvideobridge"
             ) {
                 continue;
             }
@@ -68,6 +122,8 @@
                 is_minimized: Boolean(w.minimized),
                 is_fullscreen: Boolean(w.fullScreen),
                 is_desktop_or_panel: isDesktopOrPanel,
+                is_maximized: isWindowMaximized(w),
+                is_on_other_desktop: isWindowOnOtherDesktop(w),
                 app_class: appClass
             });
         }
@@ -79,16 +135,33 @@
             cursor_y: Number(cpos.y || 0)
         });
 
+        unanswered = Math.min(unanswered + 1, MAX_UNANSWERED + 1);
         try {
-            callDBus(DBUS_SERVICE, DBUS_PATH, DBUS_IFACE, "UpdateState", payload);
+            callDBus(DBUS_SERVICE, DBUS_PATH, DBUS_IFACE, "UpdateState", payload, function (allowCapture) {
+                unanswered = 0;
+                if (typeof allowCapture === "boolean" && allowCapture !== showInScreenshots) {
+                    showInScreenshots = allowCapture;
+                    const all = getAllWindows();
+                    for (let j = 0; j < all.length; j++) {
+                        const win = all[j];
+                        if (!win || win.deleted) continue;
+                        const ac = String(win.resourceClass || win.resourceName || "");
+                        const cap = String(win.caption || "");
+                        if (isOwnOverlay(win, ac, cap)) {
+                            applyCapturePrivacy(win);
+                        }
+                    }
+                }
+            });
         } catch (_e) {
             // Daemon may be shutting down.
         }
     }
 
     function scheduleSnapshot() {
+        const minInterval = unanswered >= MAX_UNANSWERED ? BACKOFF_MS : THROTTLE_MS;
         const now = Date.now();
-        if (now - lastSendMs >= THROTTLE_MS) {
+        if (now - lastSendMs >= minInterval) {
             if (pendingTimer && pendingTimer.active) {
                 pendingTimer.stop();
             }
@@ -100,7 +173,6 @@
         if (!pendingTimer) {
             try {
                 pendingTimer = new QTimer();
-                pendingTimer.interval = THROTTLE_MS;
                 pendingTimer.singleShot = true;
                 pendingTimer.timeout.connect(function () {
                     if (dirty) {
@@ -111,8 +183,11 @@
                 pendingTimer = null;
             }
         }
-        if (pendingTimer && !pendingTimer.active) {
-            pendingTimer.start();
+        if (pendingTimer) {
+            pendingTimer.interval = minInterval;
+            if (!pendingTimer.active) {
+                pendingTimer.start();
+            }
         }
     }
 
@@ -120,6 +195,12 @@
         if (!w) {
             return;
         }
+        const appClass = String(w.resourceClass || w.resourceName || "");
+        const caption = String(w.caption || "");
+        if (isOwnOverlay(w, appClass, caption)) {
+            applyCapturePrivacy(w);
+        }
+
         const key = String(w.internalId || w.windowId || "");
         if (!key || trackedWindows.has(key)) {
             return;
@@ -134,6 +215,18 @@
         }
         if (w.fullScreenChanged) {
             w.fullScreenChanged.connect(scheduleSnapshot);
+        }
+        if (w.desktopsChanged) {
+            w.desktopsChanged.connect(scheduleSnapshot);
+        }
+        if (w.desktopPresenceChanged) {
+            w.desktopPresenceChanged.connect(scheduleSnapshot);
+        }
+        if (w.maximizedChanged) {
+            w.maximizedChanged.connect(scheduleSnapshot);
+        }
+        if (w.opacityChanged) {
+            w.opacityChanged.connect(scheduleSnapshot);
         }
         if (w.closed) {
             w.closed.connect(function () {
@@ -178,6 +271,9 @@
         });
     }
 
+    if (workspace.currentDesktopChanged) {
+        workspace.currentDesktopChanged.connect(scheduleSnapshot);
+    }
     if (workspace.stackingOrderChanged) {
         workspace.stackingOrderChanged.connect(scheduleSnapshot);
     }

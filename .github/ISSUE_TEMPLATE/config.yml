@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation & Setup Guide
+    url: https://github.com/MKultra6969/desktopeffects#readme
+    about: Check installation steps, GNOME extension setup, CLI flags, and presets before opening an issue.
+  - name: Releases & Prebuilt Bundles
+    url: https://github.com/MKultra6969/desktopeffects/releases
+    about: Download the latest Linux glibc / musl release bundles and check release notes.

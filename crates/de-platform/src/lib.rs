@@ -5,8 +5,11 @@
 pub mod linux;
 pub mod windows;
 
+use de_core::config::SceneConfig;
 use de_core::presets::PresetKind;
-use de_core::types::{CursorState, GnomeExtensionStatus, MonitorInfo, SessionBackend, WindowRect};
+use de_core::types::{
+    CursorState, GnomeExtensionStatus, MonitorInfo, SceneMode, SessionBackend, WindowRect,
+};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use thiserror::Error;
 
@@ -45,6 +48,9 @@ pub enum TrayCommand {
     TogglePaused,
     SetPaused(bool),
     SelectPreset(PresetKind),
+    SelectScene(SceneMode),
+    ToggleMix,
+    BlowAway,
     OpenSettings,
     ReloadConfig,
     Quit,
@@ -70,6 +76,10 @@ pub enum OverlayEvent {
     CursorUpdated(CursorState),
     /// System AC/battery status changed (`true` = running on battery).
     BatteryChanged(bool),
+    /// Desktop screen lock / screensaver status changed (`true` = screen locked).
+    ScreenLockedChanged(bool),
+    /// Averaged lower-quarter wallpaper tint color `[r, g, b]` in `0.0..=1.0`.
+    WallpaperTintUpdated([f32; 3]),
     /// User clicked an item in the tray or GNOME panel indicator.
     TrayCommand(TrayCommand),
     /// GNOME Shell extension state updated.
@@ -92,6 +102,12 @@ pub trait OverlayBackend {
 
     /// Updates tray/panel menu state (pause checkmark and active preset radio item).
     fn sync_tray_state(&self, _paused: bool, _preset: PresetKind) {}
+
+    /// Updates tray/panel active weather scene & mix state.
+    fn sync_tray_scene(&self, _scene: &SceneConfig) {}
+
+    /// Updates whether the overlay is visible in screenshots / screen captures.
+    fn set_show_in_screenshots(&mut self, _show: bool) {}
 
     /// Releases the retired native window/surface once its `wgpu::Surface` has been dropped.
     fn ack_surface_destroyed(&mut self, monitor_id: u64);

@@ -6,6 +6,7 @@ use std::num::{NonZeroI32, NonZeroU32};
 use std::ptr::NonNull;
 use std::time::Instant;
 
+use de_core::config::SceneConfig;
 use de_core::policy::update_cursor_velocity;
 use de_core::presets::PresetKind;
 use de_core::types::{CursorState, MonitorInfo, SessionBackend, WindowRect};
@@ -388,6 +389,7 @@ impl X11OverlayBackend {
             is_fullscreen,
             is_desktop_or_panel,
             app_class,
+            ..Default::default()
         })
     }
 
@@ -493,6 +495,10 @@ impl OverlayBackend for X11OverlayBackend {
 
     fn sync_tray_state(&self, paused: bool, preset: PresetKind) {
         self.services.sync_tray(paused, preset);
+    }
+
+    fn sync_tray_scene(&self, scene: &SceneConfig) {
+        self.services.sync_tray_scene(scene);
     }
 
     fn ack_surface_destroyed(&mut self, monitor_id: u64) {

@@ -15,6 +15,10 @@ pub struct BridgeWindow {
     pub is_minimized: bool,
     pub is_fullscreen: bool,
     pub is_desktop_or_panel: bool,
+    #[serde(default)]
+    pub is_maximized: bool,
+    #[serde(default)]
+    pub is_on_other_desktop: bool,
     pub app_class: String,
 }
 
@@ -58,6 +62,8 @@ pub fn convert_bridge_payload(
             is_minimized: w.is_minimized,
             is_fullscreen: w.is_fullscreen,
             is_desktop_or_panel: w.is_desktop_or_panel,
+            is_maximized: w.is_maximized,
+            is_on_other_desktop: w.is_on_other_desktop,
             app_class: w.app_class,
         })
         .collect();

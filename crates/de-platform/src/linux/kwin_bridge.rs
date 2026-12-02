@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -33,16 +34,18 @@ struct KWinBridgeState {
 
 struct KWinBridgeIface {
     state: Arc<Mutex<KWinBridgeState>>,
+    show_in_screenshots: Arc<AtomicBool>,
 }
 
 #[interface(name = "org.desktopeffects.KWinBridge")]
 impl KWinBridgeIface {
-    async fn update_state(&self, payload_json: &str) {
+    async fn update_state(&self, payload_json: &str) -> bool {
+        let show = self.show_in_screenshots.load(Ordering::Relaxed);
         let payload: BridgePayload = match serde_json::from_str(payload_json) {
             Ok(p) => p,
             Err(err) => {
                 tracing::warn!(?err, "Invalid JSON payload received from KWin bridge script");
-                return;
+                return show;
             }
         };
 
@@ -54,6 +57,7 @@ impl KWinBridgeIface {
         let (windows, cursor) = convert_bridge_payload(payload, guard.prev_cursor, dt);
         guard.prev_cursor = cursor;
         let _ = guard.tx.send(KWinBridgeUpdate::State { windows, cursor });
+        show
     }
 }
 
@@ -64,6 +68,7 @@ pub struct KWinBridgeHandle {
     conn: Option<Connection>,
     script_id: Option<i32>,
     script_path: PathBuf,
+    show_in_screenshots: Arc<AtomicBool>,
 }
 
 impl KWinBridgeHandle {
@@ -76,6 +81,8 @@ impl KWinBridgeHandle {
         let script_path = runtime_script_path();
         fs::write(&script_path, KWIN_SCRIPT_SOURCE)?;
 
+        let show_in_screenshots = Arc::new(AtomicBool::new(false));
+        let show_clone = Arc::clone(&show_in_screenshots);
         let state = Arc::new(Mutex::new(KWinBridgeState {
             prev_cursor: CursorState::default(),
             last_update: Instant::now(),
@@ -86,7 +93,13 @@ impl KWinBridgeHandle {
         let (conn, script_id) = runtime.block_on(async move {
             let conn = zbus::connection::Builder::session()
                 .name(KWIN_BRIDGE_SERVICE)
-                .serve_at(KWIN_BRIDGE_PATH, KWinBridgeIface { state })
+                .serve_at(
+                    KWIN_BRIDGE_PATH,
+                    KWinBridgeIface {
+                        state,
+                        show_in_screenshots: show_clone,
+                    },
+                )
                 .build()
                 .await?;
 
@@ -108,7 +121,12 @@ impl KWinBridgeHandle {
             conn: Some(conn),
             script_id: Some(script_id),
             script_path,
+            show_in_screenshots,
         })
+    }
+
+    pub fn set_show_in_screenshots(&self, show: bool) {
+        self.show_in_screenshots.store(show, Ordering::Relaxed);
     }
 
     /// Explicitly stops and unloads the KWin script.

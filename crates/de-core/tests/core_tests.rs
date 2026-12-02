@@ -165,6 +165,7 @@ fn ipc_protocol_roundtrip_over_stream() {
         status: Box::new(RuntimeStatus {
             backend: SessionBackend::KdeWayland,
             paused: false,
+            screen_locked: false,
             on_battery: false,
             effective_preset: PresetKind::Mid,
             average_fps: 143.8,
@@ -172,6 +173,7 @@ fn ipc_protocol_roundtrip_over_stream() {
             active_monitors: vec![],
             gnome_extension_status: GnomeExtensionStatus::NotApplicable,
             fullscreen_paused_by: None,
+            current_pace: "Calm".into(),
         }),
     };
     let bytes = encode_message(&resp).expect("encode response");
@@ -196,6 +198,7 @@ fn window_rect_and_cursor_state_serialize_cleanly() {
         is_fullscreen: false,
         is_desktop_or_panel: false,
         app_class: "org.kde.konsole".to_string(),
+        ..Default::default()
     };
     let json = serde_json::to_string(&win).unwrap();
     let parsed: WindowRect = serde_json::from_str(&json).unwrap();
@@ -232,6 +235,7 @@ fn policy_handles_fullscreen_blacklist_whitelist_and_battery() {
             is_fullscreen: true,
             is_desktop_or_panel: true,
             app_class: "plasmashell".into(),
+            ..Default::default()
         },
         WindowRect {
             id: 2,
@@ -244,6 +248,7 @@ fn policy_handles_fullscreen_blacklist_whitelist_and_battery() {
             is_fullscreen: true,
             is_desktop_or_panel: false,
             app_class: "VLC".into(),
+            ..Default::default()
         },
     ];
 
@@ -302,6 +307,7 @@ fn occlusion_and_cursor_velocity_compute_correctly() {
         is_fullscreen: false,
         is_desktop_or_panel: false,
         app_class: "firefox".into(),
+        ..Default::default()
     };
     let upper = WindowRect {
         id: 2,
@@ -314,6 +320,7 @@ fn occlusion_and_cursor_velocity_compute_correctly() {
         is_fullscreen: false,
         is_desktop_or_panel: false,
         app_class: "konsole".into(),
+        ..Default::default()
     };
     let windows = vec![lower.clone(), upper.clone()];
 
@@ -374,4 +381,33 @@ fn preset_switch_and_monitor_toggle_stress() {
     let loaded = Config::load_from_path(&cfg_path).expect("reload stressed config");
     assert_eq!(cfg, loaded);
     let _ = std::fs::remove_dir_all(tmp_dir);
+}
+
+#[test]
+fn scene_rain_and_screen_lock_policy_work() {
+    use de_core::types::SceneMode;
+
+    let mut cfg = Config::default();
+    assert!(cfg.scene.has_snow());
+    assert!(!cfg.scene.has_rain());
+
+    cfg.scene.primary = SceneMode::Rain;
+    assert!(!cfg.scene.has_snow());
+    assert!(cfg.scene.has_rain());
+
+    cfg.scene.mix_enabled = true;
+    cfg.scene.secondary = SceneMode::Rain;
+    cfg.validate();
+    assert_eq!(cfg.scene.secondary, SceneMode::Snow);
+    assert!(cfg.scene.has_snow());
+    assert!(cfg.scene.has_rain());
+
+    let mut ctrl = RuntimePolicyController::new();
+    ctrl.set_screen_locked(true);
+    let pol = ctrl.evaluate(&[], &cfg);
+    assert!(pol.paused);
+
+    cfg.performance.pause_on_screen_lock = false;
+    let pol2 = ctrl.evaluate(&[], &cfg);
+    assert!(!pol2.paused);
 }

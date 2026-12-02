@@ -3,8 +3,10 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
+use de_core::config::SceneConfig;
 use de_core::icon::{generate_snowflake_rgba, rgba_to_argb_pixmap};
 use de_core::presets::PresetKind;
+use de_core::types::SceneMode;
 use ksni::TrayMethods;
 use tokio::runtime::Runtime;
 use zbus::Connection;
@@ -15,6 +17,7 @@ use crate::TrayCommand;
 struct DesktopEffectsTray {
     paused: bool,
     preset: PresetKind,
+    scene: SceneConfig,
     tx: mpsc::Sender<TrayCommand>,
 }
 
@@ -42,10 +45,15 @@ impl ksni::Tray for DesktopEffectsTray {
     }
 
     fn title(&self) -> String {
-        if self.paused {
-            "DesktopEffects (Пауза)".to_string()
+        let mode = if self.scene.mix_enabled {
+            "Снег + Дождь"
         } else {
-            format!("DesktopEffects ({})", self.preset.label())
+            self.scene.primary.label()
+        };
+        if self.paused {
+            format!("DesktopEffects — {mode} (Пауза)")
+        } else {
+            format!("DesktopEffects — {mode} ({})", self.preset.label())
         }
     }
 
@@ -65,6 +73,29 @@ impl ksni::Tray for DesktopEffectsTray {
             })
             .collect();
 
+        let scene_idx = if self.scene.mix_enabled {
+            2
+        } else if self.scene.primary == SceneMode::Rain {
+            1
+        } else {
+            0
+        };
+
+        let scene_options = vec![
+            RadioItem {
+                label: "Снег".to_string(),
+                ..Default::default()
+            },
+            RadioItem {
+                label: "Дождь".to_string(),
+                ..Default::default()
+            },
+            RadioItem {
+                label: "Микс (Снег + Дождь)".to_string(),
+                ..Default::default()
+            },
+        ];
+
         vec![
             CheckmarkItem {
                 label: "Пауза".to_string(),
@@ -72,6 +103,44 @@ impl ksni::Tray for DesktopEffectsTray {
                 activate: Box::new(|this: &mut Self| {
                     this.paused = !this.paused;
                     let _ = this.tx.send(TrayCommand::TogglePaused);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            SubMenu {
+                label: "Режим эффекта".to_string(),
+                submenu: vec![
+                    RadioGroup {
+                        selected: scene_idx,
+                        select: Box::new(|this: &mut Self, idx| match idx {
+                            0 => {
+                                this.scene.primary = SceneMode::Snow;
+                                this.scene.mix_enabled = false;
+                                let _ = this.tx.send(TrayCommand::SelectScene(SceneMode::Snow));
+                            }
+                            1 => {
+                                this.scene.primary = SceneMode::Rain;
+                                this.scene.mix_enabled = false;
+                                let _ = this.tx.send(TrayCommand::SelectScene(SceneMode::Rain));
+                            }
+                            2 => {
+                                this.scene.mix_enabled = true;
+                                let _ = this.tx.send(TrayCommand::ToggleMix);
+                            }
+                            _ => {}
+                        }),
+                        options: scene_options,
+                    }
+                    .into(),
+                ],
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Сдуть порывом ветра".to_string(),
+                icon_name: "weather-windy".to_string(),
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.tx.send(TrayCommand::BlowAway);
                 }),
                 ..Default::default()
             }
@@ -146,6 +215,19 @@ impl TrayHandle {
                 .await;
         });
     }
+
+    pub fn update_scene(&self, runtime: &Runtime, scene: SceneConfig) {
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        runtime.spawn(async move {
+            handle
+                .update(move |tray: &mut DesktopEffectsTray| {
+                    tray.scene = scene;
+                })
+                .await;
+        });
+    }
 }
 
 /// Spawns `ksni` tray icon with exponential backoff if `StatusNotifierWatcher` is not yet ready.
@@ -167,6 +249,7 @@ pub fn spawn_tray_with_backoff(
                 let tray = DesktopEffectsTray {
                     paused: initial_paused,
                     preset: initial_preset,
+                    scene: SceneConfig::default(),
                     tx: cmd_tx.clone(),
                 };
                 match tray.spawn().await {

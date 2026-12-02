@@ -434,6 +434,7 @@ mod win32_impl {
                 is_fullscreen: false,
                 is_desktop_or_panel,
                 app_class,
+                ..Default::default()
             });
             BOOL(1)
         }
@@ -483,6 +484,7 @@ mod tests {
                 is_fullscreen: false,
                 is_desktop_or_panel: false,
                 app_class: "top".into(),
+                ..Default::default()
             },
             WindowRect {
                 id: 2,
@@ -495,6 +497,7 @@ mod tests {
                 is_fullscreen: false,
                 is_desktop_or_panel: false,
                 app_class: "bottom".into(),
+                ..Default::default()
             },
         ];
         assign_bottom_up_z_order(&mut wins);

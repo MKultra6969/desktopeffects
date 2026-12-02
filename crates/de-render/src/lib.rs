@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use de_core::config::Config;
 use de_core::math::clamp_dt;
-use de_core::types::{CursorState, MonitorInfo, WindowRect};
+use de_core::types::{CursorState, MonitorInfo, PaceMode, WindowRect};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use thiserror::Error;
 use wgpu::{
@@ -220,14 +220,63 @@ impl Default for GpuContext {
     }
 }
 
+/// Dynamic simulation pace requested by a scene renderer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PaceHint {
+    /// Quiet snowfall or idle drifts (~24-30 FPS, integer divisor of monitor refresh).
+    #[default]
+    Calm,
+    /// Active clumps, gusts, splashes, or flowing glass drops (up to 60 FPS).
+    Lively,
+    /// Recent cursor sweep or window dragging/shaking (up to monitor refresh / cap).
+    Interactive,
+}
+
+impl PaceHint {
+    pub fn as_code(self) -> u32 {
+        match self {
+            Self::Calm => 0,
+            Self::Lively => 1,
+            Self::Interactive => 2,
+        }
+    }
+
+    pub fn label_from_code(code: u32) -> &'static str {
+        match code {
+            0 => "Calm (эконом)",
+            1 => "Lively (активно)",
+            2 => "Interactive (макс)",
+            _ => "Fixed",
+        }
+    }
+}
+
 /// Shared desktop scene inputs read cheaply across all independent monitor render threads.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SharedSceneState {
     pub config: Config,
     pub windows: Arc<Vec<WindowRect>>,
+    pub monitor_layout: Arc<Vec<MonitorInfo>>,
     pub cursor: CursorState,
+    pub wallpaper_tint: [f32; 3],
+    pub blow_away_seq: u64,
     pub debug_visual: bool,
     pub revision: u64,
+}
+
+impl Default for SharedSceneState {
+    fn default() -> Self {
+        Self {
+            config: Config::default(),
+            windows: Arc::new(Vec::new()),
+            monitor_layout: Arc::new(Vec::new()),
+            cursor: CursorState::default(),
+            wallpaper_tint: [0.76, 0.87, 0.98],
+            blow_away_seq: 0,
+            debug_visual: false,
+            revision: 0,
+        }
+    }
 }
 
 /// Per-frame GPU context passed to scene renderers by `MonitorSurface`.
@@ -243,7 +292,7 @@ pub struct SceneRenderContext<'a> {
     pub state: &'a SharedSceneState,
 }
 
-/// Scene renderer attached to a single monitor overlay (`de-scene-snow`, future `de-scene-sakura`, etc.).
+/// Scene renderer attached to a single monitor overlay (`de-scene-snow`, etc.).
 pub trait OverlaySceneRenderer: Send {
     /// Runs compute simulation passes prior to opening the swapchain render pass.
     fn prepare_and_simulate(&mut self, ctx: &mut SceneRenderContext<'_>);
@@ -255,6 +304,11 @@ pub trait OverlaySceneRenderer: Send {
         monitor: &MonitorInfo,
         state: &SharedSceneState,
     );
+
+    /// Reports the adaptive pacing tier needed by the current simulation activity.
+    fn desired_pace(&self) -> PaceHint {
+        PaceHint::Interactive
+    }
 }
 
 /// Configured `wgpu` surface bound to a single monitor's overlay window.
@@ -296,6 +350,13 @@ impl MonitorSurface {
 
     pub fn attach_scene(&mut self, scene: Box<dyn OverlaySceneRenderer>) {
         self.scene = Some(scene);
+    }
+
+    pub fn desired_pace(&self) -> PaceHint {
+        self.scene
+            .as_ref()
+            .map(|s| s.desired_pace())
+            .unwrap_or(PaceHint::Calm)
     }
 
     /// Updates swapchain dimensions after compositor configure or output resize.
@@ -477,6 +538,7 @@ pub struct MonitorRenderWorker {
     tx: mpsc::Sender<SurfaceCommand>,
     running: Arc<AtomicBool>,
     fps_tenths: Arc<AtomicU32>,
+    pace_code: Arc<AtomicU32>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -494,6 +556,8 @@ impl MonitorRenderWorker {
         let running_clone = Arc::clone(&running);
         let fps_tenths = Arc::new(AtomicU32::new(0));
         let fps_clone = Arc::clone(&fps_tenths);
+        let pace_code = Arc::new(AtomicU32::new(PaceHint::Calm.as_code()));
+        let pace_clone = Arc::clone(&pace_code);
 
         let join = thread::Builder::new()
             .name(format!("de-render-{}", monitor_name))
@@ -501,7 +565,7 @@ impl MonitorRenderWorker {
                 let mut paused = false;
                 let mut monitor_enabled = true;
                 let mut pending_clear = false;
-                let mut target_dt = effective_frame_interval(&surface.monitor, fps_cap);
+                let mut current_fps_cap = fps_cap;
                 let mut next_tick = Instant::now();
                 let mut last_frame_time = Instant::now();
                 let mut frames_in_window: u32 = 0;
@@ -539,7 +603,7 @@ impl MonitorRenderWorker {
                                 monitor_enabled = enabled;
                             }
                             SurfaceCommand::SetFpsCap(cap) => {
-                                target_dt = effective_frame_interval(&surface.monitor, cap);
+                                current_fps_cap = cap;
                                 next_tick = Instant::now();
                             }
                             SurfaceCommand::Shutdown => {
@@ -591,6 +655,20 @@ impl MonitorRenderWorker {
                         );
                     }
 
+                    let pace_mode = snapshot.config.performance.pace_mode;
+                    let scene_pace = surface.desired_pace();
+                    let stored_code = match pace_mode {
+                        PaceMode::Adaptive => scene_pace.as_code(),
+                        PaceMode::Fixed => 3,
+                    };
+                    pace_clone.store(stored_code, Ordering::Relaxed);
+                    let target_dt = paced_frame_interval(
+                        &surface.monitor,
+                        current_fps_cap,
+                        pace_mode,
+                        scene_pace,
+                    );
+
                     frames_for_telemetry += 1;
                     let tel_elapsed = telemetry_start.elapsed();
                     if tel_elapsed >= Duration::from_millis(500) {
@@ -607,6 +685,7 @@ impl MonitorRenderWorker {
                         tracing::debug!(
                             monitor = %surface.monitor.name,
                             fps = format_args!("{fps:.1}"),
+                            pace = PaceHint::label_from_code(stored_code),
                             "Monitor overlay render heartbeat"
                         );
                         frames_in_window = 0;
@@ -629,6 +708,7 @@ impl MonitorRenderWorker {
             tx,
             running,
             fps_tenths,
+            pace_code,
             join: Some(join),
         }
     }
@@ -647,6 +727,10 @@ impl MonitorRenderWorker {
 
     pub fn current_fps(&self) -> f32 {
         self.fps_tenths.load(Ordering::Relaxed) as f32 / 10.0
+    }
+
+    pub fn current_pace_label(&self) -> &'static str {
+        PaceHint::label_from_code(self.pace_code.load(Ordering::Relaxed))
     }
 
     pub fn send(&self, cmd: SurfaceCommand) {
@@ -682,6 +766,48 @@ pub fn effective_frame_interval(monitor: &MonitorInfo, fps_cap: u32) -> Duration
         return Duration::from_secs_f64(1.0 / f64::from(clamped_hz));
     }
     Duration::from_secs_f64(1.0 / f64::from(monitor_hz))
+}
+
+/// Computes target frame interval taking adaptive `PaceMode` and `PaceHint` into account.
+/// Uses clean integer divisors of the monitor's refresh rate so motion stays judder-free.
+pub fn paced_frame_interval(
+    monitor: &MonitorInfo,
+    fps_cap: u32,
+    pace_mode: PaceMode,
+    pace: PaceHint,
+) -> Duration {
+    let monitor_hz = if monitor.refresh_hz.is_finite() && monitor.refresh_hz >= 1.0 {
+        monitor.refresh_hz
+    } else {
+        60.0
+    };
+    let ceiling_hz = if fps_cap > 0 {
+        monitor_hz.min(fps_cap as f32).max(1.0)
+    } else {
+        monitor_hz
+    };
+
+    let target_hz = match (pace_mode, pace) {
+        (PaceMode::Fixed, _) | (PaceMode::Adaptive, PaceHint::Interactive) => ceiling_hz,
+        (PaceMode::Adaptive, PaceHint::Lively) => {
+            if ceiling_hz <= 60.0 {
+                ceiling_hz
+            } else {
+                let div = (monitor_hz / 60.0).ceil().max(1.0);
+                (monitor_hz / div).min(ceiling_hz).max(24.0)
+            }
+        }
+        (PaceMode::Adaptive, PaceHint::Calm) => {
+            if ceiling_hz <= 30.0 {
+                ceiling_hz
+            } else {
+                let div = (monitor_hz / 28.0).round().max(1.0);
+                (monitor_hz / div).clamp(20.0, 30.0).min(ceiling_hz)
+            }
+        }
+    };
+
+    Duration::from_secs_f64(1.0 / f64::from(target_hz.max(1.0)))
 }
 
 /// Selects the preferred composite alpha mode (`PreMultiplied` -> `PostMultiplied` -> `Inherit` -> `Opaque`).
@@ -872,5 +998,13 @@ mod tests {
             effective_frame_interval(&m60, 144),
             Duration::from_secs_f64(1.0 / 60.0)
         );
+
+        let calm_144 = paced_frame_interval(&m144, 0, PaceMode::Adaptive, PaceHint::Calm);
+        assert!(calm_144 >= Duration::from_millis(33));
+        let interactive_144 =
+            paced_frame_interval(&m144, 0, PaceMode::Adaptive, PaceHint::Interactive);
+        assert!(interactive_144 < Duration::from_millis(8));
+        let fixed_144 = paced_frame_interval(&m144, 0, PaceMode::Fixed, PaceHint::Calm);
+        assert_eq!(fixed_144, interactive_144);
     }
 }

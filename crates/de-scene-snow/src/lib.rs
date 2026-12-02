@@ -1,10 +1,9 @@
-//! GPU-accelerated snow simulation and rendering (`de-scene-snow`).
-//!
-//! Executes all window occlusion masking, window-motion snow advection, shake/close burst
-//! spawning, cellular-automata avalanches/wind/melting, cursor interaction, icicle growth,
-//! border frost, blizzard mist, and time-of-day tinting on the GPU via WGSL shaders.
+//! GPU-accelerated Snow (`SnowLayer` 1D window ledges + particles + icicles + frost)
+//! and Rain (`RainSim` streaks + ballistic splashes + offscreen Liquid Glass droplets).
 
-use std::collections::HashMap;
+pub mod ledge;
+pub mod rain;
+
 use std::num::NonZeroU64;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,26 +12,40 @@ use de_core::math::wind_vector;
 use de_core::policy::is_own_overlay_class;
 use de_core::presets::DriftSmoothing;
 use de_core::types::{MonitorInfo, WindowRect};
-use de_render::{OverlaySceneRenderer, SceneRenderContext, SharedSceneState};
+use de_render::{OverlaySceneRenderer, PaceHint, SceneRenderContext, SharedSceneState};
+use glam::Vec2;
 use wgpu::{
-    BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
-    BindGroupLayoutEntry, BindingType, BlendState, Buffer, BufferBindingType, BufferDescriptor,
-    BufferUsages, ColorTargetState, ColorWrites, CompositeAlphaMode, ComputePipeline,
-    ComputePipelineDescriptor, Device, FragmentState, PipelineLayoutDescriptor, PrimitiveState,
-    RenderPass, RenderPipeline, RenderPipelineDescriptor, ShaderModuleDescriptor, ShaderSource,
-    ShaderStages, TextureFormat, VertexState,
+    AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
+    BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, BlendComponent,
+    BlendFactor, BlendOperation, BlendState, Buffer, BufferBindingType, BufferDescriptor,
+    BufferUsages, Color, ColorTargetState, ColorWrites, CompositeAlphaMode, ComputePipeline,
+    ComputePipelineDescriptor, Device, Extent3d, FilterMode, FragmentState, LoadOp, Operations,
+    PipelineLayoutDescriptor, PrimitiveState, RenderPass, RenderPassColorAttachment,
+    RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, Sampler, SamplerBindingType,
+    SamplerDescriptor, ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp, Texture,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
+    TextureView, TextureViewDescriptor, TextureViewDimension, VertexState,
 };
 
+pub use ledge::{
+    FLOOR_OWNER_ID, GpuLedgeMeta, GpuWindowDelta, GpuWindowRect, LedgeTracker, MAX_LEDGE_COLS,
+    MAX_LEDGE_SLOTS, window_owner_id,
+};
+pub use rain::{GpuGlassBlob, GpuRainStreak, RainSim};
+
 const WINDOW_MASK_WGSL: &str = include_str!("../shaders/window_mask.wgsl");
+const LEDGE_SIM_WGSL: &str = include_str!("../shaders/ledge_sim.wgsl");
 const PARTICLES_WGSL: &str = include_str!("../shaders/particles.wgsl");
-const SNOW_GRID_WGSL: &str = include_str!("../shaders/snow_grid.wgsl");
 const ICICLES_FROST_WGSL: &str = include_str!("../shaders/icicles_frost.wgsl");
 const COMPOSITE_WGSL: &str = include_str!("../shaders/composite.wgsl");
+const RAIN_STREAKS_WGSL: &str = include_str!("../shaders/rain_streaks.wgsl");
+const RAIN_GLASS_WGSL: &str = include_str!("../shaders/rain_glass.wgsl");
 
 const MAX_GPU_WINDOWS: usize = 256;
-const SPAWN_RING_CAPACITY: u32 = 2048;
-const FLOOR_OWNER_ID: u32 = 0xFFFF_FFFF;
-const DELTA_REMOVED: u32 = 1;
+const SPAWN_RING_CAPACITY: u32 = 4096;
+const MAX_RAIN_STREAKS: usize = 4096;
+const MAX_GLASS_BLOBS: usize = 16384;
+const GUST_SWEEP_SECS: f32 = 0.60;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -78,33 +91,13 @@ pub struct SimUniforms {
     pub wind_gust_enabled: u32,
     pub prev_cursor_pos: [f32; 2],
     pub snow_opacity: f32,
-    pub _pad_u1: u32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable, Debug, PartialEq)]
-pub struct GpuWindowRect {
-    pub min_x: f32,
-    pub min_y: f32,
-    pub max_x: f32,
-    pub max_y: f32,
-    pub owner_id: u32,
-    pub flags: u32,
-    pub _pad0: u32,
-    pub _pad1: u32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable, Debug, PartialEq)]
-pub struct GpuWindowDelta {
-    pub owner_id: u32,
-    pub dx_cells: i32,
-    pub dy_cells: i32,
-    pub flags: u32,
-    pub dx_px: f32,
-    pub dy_px: f32,
-    pub shake_intensity: f32,
-    pub _pad0: u32,
+    pub sparkles_enabled: u32,
+    pub shadow_tint: [f32; 3],
+    pub blow_gust_active: u32,
+    pub blow_gust_x: f32,
+    pub blow_gust_dir: f32,
+    pub snow_enabled: u32,
+    pub rain_mist_intensity: f32,
 }
 
 #[repr(C)]
@@ -112,15 +105,15 @@ pub struct GpuWindowDelta {
 pub struct MaskCell {
     pub owner_id: u32,
     pub flags: u32,
+    pub slot_idx: u32,
+    pub _pad0: u32,
 }
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-pub struct SnowCell {
+pub struct LedgeCell {
     pub mass: f32,
     pub wetness: f32,
-    pub owner_id: u32,
-    pub flags: u32,
 }
 
 #[repr(C)]
@@ -165,23 +158,23 @@ pub struct SpawnCtrl {
     pub read_head: u32,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct TrackedWindowMotion {
-    pub min_x: f32,
-    pub min_y: f32,
-    pub cell_x: i32,
-    pub cell_y: i32,
-    pub vel_x: f32,
-    pub vel_y: f32,
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct RainUniforms {
+    pub screen_size: [f32; 2],
+    pub premultiplied: u32,
+    pub _pad0: u32,
 }
 
-/// Maps a 64-bit platform window ID into a non-reserved 32-bit GPU owner ID (`1..=0xFFFFFFFE`).
-pub fn window_owner_id(id: u64) -> u32 {
-    let mut mixed = ((id >> 32) as u32) ^ (id as u32) ^ 0x9E37_79B9;
-    if mixed == 0 || mixed == FLOOR_OWNER_ID {
-        mixed = 1;
-    }
-    mixed
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct GlassUniforms {
+    pub screen_size: [f32; 2],
+    pub texel_size: [f32; 2],
+    pub premultiplied: u32,
+    pub opacity: f32,
+    pub _pad0: u32,
+    pub _pad1: u32,
 }
 
 /// Converts global `WindowRect`s into sorted monitor-local physical `GpuWindowRect`s.
@@ -193,14 +186,14 @@ pub fn build_monitor_windows(monitor: &MonitorInfo, windows: &[WindowRect]) -> V
 
     let mut visible: Vec<&WindowRect> = windows
         .iter()
-        .filter(|w| !w.is_minimized && w.width > 0 && w.height > 0)
+        .filter(|w| !w.is_minimized && !w.is_on_other_desktop && w.width > 0 && w.height > 0)
         .filter(|w| !is_own_overlay_class(&w.app_class))
         .collect();
 
     visible.sort_by_key(|w| w.z_order);
 
     let mut out = Vec::with_capacity(visible.len().min(MAX_GPU_WINDOWS));
-    for w in visible {
+    for (idx, w) in visible.into_iter().enumerate() {
         let min_x = (w.x - monitor.x) as f32 * scale;
         let min_y = (w.y - monitor.y) as f32 * scale;
         let max_x = min_x + (w.width as f32 * scale);
@@ -225,6 +218,9 @@ pub fn build_monitor_windows(monitor: &MonitorInfo, windows: &[WindowRect]) -> V
         if w.is_fullscreen {
             flags |= 2;
         }
+        if w.is_maximized {
+            flags |= 4;
+        }
 
         out.push(GpuWindowRect {
             min_x,
@@ -233,8 +229,12 @@ pub fn build_monitor_windows(monitor: &MonitorInfo, windows: &[WindowRect]) -> V
             max_y,
             owner_id: window_owner_id(w.id),
             flags,
-            _pad0: 0,
-            _pad1: 0,
+            slot_idx: (idx as u32).min(254),
+            corner_radius_px: if w.is_fullscreen || w.is_maximized || w.is_desktop_or_panel {
+                0.0
+            } else {
+                6.0 * scale
+            },
         });
 
         if out.len() >= MAX_GPU_WINDOWS {
@@ -243,106 +243,6 @@ pub fn build_monitor_windows(monitor: &MonitorInfo, windows: &[WindowRect]) -> V
     }
 
     out
-}
-
-/// Computes single-frame per-window movement/shake/removal deltas for snow advection and shedding.
-pub fn compute_window_deltas(
-    prev: &mut HashMap<u32, TrackedWindowMotion>,
-    current: &[GpuWindowRect],
-    cell_px: f32,
-    scale_factor: f32,
-    dt_secs: f32,
-    shake_sensitivity: f32,
-) -> Vec<GpuWindowDelta> {
-    let dt = dt_secs.max(0.008);
-    let cell_px = cell_px.max(1.0);
-    let scale = scale_factor.max(0.25);
-
-    let mut next_map = HashMap::with_capacity(current.len());
-    let mut deltas = Vec::with_capacity(current.len() + 4);
-
-    for w in current {
-        let cell_x = (w.min_x / cell_px).round() as i32;
-        let cell_y = (w.min_y / cell_px).round() as i32;
-
-        if let Some(old) = prev.remove(&w.owner_id) {
-            let dx_px = w.min_x - old.min_x;
-            let dy_px = w.min_y - old.min_y;
-            let dx_cells = cell_x - old.cell_x;
-            let dy_cells = cell_y - old.cell_y;
-
-            let vel_x = dx_px / dt;
-            let vel_y = dy_px / dt;
-            let dvx = vel_x - old.vel_x;
-            let dvy = vel_y - old.vel_y;
-            let accel = (dvx * dvx + dvy * dvy).sqrt() / dt;
-            let speed = (vel_x * vel_x + vel_y * vel_y).sqrt();
-
-            let shake_intensity = if dx_px.abs() > 0.5 || dy_px.abs() > 0.5 {
-                ((accel / (18_000.0 * scale)) + (speed / (2_600.0 * scale))) * shake_sensitivity
-            } else {
-                0.0
-            };
-
-            if dx_cells != 0 || dy_cells != 0 || shake_intensity > 0.5 || dx_px.abs() > 0.5 || dy_px.abs() > 0.5 {
-                deltas.push(GpuWindowDelta {
-                    owner_id: w.owner_id,
-                    dx_cells,
-                    dy_cells,
-                    flags: 0,
-                    dx_px,
-                    dy_px,
-                    shake_intensity,
-                    _pad0: 0,
-                });
-            }
-
-            next_map.insert(
-                w.owner_id,
-                TrackedWindowMotion {
-                    min_x: w.min_x,
-                    min_y: w.min_y,
-                    cell_x,
-                    cell_y,
-                    vel_x,
-                    vel_y,
-                },
-            );
-        } else {
-            next_map.insert(
-                w.owner_id,
-                TrackedWindowMotion {
-                    min_x: w.min_x,
-                    min_y: w.min_y,
-                    cell_x,
-                    cell_y,
-                    vel_x: 0.0,
-                    vel_y: 0.0,
-                },
-            );
-        }
-    }
-
-    // Any remaining entries in `prev` were closed, hidden, or moved off this monitor.
-    for (removed_id, _) in prev.drain() {
-        deltas.push(GpuWindowDelta {
-            owner_id: removed_id,
-            dx_cells: 0,
-            dy_cells: 0,
-            flags: DELTA_REMOVED,
-            dx_px: 0.0,
-            dy_px: 0.0,
-            shake_intensity: 0.0,
-            _pad0: 0,
-        });
-        if deltas.len() >= MAX_GPU_WINDOWS {
-            break;
-        }
-    }
-
-    *prev = next_map;
-    deltas.truncate(MAX_GPU_WINDOWS);
-    deltas
 }
 
 fn local_hour_of_day() -> f32 {
@@ -375,6 +275,8 @@ fn smoothing_code(s: DriftSmoothing) -> u32 {
 }
 
 struct SnowGpuResources {
+    screen_w: u32,
+    screen_h: u32,
     grid_w: u32,
     grid_h: u32,
     cell_px: u32,
@@ -382,53 +284,78 @@ struct SnowGpuResources {
     uniform_buf: Buffer,
     window_buf: Buffer,
     delta_buf: Buffer,
+    ledge_meta_buf: Buffer,
     particle_buf: Buffer,
     _mask_buf: Buffer,
-    _snow_a_buf: Buffer,
-    _snow_b_buf: Buffer,
-    _deposit_buf: Buffer,
-    _icicle_buf: Buffer,
+    _ledge_a_buf: Buffer,
+    _ledge_b_buf: Buffer,
+    _ledge_deposit_buf: Buffer,
+    _icicle_a_buf: Buffer,
+    _icicle_b_buf: Buffer,
     _spawn_ctrl_buf: Buffer,
     _spawn_ring_buf: Buffer,
+    rain_uniform_buf: Buffer,
+    rain_streak_buf: Buffer,
+    glass_uniform_buf: Buffer,
+    glass_blob_buf: Buffer,
+    _rain_field_tex: Texture,
+    rain_field_view: TextureView,
+    _rain_field_sampler: Sampler,
     mask_bg: BindGroup,
+    ledge_sim_bg: [BindGroup; 2],
     particles_bg: [BindGroup; 2],
-    snow_grid_bg: [BindGroup; 2],
-    icicles_compute_bg: BindGroup,
-    icicles_render_bg: BindGroup,
+    icicles_compute_bg: [BindGroup; 2],
+    icicles_render_bg: [BindGroup; 2],
     composite_bg: [BindGroup; 2],
+    rain_streaks_bg: BindGroup,
+    rain_field_bg: BindGroup,
+    rain_glass_bg: BindGroup,
 }
 
-/// Per-monitor GPU compute + render pipeline for Milestone 4 snow, drifts, icicles, frost, and fog.
+/// Per-monitor GPU compute + render pipeline for Snow (`SnowLayer` 1D ledges, icicles, frost,
+/// sparkles, wallpaper tint) and Rain (`RainSim` streaks, splashes, Liquid Glass droplets).
 pub struct SnowMonitorScene {
     mask_bgl: BindGroupLayout,
+    ledge_sim_bgl: BindGroupLayout,
     particles_bgl: BindGroupLayout,
-    snow_grid_bgl: BindGroupLayout,
     icicles_compute_bgl: BindGroupLayout,
     icicles_render_bgl: BindGroupLayout,
     composite_bgl: BindGroupLayout,
+    rain_streaks_bgl: BindGroupLayout,
+    rain_field_bgl: BindGroupLayout,
+    rain_glass_bgl: BindGroupLayout,
     mask_pipeline: ComputePipeline,
+    ledge_sim_pipeline: ComputePipeline,
     particles_pipeline: ComputePipeline,
-    snow_grid_pipeline: ComputePipeline,
     icicles_compute_pipeline: ComputePipeline,
     icicles_render_pipeline: RenderPipeline,
     frost_render_pipeline: RenderPipeline,
     atmosphere_pipeline: RenderPipeline,
     drifts_pipeline: RenderPipeline,
     flakes_pipeline: RenderPipeline,
+    rain_streaks_pipeline: RenderPipeline,
+    rain_field_pipeline: RenderPipeline,
+    rain_glass_pipeline: RenderPipeline,
     resources: Option<SnowGpuResources>,
-    prev_windows: HashMap<u32, TrackedWindowMotion>,
+    ledge_tracker: LedgeTracker,
+    rain_sim: RainSim,
     ping_pong: usize,
     elapsed_time: f32,
     frame_counter: u32,
-    last_revision: u64,
-    last_window_count: u32,
     active_particles: u32,
+    rain_streak_count: u32,
+    glass_blob_count: u32,
     cached_hour: f32,
     last_hour_check: Instant,
     prev_cursor_local: Option<[f32; 2]>,
     last_distinct_cursor: Option<[f32; 2]>,
     cursor_stale_secs: f32,
     smoothed_cursor_vel: [f32; 2],
+    last_blow_seq: u64,
+    gust_timer: f32,
+    interactive_hold_secs: f32,
+    lively_hold_secs: f32,
+    prev_has_snow: Option<bool>,
 }
 
 impl SnowMonitorScene {
@@ -438,13 +365,13 @@ impl SnowMonitorScene {
             label: Some("snow-window-mask-wgsl"),
             source: ShaderSource::Wgsl(WINDOW_MASK_WGSL.into()),
         });
+        let ledge_sim_mod = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("snow-ledge-sim-wgsl"),
+            source: ShaderSource::Wgsl(LEDGE_SIM_WGSL.into()),
+        });
         let particles_mod = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("snow-particles-wgsl"),
             source: ShaderSource::Wgsl(PARTICLES_WGSL.into()),
-        });
-        let snow_grid_mod = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("snow-grid-wgsl"),
-            source: ShaderSource::Wgsl(SNOW_GRID_WGSL.into()),
         });
         let icicles_mod = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("snow-icicles-frost-wgsl"),
@@ -454,36 +381,44 @@ impl SnowMonitorScene {
             label: Some("snow-composite-wgsl"),
             source: ShaderSource::Wgsl(COMPOSITE_WGSL.into()),
         });
+        let rain_streaks_mod = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("rain-streaks-wgsl"),
+            source: ShaderSource::Wgsl(RAIN_STREAKS_WGSL.into()),
+        });
+        let rain_glass_mod = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("rain-glass-wgsl"),
+            source: ShaderSource::Wgsl(RAIN_GLASS_WGSL.into()),
+        });
 
         let mask_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("snow-mask-bgl"),
             entries: &[
-                uniform_entry(0, ShaderStages::COMPUTE),
+                uniform_entry(0, ShaderStages::COMPUTE, std::mem::size_of::<SimUniforms>()),
                 storage_entry(1, ShaderStages::COMPUTE, true),
                 storage_entry(2, ShaderStages::COMPUTE, false),
+            ],
+        });
+        let ledge_sim_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("snow-ledge-sim-bgl"),
+            entries: &[
+                uniform_entry(0, ShaderStages::COMPUTE, std::mem::size_of::<SimUniforms>()),
+                storage_entry(1, ShaderStages::COMPUTE, true),
+                storage_entry(2, ShaderStages::COMPUTE, true),
+                storage_entry(3, ShaderStages::COMPUTE, false),
+                storage_entry(4, ShaderStages::COMPUTE, false),
+                storage_entry(5, ShaderStages::COMPUTE, false),
+                storage_entry(6, ShaderStages::COMPUTE, false),
             ],
         });
         let particles_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("snow-particles-bgl"),
             entries: &[
-                uniform_entry(0, ShaderStages::COMPUTE),
+                uniform_entry(0, ShaderStages::COMPUTE, std::mem::size_of::<SimUniforms>()),
                 storage_entry(1, ShaderStages::COMPUTE, false),
                 storage_entry(2, ShaderStages::COMPUTE, true),
                 storage_entry(3, ShaderStages::COMPUTE, true),
-                storage_entry(4, ShaderStages::COMPUTE, false),
+                storage_entry(4, ShaderStages::COMPUTE, true),
                 storage_entry(5, ShaderStages::COMPUTE, false),
-                storage_entry(6, ShaderStages::COMPUTE, true),
-            ],
-        });
-        let snow_grid_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("snow-grid-bgl"),
-            entries: &[
-                uniform_entry(0, ShaderStages::COMPUTE),
-                storage_entry(1, ShaderStages::COMPUTE, true),
-                storage_entry(2, ShaderStages::COMPUTE, true),
-                storage_entry(3, ShaderStages::COMPUTE, false),
-                storage_entry(4, ShaderStages::COMPUTE, false),
-                storage_entry(5, ShaderStages::COMPUTE, true),
                 storage_entry(6, ShaderStages::COMPUTE, false),
                 storage_entry(7, ShaderStages::COMPUTE, false),
             ],
@@ -491,37 +426,97 @@ impl SnowMonitorScene {
         let icicles_compute_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("snow-icicles-compute-bgl"),
             entries: &[
-                uniform_entry(0, ShaderStages::COMPUTE),
-                storage_entry(1, ShaderStages::COMPUTE, true),
-                storage_entry(2, ShaderStages::COMPUTE, false),
+                uniform_entry(0, ShaderStages::COMPUTE, std::mem::size_of::<SimUniforms>()),
+                storage_entry(2, ShaderStages::COMPUTE, true),
                 storage_entry(3, ShaderStages::COMPUTE, true),
                 storage_entry(4, ShaderStages::COMPUTE, false),
                 storage_entry(5, ShaderStages::COMPUTE, false),
+                storage_entry(6, ShaderStages::COMPUTE, false),
             ],
         });
         let icicles_render_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("snow-icicles-render-bgl"),
             entries: &[
-                uniform_entry(0, ShaderStages::VERTEX_FRAGMENT),
+                uniform_entry(
+                    0,
+                    ShaderStages::VERTEX_FRAGMENT,
+                    std::mem::size_of::<SimUniforms>(),
+                ),
                 storage_entry(1, ShaderStages::FRAGMENT, true),
-                storage_entry(6, ShaderStages::FRAGMENT, true),
+                storage_entry(2, ShaderStages::FRAGMENT, true),
+                storage_entry(3, ShaderStages::FRAGMENT, true),
             ],
         });
         let composite_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("snow-composite-bgl"),
             entries: &[
-                uniform_entry(0, ShaderStages::VERTEX_FRAGMENT),
+                uniform_entry(
+                    0,
+                    ShaderStages::VERTEX_FRAGMENT,
+                    std::mem::size_of::<SimUniforms>(),
+                ),
                 storage_entry(1, ShaderStages::VERTEX_FRAGMENT, true),
                 storage_entry(2, ShaderStages::VERTEX_FRAGMENT, true),
                 storage_entry(3, ShaderStages::VERTEX_FRAGMENT, true),
+                storage_entry(4, ShaderStages::VERTEX_FRAGMENT, true),
+            ],
+        });
+        let rain_streaks_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("rain-streaks-bgl"),
+            entries: &[
+                uniform_entry(
+                    0,
+                    ShaderStages::VERTEX_FRAGMENT,
+                    std::mem::size_of::<RainUniforms>(),
+                ),
+                storage_entry(1, ShaderStages::VERTEX, true),
+            ],
+        });
+        let rain_field_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("rain-field-bgl"),
+            entries: &[
+                uniform_entry(
+                    0,
+                    ShaderStages::VERTEX_FRAGMENT,
+                    std::mem::size_of::<GlassUniforms>(),
+                ),
+                storage_entry(1, ShaderStages::VERTEX, true),
+            ],
+        });
+        let rain_glass_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("rain-glass-bgl"),
+            entries: &[
+                uniform_entry(
+                    0,
+                    ShaderStages::VERTEX_FRAGMENT,
+                    std::mem::size_of::<GlassUniforms>(),
+                ),
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
 
-        let mask_pipeline = create_compute_pipeline(
+        let mask_pipeline =
+            create_compute_pipeline(device, "snow-mask-pipeline", &mask_bgl, &mask_mod, "main");
+        let ledge_sim_pipeline = create_compute_pipeline(
             device,
-            "snow-mask-pipeline",
-            &mask_bgl,
-            &mask_mod,
+            "snow-ledge-sim-pipeline",
+            &ledge_sim_bgl,
+            &ledge_sim_mod,
             "main",
         );
         let particles_pipeline = create_compute_pipeline(
@@ -529,13 +524,6 @@ impl SnowMonitorScene {
             "snow-particles-pipeline",
             &particles_bgl,
             &particles_mod,
-            "main",
-        );
-        let snow_grid_pipeline = create_compute_pipeline(
-            device,
-            "snow-grid-pipeline",
-            &snow_grid_bgl,
-            &snow_grid_mod,
             "main",
         );
         let icicles_compute_pipeline = create_compute_pipeline(
@@ -554,6 +542,7 @@ impl SnowMonitorScene {
             "vs_fullscreen",
             "fs_icicles",
             surface_format,
+            BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
         let frost_render_pipeline = create_render_pipeline(
             device,
@@ -563,6 +552,7 @@ impl SnowMonitorScene {
             "vs_fullscreen",
             "fs_frost",
             surface_format,
+            BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
         let atmosphere_pipeline = create_render_pipeline(
             device,
@@ -572,6 +562,7 @@ impl SnowMonitorScene {
             "vs_drifts",
             "fs_atmosphere",
             surface_format,
+            BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
         let drifts_pipeline = create_render_pipeline(
             device,
@@ -581,6 +572,7 @@ impl SnowMonitorScene {
             "vs_drifts",
             "fs_drifts",
             surface_format,
+            BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
         let flakes_pipeline = create_render_pipeline(
             device,
@@ -590,38 +582,93 @@ impl SnowMonitorScene {
             "vs_flakes",
             "fs_flakes",
             surface_format,
+            BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        );
+        let rain_streaks_pipeline = create_render_pipeline(
+            device,
+            "rain-streaks-pipeline",
+            &rain_streaks_bgl,
+            &rain_streaks_mod,
+            "vs_rain",
+            "fs_rain",
+            surface_format,
+            BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        );
+        let additive_blend = BlendState {
+            color: BlendComponent {
+                src_factor: BlendFactor::One,
+                dst_factor: BlendFactor::One,
+                operation: BlendOperation::Add,
+            },
+            alpha: BlendComponent {
+                src_factor: BlendFactor::One,
+                dst_factor: BlendFactor::One,
+                operation: BlendOperation::Add,
+            },
+        };
+        let rain_field_pipeline = create_render_pipeline(
+            device,
+            "rain-field-pipeline",
+            &rain_field_bgl,
+            &rain_glass_mod,
+            "vs_blob",
+            "fs_field",
+            TextureFormat::Rgba16Float,
+            additive_blend,
+        );
+        let rain_glass_pipeline = create_render_pipeline(
+            device,
+            "rain-glass-pipeline",
+            &rain_glass_bgl,
+            &rain_glass_mod,
+            "vs_glass_fs",
+            "fs_glass",
+            surface_format,
+            BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
 
         Self {
             mask_bgl,
+            ledge_sim_bgl,
             particles_bgl,
-            snow_grid_bgl,
             icicles_compute_bgl,
             icicles_render_bgl,
             composite_bgl,
+            rain_streaks_bgl,
+            rain_field_bgl,
+            rain_glass_bgl,
             mask_pipeline,
+            ledge_sim_pipeline,
             particles_pipeline,
-            snow_grid_pipeline,
             icicles_compute_pipeline,
             icicles_render_pipeline,
             frost_render_pipeline,
             atmosphere_pipeline,
             drifts_pipeline,
             flakes_pipeline,
+            rain_streaks_pipeline,
+            rain_field_pipeline,
+            rain_glass_pipeline,
             resources: None,
-            prev_windows: HashMap::new(),
+            ledge_tracker: LedgeTracker::new(),
+            rain_sim: RainSim::new(0x51A7_900Du32),
             ping_pong: 0,
             elapsed_time: 0.0,
             frame_counter: 1,
-            last_revision: u64::MAX,
-            last_window_count: 0,
             active_particles: 0,
+            rain_streak_count: 0,
+            glass_blob_count: 0,
             cached_hour: local_hour_of_day(),
             last_hour_check: Instant::now(),
             prev_cursor_local: None,
             last_distinct_cursor: None,
             cursor_stale_secs: 0.0,
             smoothed_cursor_vel: [0.0, 0.0],
+            last_blow_seq: 0,
+            gust_timer: 0.0,
+            interactive_hold_secs: 0.0,
+            lively_hold_secs: 0.0,
+            prev_has_snow: None,
         }
     }
 
@@ -633,15 +680,19 @@ impl SnowMonitorScene {
         cell_px: u32,
         needed_particles: u32,
     ) {
+        let screen_w = width.max(1);
+        let screen_h = height.max(1);
         let cell_px = cell_px.clamp(1, 16);
-        let grid_w = width.max(1).div_ceil(cell_px).max(1);
-        let grid_h = height.max(1).div_ceil(cell_px).max(1);
+        let grid_w = screen_w.div_ceil(cell_px).max(1);
+        let grid_h = screen_h.div_ceil(cell_px).max(1);
         let target_cap = needed_particles.max(1024);
 
         let needs_rebuild = match &self.resources {
             None => true,
             Some(res) => {
-                res.grid_w != grid_w
+                res.screen_w != screen_w
+                    || res.screen_h != screen_h
+                    || res.grid_w != grid_w
                     || res.grid_h != grid_h
                     || res.cell_px != cell_px
                     || res.particle_cap < target_cap
@@ -653,6 +704,7 @@ impl SnowMonitorScene {
         }
 
         let grid_cells = (grid_w as usize) * (grid_h as usize);
+        let ledge_cells = MAX_LEDGE_SLOTS * MAX_LEDGE_COLS;
         let particle_cap = self
             .resources
             .as_ref()
@@ -665,75 +717,126 @@ impl SnowMonitorScene {
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-
         let window_buf = device.create_buffer(&BufferDescriptor {
             label: Some("snow-windows"),
             size: (MAX_GPU_WINDOWS * std::mem::size_of::<GpuWindowRect>()) as u64,
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-
         let delta_buf = device.create_buffer(&BufferDescriptor {
             label: Some("snow-window-deltas"),
             size: (MAX_GPU_WINDOWS * std::mem::size_of::<GpuWindowDelta>()) as u64,
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-
+        let ledge_meta_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("snow-ledge-metas"),
+            size: (MAX_LEDGE_SLOTS * std::mem::size_of::<GpuLedgeMeta>()) as u64,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let particle_buf = device.create_buffer(&BufferDescriptor {
             label: Some("snow-particles"),
             size: (particle_cap as usize * std::mem::size_of::<Particle>()) as u64,
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-
         let mask_buf = device.create_buffer(&BufferDescriptor {
             label: Some("snow-mask-grid"),
             size: (grid_cells * std::mem::size_of::<MaskCell>()) as u64,
             usage: BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-
-        let snow_a_buf = device.create_buffer(&BufferDescriptor {
-            label: Some("snow-grid-a"),
-            size: (grid_cells * std::mem::size_of::<SnowCell>()) as u64,
+        let ledge_a_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("snow-ledge-a"),
+            size: (ledge_cells * std::mem::size_of::<LedgeCell>()) as u64,
             usage: BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-
-        let snow_b_buf = device.create_buffer(&BufferDescriptor {
-            label: Some("snow-grid-b"),
-            size: (grid_cells * std::mem::size_of::<SnowCell>()) as u64,
+        let ledge_b_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("snow-ledge-b"),
+            size: (ledge_cells * std::mem::size_of::<LedgeCell>()) as u64,
             usage: BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-
-        let deposit_buf = device.create_buffer(&BufferDescriptor {
-            label: Some("snow-deposit-grid"),
-            size: (grid_cells * std::mem::size_of::<u32>()) as u64,
+        let ledge_deposit_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("snow-ledge-deposit"),
+            size: (ledge_cells * std::mem::size_of::<u32>()) as u64,
             usage: BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-
-        let icicle_buf = device.create_buffer(&BufferDescriptor {
-            label: Some("snow-icicle-grid"),
-            size: (grid_cells * std::mem::size_of::<IcicleCell>()) as u64,
+        let icicle_a_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("snow-icicle-ledge-a"),
+            size: (ledge_cells * std::mem::size_of::<f32>()) as u64,
             usage: BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-
+        let icicle_b_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("snow-icicle-ledge-b"),
+            size: (ledge_cells * std::mem::size_of::<f32>()) as u64,
+            usage: BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
         let spawn_ctrl_buf = device.create_buffer(&BufferDescriptor {
             label: Some("snow-spawn-ctrl"),
             size: std::mem::size_of::<SpawnCtrl>() as u64,
             usage: BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-
         let spawn_ring_buf = device.create_buffer(&BufferDescriptor {
             label: Some("snow-spawn-ring"),
             size: (SPAWN_RING_CAPACITY as usize * std::mem::size_of::<SpawnParticle>()) as u64,
             usage: BufferUsages::STORAGE,
             mapped_at_creation: false,
+        });
+
+        let rain_uniform_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("rain-uniforms"),
+            size: std::mem::size_of::<RainUniforms>() as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let rain_streak_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("rain-streaks"),
+            size: (MAX_RAIN_STREAKS * std::mem::size_of::<GpuRainStreak>()) as u64,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let glass_uniform_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("rain-glass-uniforms"),
+            size: std::mem::size_of::<GlassUniforms>() as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let glass_blob_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("rain-glass-blobs"),
+            size: (MAX_GLASS_BLOBS * std::mem::size_of::<GpuGlassBlob>()) as u64,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let rain_field_tex = device.create_texture(&TextureDescriptor {
+            label: Some("rain-liquid-glass-field"),
+            size: Extent3d {
+                width: screen_w,
+                height: screen_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba16Float,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let rain_field_view = rain_field_tex.create_view(&TextureViewDescriptor::default());
+        let rain_field_sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("rain-field-sampler"),
+            address_mode_u: AddressMode::ClampToEdge,
+            address_mode_v: AddressMode::ClampToEdge,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
         });
 
         let mask_bg = device.create_bind_group(&BindGroupDescriptor {
@@ -755,6 +858,31 @@ impl SnowMonitorScene {
             ],
         });
 
+        let ledge_sim_bg = [
+            make_ledge_sim_bg(
+                device,
+                &self.ledge_sim_bgl,
+                &uniform_buf,
+                &ledge_meta_buf,
+                &ledge_a_buf,
+                &ledge_b_buf,
+                &ledge_deposit_buf,
+                &spawn_ctrl_buf,
+                &spawn_ring_buf,
+            ),
+            make_ledge_sim_bg(
+                device,
+                &self.ledge_sim_bgl,
+                &uniform_buf,
+                &ledge_meta_buf,
+                &ledge_b_buf,
+                &ledge_a_buf,
+                &ledge_deposit_buf,
+                &spawn_ctrl_buf,
+                &spawn_ring_buf,
+            ),
+        ];
+
         let particles_bg = [
             make_particles_bg(
                 device,
@@ -762,8 +890,9 @@ impl SnowMonitorScene {
                 &uniform_buf,
                 &particle_buf,
                 &mask_buf,
-                &snow_a_buf,
-                &deposit_buf,
+                &ledge_meta_buf,
+                &ledge_a_buf,
+                &ledge_deposit_buf,
                 &spawn_ctrl_buf,
                 &spawn_ring_buf,
             ),
@@ -773,89 +902,55 @@ impl SnowMonitorScene {
                 &uniform_buf,
                 &particle_buf,
                 &mask_buf,
-                &snow_b_buf,
-                &deposit_buf,
+                &ledge_meta_buf,
+                &ledge_b_buf,
+                &ledge_deposit_buf,
                 &spawn_ctrl_buf,
                 &spawn_ring_buf,
             ),
         ];
 
-        let snow_grid_bg = [
-            make_snow_grid_bg(
+        let icicles_compute_bg = [
+            make_icicles_compute_bg(
                 device,
-                &self.snow_grid_bgl,
+                &self.icicles_compute_bgl,
                 &uniform_buf,
-                &mask_buf,
-                &snow_a_buf,
-                &snow_b_buf,
-                &deposit_buf,
-                &delta_buf,
+                &ledge_meta_buf,
+                &icicle_a_buf,
+                &icicle_b_buf,
                 &spawn_ctrl_buf,
                 &spawn_ring_buf,
             ),
-            make_snow_grid_bg(
+            make_icicles_compute_bg(
                 device,
-                &self.snow_grid_bgl,
+                &self.icicles_compute_bgl,
                 &uniform_buf,
-                &mask_buf,
-                &snow_b_buf,
-                &snow_a_buf,
-                &deposit_buf,
-                &delta_buf,
+                &ledge_meta_buf,
+                &icicle_b_buf,
+                &icicle_a_buf,
                 &spawn_ctrl_buf,
                 &spawn_ring_buf,
             ),
         ];
 
-        let icicles_compute_bg = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("snow-icicles-compute-bg"),
-            layout: &self.icicles_compute_bgl,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: mask_buf.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: icicle_buf.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 3,
-                    resource: delta_buf.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 4,
-                    resource: spawn_ctrl_buf.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 5,
-                    resource: spawn_ring_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let icicles_render_bg = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("snow-icicles-render-bg"),
-            layout: &self.icicles_render_bgl,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: mask_buf.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 6,
-                    resource: icicle_buf.as_entire_binding(),
-                },
-            ],
-        });
+        let icicles_render_bg = [
+            make_icicles_render_bg(
+                device,
+                &self.icicles_render_bgl,
+                &uniform_buf,
+                &mask_buf,
+                &ledge_meta_buf,
+                &icicle_a_buf,
+            ),
+            make_icicles_render_bg(
+                device,
+                &self.icicles_render_bgl,
+                &uniform_buf,
+                &mask_buf,
+                &ledge_meta_buf,
+                &icicle_b_buf,
+            ),
+        ];
 
         let composite_bg = [
             make_composite_bg(
@@ -864,7 +959,8 @@ impl SnowMonitorScene {
                 &uniform_buf,
                 &particle_buf,
                 &mask_buf,
-                &snow_a_buf,
+                &ledge_meta_buf,
+                &ledge_a_buf,
             ),
             make_composite_bg(
                 device,
@@ -872,19 +968,63 @@ impl SnowMonitorScene {
                 &uniform_buf,
                 &particle_buf,
                 &mask_buf,
-                &snow_b_buf,
+                &ledge_meta_buf,
+                &ledge_b_buf,
             ),
         ];
 
-        tracing::debug!(
-            grid_w,
-            grid_h,
-            cell_px,
-            particle_cap,
-            "Allocated Milestone 4 GPU snow & winter effects buffers"
-        );
+        let rain_streaks_bg = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("rain-streaks-bg"),
+            layout: &self.rain_streaks_bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: rain_uniform_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: rain_streak_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let rain_field_bg = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("rain-field-bg"),
+            layout: &self.rain_field_bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: glass_uniform_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: glass_blob_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let rain_glass_bg = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("rain-glass-bg"),
+            layout: &self.rain_glass_bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: glass_uniform_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::TextureView(&rain_field_view),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::Sampler(&rain_field_sampler),
+                },
+            ],
+        });
 
         self.resources = Some(SnowGpuResources {
+            screen_w,
+            screen_h,
             grid_w,
             grid_h,
             cell_px,
@@ -892,34 +1032,74 @@ impl SnowMonitorScene {
             uniform_buf,
             window_buf,
             delta_buf,
+            ledge_meta_buf,
             particle_buf,
             _mask_buf: mask_buf,
-            _snow_a_buf: snow_a_buf,
-            _snow_b_buf: snow_b_buf,
-            _deposit_buf: deposit_buf,
-            _icicle_buf: icicle_buf,
+            _ledge_a_buf: ledge_a_buf,
+            _ledge_b_buf: ledge_b_buf,
+            _ledge_deposit_buf: ledge_deposit_buf,
+            _icicle_a_buf: icicle_a_buf,
+            _icicle_b_buf: icicle_b_buf,
             _spawn_ctrl_buf: spawn_ctrl_buf,
             _spawn_ring_buf: spawn_ring_buf,
+            rain_uniform_buf,
+            rain_streak_buf,
+            glass_uniform_buf,
+            glass_blob_buf,
+            _rain_field_tex: rain_field_tex,
+            rain_field_view,
+            _rain_field_sampler: rain_field_sampler,
             mask_bg,
+            ledge_sim_bg,
             particles_bg,
-            snow_grid_bg,
             icicles_compute_bg,
             icicles_render_bg,
             composite_bg,
+            rain_streaks_bg,
+            rain_field_bg,
+            rain_glass_bg,
         });
         self.ping_pong = 0;
-        self.last_revision = u64::MAX;
-        self.prev_windows.clear();
+        self.ledge_tracker.clear();
     }
 }
 
 impl OverlaySceneRenderer for SnowMonitorScene {
+    fn desired_pace(&self) -> PaceHint {
+        if self.interactive_hold_secs > 0.0 || self.gust_timer > 0.0 {
+            PaceHint::Interactive
+        } else if self.lively_hold_secs > 0.0 {
+            PaceHint::Lively
+        } else {
+            PaceHint::Calm
+        }
+    }
+
     fn prepare_and_simulate(&mut self, ctx: &mut SceneRenderContext<'_>) {
         let cfg = &ctx.state.config;
+        let has_snow = cfg.scene.has_snow();
+        let has_rain = cfg.scene.has_rain();
+
+        if self.prev_has_snow == Some(true) && !has_snow {
+            // Smooth wind gust transition when switching out of snow mode
+            self.gust_timer = GUST_SWEEP_SECS;
+        }
+        self.prev_has_snow = Some(has_snow);
+
+        if self.last_blow_seq != ctx.state.blow_away_seq {
+            self.last_blow_seq = ctx.state.blow_away_seq;
+            self.gust_timer = GUST_SWEEP_SECS;
+            self.interactive_hold_secs = self.interactive_hold_secs.max(0.75);
+        }
+
         let max_for_preset = cfg.quality.max_particles_per_monitor;
-        let active_particles = ((max_for_preset as f32) * cfg.snow.intensity.clamp(0.0, 2.0))
-            .round()
-            .clamp(0.0, max_for_preset as f32) as u32;
+        let active_particles = if has_snow {
+            ((max_for_preset as f32) * cfg.snow.intensity.clamp(0.0, 2.0))
+                .round()
+                .clamp(0.0, max_for_preset as f32) as u32
+        } else {
+            0
+        };
 
         self.ensure_resources(
             ctx.device,
@@ -936,42 +1116,12 @@ impl OverlaySceneRenderer for SnowMonitorScene {
         self.active_particles = active_particles.min(res.particle_cap);
         self.elapsed_time += ctx.dt_secs;
         self.frame_counter = self.frame_counter.wrapping_add(1);
+        self.interactive_hold_secs = (self.interactive_hold_secs - ctx.dt_secs).max(0.0);
+        self.lively_hold_secs = (self.lively_hold_secs - ctx.dt_secs).max(0.0);
 
         if self.last_hour_check.elapsed().as_secs() >= 5 {
             self.cached_hour = local_hour_of_day();
             self.last_hour_check = Instant::now();
-        }
-
-        let mut mask_dirty = false;
-        let mut delta_count = 0u32;
-
-        if self.last_revision != ctx.state.revision {
-            let gpu_windows = build_monitor_windows(ctx.monitor, &ctx.state.windows);
-            self.last_window_count = gpu_windows.len() as u32;
-            if !gpu_windows.is_empty() {
-                ctx.queue.write_buffer(
-                    &res.window_buf,
-                    0,
-                    bytemuck::cast_slice(&gpu_windows),
-                );
-            }
-
-            let deltas = compute_window_deltas(
-                &mut self.prev_windows,
-                &gpu_windows,
-                res.cell_px as f32,
-                ctx.monitor.scale_factor,
-                ctx.dt_secs,
-                cfg.snow.window_shake_sensitivity,
-            );
-            delta_count = deltas.len() as u32;
-            if !deltas.is_empty() {
-                ctx.queue
-                    .write_buffer(&res.delta_buf, 0, bytemuck::cast_slice(&deltas));
-            }
-
-            self.last_revision = ctx.state.revision;
-            mask_dirty = true;
         }
 
         let scale = ctx.monitor.scale_factor.max(0.25);
@@ -1006,6 +1156,9 @@ impl OverlaySceneRenderer for SnowMonitorScene {
                 ];
                 self.last_distinct_cursor = Some(cur_pos);
                 self.cursor_stale_secs = 0.0;
+                if moved_sq > 9.0 {
+                    self.interactive_hold_secs = 0.45;
+                }
             } else {
                 self.cursor_stale_secs += dt_sim;
                 if self.cursor_stale_secs > 0.045 {
@@ -1024,18 +1177,79 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             self.cursor_stale_secs = 0.0;
             self.smoothed_cursor_vel = [0.0, 0.0];
         }
-        let wind = wind_vector(cfg.snow.wind_direction_deg, cfg.snow.wind_strength);
 
-        let icicles_on = cfg.atmosphere.icicles_enabled && cfg.quality.icicles_enabled;
-        let frost_on = cfg.atmosphere.frost_enabled && cfg.quality.frost_enabled;
+        let wind = wind_vector(cfg.snow.wind_direction_deg, cfg.snow.wind_strength);
+        let gust_dir = if wind.x < -5.0 { -1.0 } else { 1.0 };
+        let blow_gust = if self.gust_timer > 0.0 {
+            let progress = 1.0 - (self.gust_timer / GUST_SWEEP_SECS).clamp(0.0, 1.0);
+            self.gust_timer = (self.gust_timer - ctx.dt_secs).max(0.0);
+            let mon_w_phys = ctx.monitor.width.max(1) as f32;
+            let gust_x = if gust_dir > 0.0 {
+                -150.0 + progress * (mon_w_phys + 300.0)
+            } else {
+                (mon_w_phys + 150.0) - progress * (mon_w_phys + 300.0)
+            };
+            Some((gust_x, gust_dir))
+        } else {
+            None
+        };
+
+        // Step SnowLayer 1D window ledges (always stepped if snow enabled or gust active)
+        let ledge_out = self.ledge_tracker.step(
+            ctx.monitor,
+            &ctx.state.monitor_layout,
+            &ctx.state.windows,
+            ctx.dt_secs,
+            cfg.snow.window_shake_sensitivity,
+            cfg.snow.rounded_corners,
+            cfg.snow.corner_radius_px,
+            cfg.snow.max_drift_height_px,
+            res.cell_px as f32,
+        );
+
+        if ledge_out.any_interactive {
+            self.interactive_hold_secs = self.interactive_hold_secs.max(0.45);
+        }
+
+        if !ledge_out.gpu_windows.is_empty() {
+            ctx.queue.write_buffer(
+                &res.window_buf,
+                0,
+                bytemuck::cast_slice(&ledge_out.gpu_windows),
+            );
+        }
+        ctx.queue.write_buffer(
+            &res.ledge_meta_buf,
+            0,
+            bytemuck::cast_slice(&ledge_out.ledge_metas),
+        );
+        let delta_count = ledge_out.deltas.len().min(MAX_GPU_WINDOWS) as u32;
+        if delta_count > 0 {
+            ctx.queue.write_buffer(
+                &res.delta_buf,
+                0,
+                bytemuck::cast_slice(&ledge_out.deltas[..delta_count as usize]),
+            );
+        }
+
+        let icicles_on = has_snow && cfg.atmosphere.icicles_enabled && cfg.quality.icicles_enabled;
+        let frost_on = has_snow && cfg.atmosphere.frost_enabled && cfg.quality.frost_enabled;
         let tod_tint = if cfg.atmosphere.time_of_day_tint && cfg.quality.time_of_day_tint_enabled {
             0.85
         } else {
             0.0
         };
+        let shadow_tint = if cfg.snow.wallpaper_shadow_tint {
+            ctx.state.wallpaper_tint
+        } else {
+            [0.76, 0.87, 0.98]
+        };
 
         let uniforms = SimUniforms {
-            screen_size: [ctx.monitor.width.max(1) as f32, ctx.monitor.height.max(1) as f32],
+            screen_size: [
+                ctx.monitor.width.max(1) as f32,
+                ctx.monitor.height.max(1) as f32,
+            ],
             grid_size: [res.grid_w, res.grid_h],
             cell_px: res.cell_px as f32,
             scale_factor: scale,
@@ -1045,7 +1259,7 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             gustiness: cfg.snow.gustiness,
             turbulence_octaves: cfg.quality.wind_turbulence_octaves,
             active_particles: self.active_particles,
-            window_count: self.last_window_count,
+            window_count: ledge_out.gpu_windows.len() as u32,
             flake_size_px: cfg.snow.flake_size_px,
             style_mix: cfg.snow.style_mix,
             accumulation_rate: cfg.snow.accumulation_rate,
@@ -1076,7 +1290,13 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             wind_gust_enabled: u32::from(cfg.quality.wind_gusts_enabled),
             prev_cursor_pos: swept_prev_pos,
             snow_opacity: cfg.snow.opacity.clamp(0.0, 1.0),
-            _pad_u1: 0,
+            sparkles_enabled: u32::from(cfg.snow.drift_sparkles),
+            shadow_tint,
+            blow_gust_active: u32::from(blow_gust.is_some()),
+            blow_gust_x: blow_gust.map(|(x, _)| x).unwrap_or(0.0),
+            blow_gust_dir: gust_dir,
+            snow_enabled: u32::from(has_snow),
+            rain_mist_intensity: if has_rain { cfg.rain.mist_intensity } else { 0.0 },
         };
         ctx.queue
             .write_buffer(&res.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -1084,6 +1304,7 @@ impl OverlaySceneRenderer for SnowMonitorScene {
         let read_idx = self.ping_pong;
         let gx_groups = res.grid_w.div_ceil(8);
         let gy_groups = res.grid_h.div_ceil(8);
+        let mask_dirty = ledge_out.mask_dirty || self.frame_counter <= 2;
 
         {
             let mut cpass = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1097,24 +1318,122 @@ impl OverlaySceneRenderer for SnowMonitorScene {
                 cpass.dispatch_workgroups(gx_groups, gy_groups, 1);
             }
 
-            if self.active_particles > 0 {
-                cpass.set_pipeline(&self.particles_pipeline);
-                cpass.set_bind_group(0, &res.particles_bg[read_idx], &[]);
-                cpass.dispatch_workgroups(self.active_particles.div_ceil(64), 1, 1);
-            }
+            if has_snow {
+                if self.active_particles > 0 {
+                    cpass.set_pipeline(&self.particles_pipeline);
+                    cpass.set_bind_group(0, &res.particles_bg[read_idx], &[]);
+                    cpass.dispatch_workgroups(self.active_particles.div_ceil(64), 1, 1);
+                }
 
-            cpass.set_pipeline(&self.snow_grid_pipeline);
-            cpass.set_bind_group(0, &res.snow_grid_bg[read_idx], &[]);
-            cpass.dispatch_workgroups(gx_groups, gy_groups, 1);
+                cpass.set_pipeline(&self.ledge_sim_pipeline);
+                cpass.set_bind_group(0, &res.ledge_sim_bg[read_idx], &[]);
+                cpass.dispatch_workgroups(
+                    (MAX_LEDGE_COLS as u32).div_ceil(64),
+                    MAX_LEDGE_SLOTS as u32,
+                    1,
+                );
 
-            if icicles_on || mask_dirty {
                 cpass.set_pipeline(&self.icicles_compute_pipeline);
-                cpass.set_bind_group(0, &res.icicles_compute_bg, &[]);
-                cpass.dispatch_workgroups(gx_groups, gy_groups, 1);
+                cpass.set_bind_group(0, &res.icicles_compute_bg[read_idx], &[]);
+                cpass.dispatch_workgroups(
+                    (MAX_LEDGE_COLS as u32).div_ceil(64),
+                    MAX_LEDGE_SLOTS as u32,
+                    1,
+                );
             }
         }
 
-        self.ping_pong = read_idx ^ 1;
+        // Step Rain simulation + offscreen Liquid Glass scalar-field pass
+        if has_rain {
+            let rain_out = self.rain_sim.step(
+                ctx.monitor,
+                &ctx.state.windows,
+                Vec2::new(cursor_local_x / scale, cursor_local_y / scale),
+                Vec2::new(
+                    self.smoothed_cursor_vel[0] / scale,
+                    self.smoothed_cursor_vel[1] / scale,
+                ),
+                wind,
+                ctx.dt_secs,
+                &cfg.rain,
+                max_for_preset,
+                cfg.snow.rounded_corners,
+                cfg.snow.corner_radius_px,
+                cfg.snow.window_shake_sensitivity,
+                blow_gust.map(|(gx, gd)| (gx / scale, gd)),
+            );
+
+            if rain_out.any_interactive {
+                self.interactive_hold_secs = self.interactive_hold_secs.max(0.35);
+            }
+            if rain_out.any_lively {
+                self.lively_hold_secs = self.lively_hold_secs.max(0.25);
+            }
+
+            self.rain_streak_count = rain_out.streaks.len().min(MAX_RAIN_STREAKS) as u32;
+            if self.rain_streak_count > 0 {
+                let ru = RainUniforms {
+                    screen_size: [res.screen_w as f32, res.screen_h as f32],
+                    premultiplied: u32::from(ctx.alpha_mode == CompositeAlphaMode::PreMultiplied),
+                    _pad0: 0,
+                };
+                ctx.queue
+                    .write_buffer(&res.rain_uniform_buf, 0, bytemuck::bytes_of(&ru));
+                ctx.queue.write_buffer(
+                    &res.rain_streak_buf,
+                    0,
+                    bytemuck::cast_slice(&rain_out.streaks[..self.rain_streak_count as usize]),
+                );
+            }
+
+            self.glass_blob_count = rain_out.glass_blobs.len().min(MAX_GLASS_BLOBS) as u32;
+            if self.glass_blob_count > 0 {
+                let gu = GlassUniforms {
+                    screen_size: [res.screen_w as f32, res.screen_h as f32],
+                    texel_size: [1.0 / res.screen_w as f32, 1.0 / res.screen_h as f32],
+                    premultiplied: u32::from(ctx.alpha_mode == CompositeAlphaMode::PreMultiplied),
+                    opacity: cfg.rain.opacity.clamp(0.0, 1.0),
+                    _pad0: 0,
+                    _pad1: 0,
+                };
+                ctx.queue
+                    .write_buffer(&res.glass_uniform_buf, 0, bytemuck::bytes_of(&gu));
+                ctx.queue.write_buffer(
+                    &res.glass_blob_buf,
+                    0,
+                    bytemuck::cast_slice(&rain_out.glass_blobs[..self.glass_blob_count as usize]),
+                );
+
+                // Offscreen Liquid Glass scalar-field accumulation pass (only when glass drops exist!)
+                let mut fpass = ctx.encoder.begin_render_pass(&RenderPassDescriptor {
+                    label: Some("rain-liquid-glass-field-pass"),
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: &res.rain_field_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: Operations {
+                            load: LoadOp::Clear(Color::TRANSPARENT),
+                            store: StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                fpass.set_pipeline(&self.rain_field_pipeline);
+                fpass.set_bind_group(0, &res.rain_field_bg, &[]);
+                fpass.draw(0..6, 0..self.glass_blob_count);
+            }
+        } else {
+            self.rain_streak_count = 0;
+            self.glass_blob_count = 0;
+            self.rain_sim.clear();
+        }
+
+        if has_snow {
+            self.ping_pong = read_idx ^ 1;
+        }
         let _ = &res.particle_buf;
     }
 
@@ -1128,50 +1447,74 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             return;
         };
         let cfg = &state.config;
+        let has_snow = cfg.scene.has_snow();
+        let has_rain = cfg.scene.has_rain();
         let bg = &res.composite_bg[self.ping_pong];
 
-        if cfg.quality.fog_blizzard_level > 0 && cfg.atmosphere.fog_blizzard_intensity > 0.005 {
+        let draw_snow_fog = has_snow
+            && cfg.quality.fog_blizzard_level > 0
+            && cfg.atmosphere.fog_blizzard_intensity > 0.005;
+        let draw_rain_mist = has_rain && cfg.rain.mist_intensity > 0.005;
+        if draw_snow_fog || draw_rain_mist {
             pass.set_pipeline(&self.atmosphere_pipeline);
             pass.set_bind_group(0, bg, &[]);
             pass.draw(0..3, 0..1);
         }
 
-        pass.set_pipeline(&self.drifts_pipeline);
-        pass.set_bind_group(0, bg, &[]);
-        pass.draw(0..3, 0..1);
-
-        if cfg.atmosphere.frost_enabled
-            && cfg.quality.frost_enabled
-            && cfg.quality.frost_detail_level > 0
-            && cfg.atmosphere.frost_density > 0.005
-        {
-            pass.set_pipeline(&self.frost_render_pipeline);
-            pass.set_bind_group(0, &res.icicles_render_bg, &[]);
-            pass.draw(0..3, 0..1);
-        }
-
-        if cfg.atmosphere.icicles_enabled && cfg.quality.icicles_enabled && cfg.quality.icicles_detail_level > 0 {
-            pass.set_pipeline(&self.icicles_render_pipeline);
-            pass.set_bind_group(0, &res.icicles_render_bg, &[]);
-            pass.draw(0..3, 0..1);
-        }
-
-        if self.active_particles > 0 {
-            pass.set_pipeline(&self.flakes_pipeline);
+        if has_snow {
+            pass.set_pipeline(&self.drifts_pipeline);
             pass.set_bind_group(0, bg, &[]);
-            pass.draw(0..6, 0..self.active_particles);
+            pass.draw(0..3, 0..1);
+
+            if cfg.atmosphere.frost_enabled
+                && cfg.quality.frost_enabled
+                && cfg.quality.frost_detail_level > 0
+                && cfg.atmosphere.frost_density > 0.005
+            {
+                pass.set_pipeline(&self.frost_render_pipeline);
+                pass.set_bind_group(0, &res.icicles_render_bg[self.ping_pong], &[]);
+                pass.draw(0..3, 0..1);
+            }
+
+            if cfg.atmosphere.icicles_enabled
+                && cfg.quality.icicles_enabled
+                && cfg.quality.icicles_detail_level > 0
+            {
+                pass.set_pipeline(&self.icicles_render_pipeline);
+                pass.set_bind_group(0, &res.icicles_render_bg[self.ping_pong], &[]);
+                pass.draw(0..3, 0..1);
+            }
+
+            if self.active_particles > 0 {
+                pass.set_pipeline(&self.flakes_pipeline);
+                pass.set_bind_group(0, bg, &[]);
+                pass.draw(0..6, 0..self.active_particles);
+            }
+        }
+
+        if has_rain {
+            if self.glass_blob_count > 0 {
+                pass.set_pipeline(&self.rain_glass_pipeline);
+                pass.set_bind_group(0, &res.rain_glass_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            if self.rain_streak_count > 0 {
+                pass.set_pipeline(&self.rain_streaks_pipeline);
+                pass.set_bind_group(0, &res.rain_streaks_bg, &[]);
+                pass.draw(0..6, 0..self.rain_streak_count);
+            }
         }
     }
 }
 
-fn uniform_entry(binding: u32, visibility: ShaderStages) -> BindGroupLayoutEntry {
+fn uniform_entry(binding: u32, visibility: ShaderStages, size_bytes: usize) -> BindGroupLayoutEntry {
     BindGroupLayoutEntry {
         binding,
         visibility,
         ty: BindingType::Buffer {
             ty: BufferBindingType::Uniform,
             has_dynamic_offset: false,
-            min_binding_size: NonZeroU64::new(std::mem::size_of::<SimUniforms>() as u64),
+            min_binding_size: NonZeroU64::new(size_bytes as u64),
         },
         count: None,
     }
@@ -1212,6 +1555,7 @@ fn create_compute_pipeline(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_render_pipeline(
     device: &Device,
     label: &str,
@@ -1220,6 +1564,7 @@ fn create_render_pipeline(
     vs_entry: &str,
     fs_entry: &str,
     surface_format: TextureFormat,
+    blend: BlendState,
 ) -> RenderPipeline {
     let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
         label: Some(label),
@@ -1240,7 +1585,7 @@ fn create_render_pipeline(
             entry_point: Some(fs_entry),
             targets: &[Some(ColorTargetState {
                 format: surface_format,
-                blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                blend: Some(blend),
                 write_mask: ColorWrites::ALL,
             })],
             compilation_options: Default::default(),
@@ -1254,14 +1599,63 @@ fn create_render_pipeline(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn make_ledge_sim_bg(
+    device: &Device,
+    bgl: &BindGroupLayout,
+    uniform_buf: &Buffer,
+    ledge_meta_buf: &Buffer,
+    ledge_in: &Buffer,
+    ledge_out: &Buffer,
+    ledge_deposit_buf: &Buffer,
+    spawn_ctrl_buf: &Buffer,
+    spawn_ring_buf: &Buffer,
+) -> BindGroup {
+    device.create_bind_group(&BindGroupDescriptor {
+        label: Some("snow-ledge-sim-bg"),
+        layout: bgl,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: ledge_meta_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 2,
+                resource: ledge_in.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 3,
+                resource: ledge_out.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 4,
+                resource: ledge_deposit_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 5,
+                resource: spawn_ctrl_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 6,
+                resource: spawn_ring_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn make_particles_bg(
     device: &Device,
     bgl: &BindGroupLayout,
     uniform_buf: &Buffer,
     particle_buf: &Buffer,
     mask_buf: &Buffer,
-    snow_buf: &Buffer,
-    deposit_buf: &Buffer,
+    ledge_meta_buf: &Buffer,
+    ledge_buf: &Buffer,
+    ledge_deposit_buf: &Buffer,
     spawn_ctrl_buf: &Buffer,
     spawn_ring_buf: &Buffer,
 ) -> BindGroup {
@@ -1283,64 +1677,15 @@ fn make_particles_bg(
             },
             BindGroupEntry {
                 binding: 3,
-                resource: snow_buf.as_entire_binding(),
+                resource: ledge_meta_buf.as_entire_binding(),
             },
             BindGroupEntry {
                 binding: 4,
-                resource: deposit_buf.as_entire_binding(),
+                resource: ledge_buf.as_entire_binding(),
             },
             BindGroupEntry {
                 binding: 5,
-                resource: spawn_ctrl_buf.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 6,
-                resource: spawn_ring_buf.as_entire_binding(),
-            },
-        ],
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn make_snow_grid_bg(
-    device: &Device,
-    bgl: &BindGroupLayout,
-    uniform_buf: &Buffer,
-    mask_buf: &Buffer,
-    snow_in: &Buffer,
-    snow_out: &Buffer,
-    deposit_buf: &Buffer,
-    delta_buf: &Buffer,
-    spawn_ctrl_buf: &Buffer,
-    spawn_ring_buf: &Buffer,
-) -> BindGroup {
-    device.create_bind_group(&BindGroupDescriptor {
-        label: Some("snow-grid-bg"),
-        layout: bgl,
-        entries: &[
-            BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 1,
-                resource: mask_buf.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 2,
-                resource: snow_in.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 3,
-                resource: snow_out.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 4,
-                resource: deposit_buf.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 5,
-                resource: delta_buf.as_entire_binding(),
+                resource: ledge_deposit_buf.as_entire_binding(),
             },
             BindGroupEntry {
                 binding: 6,
@@ -1354,13 +1699,89 @@ fn make_snow_grid_bg(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn make_icicles_compute_bg(
+    device: &Device,
+    bgl: &BindGroupLayout,
+    uniform_buf: &Buffer,
+    ledge_meta_buf: &Buffer,
+    icicle_in: &Buffer,
+    icicle_out: &Buffer,
+    spawn_ctrl_buf: &Buffer,
+    spawn_ring_buf: &Buffer,
+) -> BindGroup {
+    device.create_bind_group(&BindGroupDescriptor {
+        label: Some("snow-icicles-compute-bg"),
+        layout: bgl,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 2,
+                resource: ledge_meta_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 3,
+                resource: icicle_in.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 4,
+                resource: icicle_out.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 5,
+                resource: spawn_ctrl_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 6,
+                resource: spawn_ring_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+fn make_icicles_render_bg(
+    device: &Device,
+    bgl: &BindGroupLayout,
+    uniform_buf: &Buffer,
+    mask_buf: &Buffer,
+    ledge_meta_buf: &Buffer,
+    icicle_buf: &Buffer,
+) -> BindGroup {
+    device.create_bind_group(&BindGroupDescriptor {
+        label: Some("snow-icicles-render-bg"),
+        layout: bgl,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: mask_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 2,
+                resource: ledge_meta_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 3,
+                resource: icicle_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
 fn make_composite_bg(
     device: &Device,
     bgl: &BindGroupLayout,
     uniform_buf: &Buffer,
     particle_buf: &Buffer,
     mask_buf: &Buffer,
-    snow_buf: &Buffer,
+    ledge_meta_buf: &Buffer,
+    ledge_buf: &Buffer,
 ) -> BindGroup {
     device.create_bind_group(&BindGroupDescriptor {
         label: Some("snow-composite-bg"),
@@ -1380,7 +1801,11 @@ fn make_composite_bg(
             },
             BindGroupEntry {
                 binding: 3,
-                resource: snow_buf.as_entire_binding(),
+                resource: ledge_meta_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 4,
+                resource: ledge_buf.as_entire_binding(),
             },
         ],
     })
@@ -1392,25 +1817,32 @@ mod tests {
 
     #[test]
     fn gpu_struct_sizes_match_wgsl_layouts() {
-        assert_eq!(std::mem::size_of::<SimUniforms>(), 192);
+        assert_eq!(std::mem::size_of::<SimUniforms>(), 224);
         assert_eq!(std::mem::size_of::<GpuWindowRect>(), 32);
+        assert_eq!(std::mem::size_of::<GpuLedgeMeta>(), 64);
         assert_eq!(std::mem::size_of::<GpuWindowDelta>(), 32);
-        assert_eq!(std::mem::size_of::<MaskCell>(), 8);
-        assert_eq!(std::mem::size_of::<SnowCell>(), 16);
+        assert_eq!(std::mem::size_of::<MaskCell>(), 16);
+        assert_eq!(std::mem::size_of::<LedgeCell>(), 8);
         assert_eq!(std::mem::size_of::<IcicleCell>(), 16);
         assert_eq!(std::mem::size_of::<Particle>(), 48);
         assert_eq!(std::mem::size_of::<SpawnParticle>(), 32);
         assert_eq!(std::mem::size_of::<SpawnCtrl>(), 8);
+        assert_eq!(std::mem::size_of::<RainUniforms>(), 16);
+        assert_eq!(std::mem::size_of::<GpuRainStreak>(), 32);
+        assert_eq!(std::mem::size_of::<GlassUniforms>(), 32);
+        assert_eq!(std::mem::size_of::<GpuGlassBlob>(), 32);
     }
 
     #[test]
     fn wgsl_shaders_parse_and_validate_cleanly() {
         for (name, src) in [
             ("window_mask.wgsl", WINDOW_MASK_WGSL),
+            ("ledge_sim.wgsl", LEDGE_SIM_WGSL),
             ("particles.wgsl", PARTICLES_WGSL),
-            ("snow_grid.wgsl", SNOW_GRID_WGSL),
             ("icicles_frost.wgsl", ICICLES_FROST_WGSL),
             ("composite.wgsl", COMPOSITE_WGSL),
+            ("rain_streaks.wgsl", RAIN_STREAKS_WGSL),
+            ("rain_glass.wgsl", RAIN_GLASS_WGSL),
         ] {
             let module = naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src)));
@@ -1444,10 +1876,8 @@ mod tests {
                 width: 800,
                 height: 600,
                 z_order: 1,
-                is_minimized: false,
-                is_fullscreen: false,
-                is_desktop_or_panel: false,
                 app_class: "firefox".into(),
+                ..Default::default()
             },
             WindowRect {
                 id: 11,
@@ -1456,10 +1886,9 @@ mod tests {
                 width: 1366,
                 height: 768,
                 z_order: 0,
-                is_minimized: false,
-                is_fullscreen: false,
                 is_desktop_or_panel: true,
                 app_class: "plasmashell".into(),
+                ..Default::default()
             },
             WindowRect {
                 id: 12,
@@ -1468,10 +1897,8 @@ mod tests {
                 width: 600,
                 height: 400,
                 z_order: 2,
-                is_minimized: false,
-                is_fullscreen: false,
-                is_desktop_or_panel: false,
                 app_class: "org.kde.konsole".into(),
+                ..Default::default()
             },
         ];
 
@@ -1483,34 +1910,122 @@ mod tests {
     }
 
     #[test]
-    fn compute_window_deltas_detects_move_shake_and_close() {
-        let mut prev = HashMap::new();
-        let w1 = GpuWindowRect {
-            min_x: 100.0,
-            min_y: 100.0,
-            max_x: 500.0,
-            max_y: 400.0,
-            owner_id: 42,
-            flags: 0,
-            _pad0: 0,
-            _pad1: 0,
+    fn headless_wgpu_renders_snow_rain_and_mix_without_validation_errors() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }));
+        let Ok(adapter) = adapter else {
+            return;
         };
-        let d0 = compute_window_deltas(&mut prev, &[w1], 3.0, 1.0, 0.016, 1.0);
-        assert!(d0.is_empty());
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
 
-        // Move sharply by 120 px in 16 ms -> triggers non-zero cell shift + shake
-        let mut w1_moved = w1;
-        w1_moved.min_x = 220.0;
-        w1_moved.max_x = 620.0;
-        let d1 = compute_window_deltas(&mut prev, &[w1_moved], 3.0, 1.0, 0.016, 1.0);
-        assert_eq!(d1.len(), 1);
-        assert_eq!(d1[0].dx_cells, 40);
-        assert!(d1[0].shake_intensity > 1.0);
+        let format = TextureFormat::Bgra8Unorm;
+        let target_tex = device.create_texture(&TextureDescriptor {
+            label: Some("test-target"),
+            size: Extent3d {
+                width: 640,
+                height: 360,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let target_view = target_tex.create_view(&TextureViewDescriptor::default());
 
-        // Window disappears -> DELTA_REMOVED emitted
-        let d2 = compute_window_deltas(&mut prev, &[], 3.0, 1.0, 0.016, 1.0);
-        assert_eq!(d2.len(), 1);
-        assert_eq!(d2[0].owner_id, 42);
-        assert_eq!(d2[0].flags & DELTA_REMOVED, DELTA_REMOVED);
+        let monitor = MonitorInfo {
+            id: 1,
+            name: "HEADLESS".into(),
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 360,
+            scale_factor: 1.0,
+            refresh_hz: 60.0,
+        };
+        let win = WindowRect {
+            id: 101,
+            x: 80,
+            y: 120,
+            width: 480,
+            height: 180,
+            z_order: 1,
+            app_class: "test".into(),
+            ..Default::default()
+        };
+
+        let mut scene = SnowMonitorScene::new(&device, format);
+        let mut state = SharedSceneState {
+            windows: std::sync::Arc::new(vec![win]),
+            monitor_layout: std::sync::Arc::new(vec![monitor.clone()]),
+            ..Default::default()
+        };
+
+        use de_core::types::SceneMode;
+        let modes = [
+            (SceneMode::Snow, false),
+            (SceneMode::Rain, false),
+            (SceneMode::Snow, true),
+            (SceneMode::Snow, false),
+        ];
+
+        for (primary, mix) in modes {
+            state.config.scene.primary = primary;
+            state.config.scene.mix_enabled = mix;
+            state.config.scene.secondary = primary.other();
+            state.revision += 1;
+
+            for _ in 0..25 {
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("test-frame"),
+                });
+                {
+                    let mut ctx = SceneRenderContext {
+                        device: &device,
+                        queue: &queue,
+                        encoder: &mut encoder,
+                        target_view: &target_view,
+                        surface_format: format,
+                        alpha_mode: CompositeAlphaMode::PreMultiplied,
+                        monitor: &monitor,
+                        dt_secs: 0.016,
+                        state: &state,
+                    };
+                    scene.prepare_and_simulate(&mut ctx);
+                }
+                {
+                    let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                        label: Some("test-pass"),
+                        color_attachments: &[Some(RenderPassColorAttachment {
+                            view: &target_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: Operations {
+                                load: LoadOp::Clear(Color::TRANSPARENT),
+                                store: StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    scene.render_into_pass(&mut pass, &monitor, &state);
+                }
+                queue.submit(Some(encoder.finish()));
+            }
+        }
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
     }
 }

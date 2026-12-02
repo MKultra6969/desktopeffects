@@ -1,5 +1,5 @@
-// Pass 1: Rasterize Z-ordered visible WindowRects into MaskCell grid.
-// Determines topmost owner_id, top surfaces (for snow accumulation), and bottom edges (for icicles).
+// Pass 1: Rasterize Z-ordered visible WindowRects (with rounded corners) into MaskCell grid.
+// Determines topmost owner_id, slot_idx, top surfaces (for snow accumulation), and bottom edges (for icicles).
 
 struct SimUniforms {
     screen_size: vec2<f32>,
@@ -43,7 +43,13 @@ struct SimUniforms {
     wind_gust_enabled: u32,
     prev_cursor_pos: vec2<f32>,
     snow_opacity: f32,
-    _pad_u1: u32,
+    sparkles_enabled: u32,
+    shadow_tint: vec3<f32>,
+    blow_gust_active: u32,
+    blow_gust_x: f32,
+    blow_gust_dir: f32,
+    snow_enabled: u32,
+    rain_mist_intensity: f32,
 };
 
 struct GpuWindowRect {
@@ -53,13 +59,15 @@ struct GpuWindowRect {
     max_y: f32,
     owner_id: u32,
     flags: u32,
-    _pad0: u32,
-    _pad1: u32,
+    slot_idx: u32,
+    corner_radius_px: f32,
 };
 
 struct MaskCell {
     owner_id: u32,
     flags: u32,
+    slot_idx: u32,
+    _pad0: u32,
 };
 
 const MASK_IS_SURFACE: u32 = 1u;
@@ -68,6 +76,7 @@ const MASK_IS_PANEL: u32 = 4u;
 const MASK_IS_TOP_BEZEL: u32 = 8u;
 const FLOOR_OWNER_ID: u32 = 0xFFFFFFFFu;
 const TOP_EDGE_OWNER_ID: u32 = 0xFFFFFFFEu;
+const FLOOR_LEDGE_SLOT: u32 = 255u;
 
 @group(0) @binding(0) var<uniform> u: SimUniforms;
 @group(0) @binding(1) var<storage, read> windows: array<GpuWindowRect>;
@@ -77,11 +86,52 @@ struct WindowHit {
     owner_id: u32,
     flags: u32,
     z_rank: u32,
+    slot_idx: u32,
 };
+
+fn point_in_rounded_rect(px: f32, py: f32, w: GpuWindowRect) -> bool {
+    if (px < w.min_x || px >= w.max_x || py < w.min_y || py >= w.max_y) {
+        return false;
+    }
+    let r = w.corner_radius_px;
+    if (r <= 0.5) {
+        return true;
+    }
+    let inner_min_x = w.min_x + r;
+    let inner_max_x = w.max_x - r;
+    let inner_min_y = w.min_y + r;
+    let inner_max_y = w.max_y - r;
+    var cx: f32 = px;
+    var cy: f32 = py;
+    var in_corner = false;
+    if (px < inner_min_x && py < inner_min_y) {
+        cx = inner_min_x;
+        cy = inner_min_y;
+        in_corner = true;
+    } else if (px > inner_max_x && py < inner_min_y) {
+        cx = inner_max_x;
+        cy = inner_min_y;
+        in_corner = true;
+    } else if (px < inner_min_x && py > inner_max_y) {
+        cx = inner_min_x;
+        cy = inner_max_y;
+        in_corner = true;
+    } else if (px > inner_max_x && py > inner_max_y) {
+        cx = inner_max_x;
+        cy = inner_max_y;
+        in_corner = true;
+    }
+    if (!in_corner) {
+        return true;
+    }
+    let dx = px - cx;
+    let dy = py - cy;
+    return (dx * dx + dy * dy) <= (r * r);
+}
 
 fn find_window_at(px: f32, py: f32) -> WindowHit {
     if (u.window_count == 0u) {
-        return WindowHit(0u, 0u, 0u);
+        return WindowHit(0u, 0u, 0u, FLOOR_LEDGE_SLOT);
     }
     var i: u32 = u.window_count;
     loop {
@@ -90,11 +140,11 @@ fn find_window_at(px: f32, py: f32) -> WindowHit {
         }
         i = i - 1u;
         let w = windows[i];
-        if (px >= w.min_x && px < w.max_x && py >= w.min_y && py < w.max_y) {
-            return WindowHit(w.owner_id, w.flags, i + 1u);
+        if (point_in_rounded_rect(px, py, w)) {
+            return WindowHit(w.owner_id, w.flags, i + 1u, w.slot_idx);
         }
     }
-    return WindowHit(0u, 0u, 0u);
+    return WindowHit(0u, 0u, 0u, FLOOR_LEDGE_SLOT);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -108,6 +158,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let hit = find_window_at(px, py);
     var owner_here = hit.owner_id;
+    var slot_here = hit.slot_idx;
     var flags: u32 = 0u;
 
     if (owner_here != 0u) {
@@ -130,12 +181,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     } else if (gid.y == 0u) {
         owner_here = TOP_EDGE_OWNER_ID;
+        slot_here = FLOOR_LEDGE_SLOT;
         flags = flags | MASK_IS_BOTTOM_EDGE | MASK_IS_TOP_BEZEL;
     } else if (gid.y + 1u == u.grid_size.y) {
         owner_here = FLOOR_OWNER_ID;
+        slot_here = FLOOR_LEDGE_SLOT;
         flags = flags | MASK_IS_SURFACE | MASK_IS_PANEL | (0xFFFFu << 8u);
     }
 
     let idx = gid.y * u.grid_size.x + gid.x;
-    mask_grid[idx] = MaskCell(owner_here, flags);
+    mask_grid[idx] = MaskCell(owner_here, flags, slot_here, 0u);
 }

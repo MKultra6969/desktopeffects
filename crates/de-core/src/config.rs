@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::presets::{PresetKind, PresetTable, SnowQualitySettings};
+use crate::types::{PaceMode, SceneMode};
 
 /// Errors encountered while reading or writing configuration files.
 #[derive(Debug, Error)]
@@ -59,6 +60,14 @@ pub struct SnowConfig {
     pub cursor_radius_px: f32,
     pub cursor_force: f32,
     pub window_shake_sensitivity: f32,
+    /// Enables superellipse snowcap shaping on rounded window corners.
+    pub rounded_corners: bool,
+    /// Logical corner radius (px) for non-maximized windows (`0` = sharp rectangle).
+    pub corner_radius_px: f32,
+    /// Enables subtle shimmering crystal sparkles on snowdrifts.
+    pub drift_sparkles: bool,
+    /// Tints snowdrift base shadows using the wallpaper's lower-quarter color.
+    pub wallpaper_shadow_tint: bool,
 }
 
 impl Default for SnowConfig {
@@ -78,6 +87,10 @@ impl Default for SnowConfig {
             cursor_radius_px: 85.0,
             cursor_force: 1.0,
             window_shake_sensitivity: 1.0,
+            rounded_corners: true,
+            corner_radius_px: 6.0,
+            drift_sparkles: true,
+            wallpaper_shadow_tint: true,
         }
     }
 }
@@ -99,6 +112,82 @@ impl SnowConfig {
         self.cursor_radius_px = self.cursor_radius_px.clamp(0.0, 400.0);
         self.cursor_force = self.cursor_force.clamp(0.0, 4.0);
         self.window_shake_sensitivity = self.window_shake_sensitivity.clamp(0.0, 4.0);
+        self.corner_radius_px = self.corner_radius_px.clamp(0.0, 24.0);
+    }
+}
+
+/// Rain streaks, ballistic splashes, and liquid-glass window droplet parameters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RainConfig {
+    pub intensity: f32,
+    pub drop_size: f32,
+    pub opacity: f32,
+    pub wind_sensitivity: f32,
+    pub glass_drops_enabled: bool,
+    pub splashes_enabled: bool,
+    pub cursor_wiper_enabled: bool,
+    pub mist_intensity: f32,
+}
+
+impl Default for RainConfig {
+    fn default() -> Self {
+        Self {
+            intensity: 1.0,
+            drop_size: 1.0,
+            opacity: 0.90,
+            wind_sensitivity: 3.0,
+            glass_drops_enabled: true,
+            splashes_enabled: true,
+            cursor_wiper_enabled: true,
+            mist_intensity: 0.22,
+        }
+    }
+}
+
+impl RainConfig {
+    pub fn clamp(&mut self) {
+        self.intensity = self.intensity.clamp(0.0, 2.5);
+        self.drop_size = self.drop_size.clamp(0.5, 2.5);
+        self.opacity = self.opacity.clamp(0.0, 1.0);
+        self.wind_sensitivity = self.wind_sensitivity.clamp(0.0, 5.0);
+        self.mist_intensity = self.mist_intensity.clamp(0.0, 1.0);
+    }
+}
+
+/// Active weather scene selection and optional dual-scene mixing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SceneConfig {
+    pub primary: SceneMode,
+    pub mix_enabled: bool,
+    pub secondary: SceneMode,
+}
+
+impl Default for SceneConfig {
+    fn default() -> Self {
+        Self {
+            primary: SceneMode::Snow,
+            mix_enabled: false,
+            secondary: SceneMode::Rain,
+        }
+    }
+}
+
+impl SceneConfig {
+    /// Ensures `secondary` always complements `primary` so mix mode enables both weather effects.
+    pub fn normalize(&mut self) {
+        self.secondary = self.primary.other();
+    }
+
+    pub fn has_snow(&self) -> bool {
+        self.primary == SceneMode::Snow
+            || (self.mix_enabled && self.secondary == SceneMode::Snow)
+    }
+
+    pub fn has_rain(&self) -> bool {
+        self.primary == SceneMode::Rain
+            || (self.mix_enabled && self.secondary == SceneMode::Rain)
     }
 }
 
@@ -135,12 +224,15 @@ impl AtmosphereConfig {
     }
 }
 
-/// Performance, fullscreen rules, and battery saver settings.
+/// Performance, fullscreen rules, privacy, and battery saver settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PerformanceConfig {
     /// `0` means automatic (native monitor refresh or preset target).
     pub fps_cap: u32,
+    pub pace_mode: PaceMode,
+    pub show_in_screenshots: bool,
+    pub pause_on_screen_lock: bool,
     pub fullscreen_action: FullscreenAction,
     /// `app_class` entries that never trigger fullscreen pause/throttle.
     pub fullscreen_blacklist: Vec<String>,
@@ -155,6 +247,9 @@ impl Default for PerformanceConfig {
     fn default() -> Self {
         Self {
             fps_cap: 0,
+            pace_mode: PaceMode::Adaptive,
+            show_in_screenshots: false,
+            pause_on_screen_lock: true,
             fullscreen_action: FullscreenAction::Pause,
             fullscreen_blacklist: Vec::new(),
             fullscreen_whitelist: Vec::new(),
@@ -187,8 +282,10 @@ impl Default for MonitorOverride {
 #[serde(default)]
 pub struct Config {
     pub active_preset: PresetKind,
+    pub scene: SceneConfig,
     pub quality: SnowQualitySettings,
     pub snow: SnowConfig,
+    pub rain: RainConfig,
     pub atmosphere: AtmosphereConfig,
     pub performance: PerformanceConfig,
     pub monitors: BTreeMap<String, MonitorOverride>,
@@ -198,8 +295,10 @@ impl Default for Config {
     fn default() -> Self {
         let mut cfg = Self {
             active_preset: PresetKind::Mid,
+            scene: SceneConfig::default(),
             quality: SnowQualitySettings::default(),
             snow: SnowConfig::default(),
+            rain: RainConfig::default(),
             atmosphere: AtmosphereConfig::default(),
             performance: PerformanceConfig::default(),
             monitors: BTreeMap::new(),
@@ -295,8 +394,10 @@ impl Config {
 
     /// Normalizes all nested fields into valid ranges.
     pub fn validate(&mut self) {
+        self.scene.normalize();
         self.quality = self.quality.clone().clamped();
         self.snow.clamp();
+        self.rain.clamp();
         self.atmosphere.clamp();
         if self.performance.battery_preset == PresetKind::Custom {
             self.performance.battery_preset = PresetKind::Low;

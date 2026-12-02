@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use de_core::presets::PresetKind;
-use de_core::types::{CursorState, WindowRect};
+use de_core::types::{CursorState, SceneMode, WindowRect};
 use tokio::runtime::Runtime;
 use zbus::{Connection, interface};
 
@@ -58,6 +58,13 @@ impl GnomeBridgeIface {
     async fn trigger_command(&self, command: &str, arg: &str) {
         let parsed = match command {
             "toggle_pause" => Some(TrayCommand::TogglePaused),
+            "blow_away" => Some(TrayCommand::BlowAway),
+            "toggle_mix" => Some(TrayCommand::ToggleMix),
+            "set_scene" => match arg {
+                "snow" => Some(TrayCommand::SelectScene(SceneMode::Snow)),
+                "rain" => Some(TrayCommand::SelectScene(SceneMode::Rain)),
+                _ => None,
+            },
             "open_settings" => Some(TrayCommand::OpenSettings),
             "reload_config" => Some(TrayCommand::ReloadConfig),
             "quit" => Some(TrayCommand::Quit),

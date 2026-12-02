@@ -1,0 +1,64 @@
+name: Feature Request
+description: Suggest a new weather scene, shader effect, UI improvement, or platform capability
+title: "[Feature]: "
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea for a new visual effect, physics interaction, backend, or UX improvement? Share it here!
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - Visual Effect / Shader (WGSL)
+        - Weather Scene (Snow / Rain / Mix / New Season)
+        - Interactive Physics (Cursor / Windows / Props)
+        - Settings UI / Tray (iced / ksni)
+        - Platform / Compositor Support
+        - Performance / Power Policy
+        - Localization (i18n)
+        - Packaging / CLI
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: Is your feature request related to a specific limitation or use case?
+      placeholder: e.g., I'd like English UI localization or support for Hyprland layer-shell...
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe the behavior, parameters, or visual look you have in mind.
+      placeholder: Describe how this should work from a user perspective...
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any workarounds, existing config tweaks, or alternative approaches you've thought of.
+
+  - type: textarea
+    id: context
+    attributes:
+      label: References / Mockups
+      description: Links, sketches, shader references, or similar projects for inspiration.
+
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution
+      options:
+        - label: I would be interested in submitting a Pull Request for this feature.
+          required: false
