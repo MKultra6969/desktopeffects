@@ -82,6 +82,7 @@ where
 }
 
 /// Sends one request using a bounded exchange off the settings UI's Tokio runtime.
+/// The 2.5 s budget exceeds the daemon's 2 s reply wait so a slow reply is not dropped.
 pub fn send_daemon_request(request: IpcRequest) -> Result<IpcResponse, IpcError> {
     thread::Builder::new()
         .name("de-pipe-client".into())
@@ -91,7 +92,7 @@ pub fn send_daemon_request(request: IpcRequest) -> Result<IpcResponse, IpcError>
                 .enable_time()
                 .build()?;
             runtime.block_on(async move {
-                tokio::time::timeout(Duration::from_millis(800), exchange(request))
+                tokio::time::timeout(Duration::from_millis(2500), exchange(request))
                     .await
                     .map_err(|_| {
                         io::Error::new(io::ErrorKind::TimedOut, "daemon request timed out")

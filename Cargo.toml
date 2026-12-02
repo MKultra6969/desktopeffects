@@ -20,7 +20,7 @@ bytemuck = { version = "1", features = ["derive"] }
 directories = "6"
 futures-util = "0.3"
 glam = "0.30"
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "x11", "wayland", "tokio", "crisp", "linux-theme-detection"] }
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "x11", "wayland", "tokio", "crisp", "linux-theme-detection", "svg"] }
 ksni = "0.3"
 libc = "0.2"
 notify-rust = "4"
