@@ -380,9 +380,17 @@ impl SettingsApp {
         if let Ok(mut cfg) = Config::load_or_default() {
             sanitize(&mut cfg);
             cfg.validate();
-            self.saved = cfg;
-            self.dirty_unsaved = self.config != self.saved;
+            self.reconcile_disk_config(cfg);
         }
+    }
+
+    /// Adopts an external file change; a dirty draft stays, marked against the new saved state.
+    pub(crate) fn reconcile_disk_config(&mut self, cfg: Config) {
+        if !self.dirty_unsaved {
+            self.config = cfg.clone();
+        }
+        self.saved = cfg;
+        self.dirty_unsaved = self.config != self.saved;
     }
 
     fn on_ipc_reply(&mut self, op: IpcOp, reply: Result<IpcResponse, String>) -> Task<Message> {

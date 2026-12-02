@@ -121,6 +121,25 @@ fn derived_cache_tracks_edits() {
 }
 
 #[test]
+fn disk_reload_adopts_config_when_clean_and_keeps_draft_when_dirty() {
+    let mut app = offline_app();
+    let mut external = Config::default();
+    external.snow.intensity = 2.0;
+    app.reconcile_disk_config(external);
+    assert!((app.config.snow.intensity - 2.0).abs() < 1e-4);
+    assert!(!app.dirty_unsaved);
+
+    app.config.snow.intensity = 1.5;
+    app.dirty_unsaved = true;
+    let mut external = Config::default();
+    external.snow.intensity = 3.0;
+    app.reconcile_disk_config(external);
+    assert!((app.config.snow.intensity - 1.5).abs() < 1e-4);
+    assert!((app.saved.snow.intensity - 3.0).abs() < 1e-4);
+    assert!(app.dirty_unsaved);
+}
+
+#[test]
 fn unsaved_bar_tracks_difference_from_saved_config() {
     let mut app = offline_app();
     let _ = app.update(Message::IntensityChanged(1.5));
