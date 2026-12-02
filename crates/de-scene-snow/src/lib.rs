@@ -1,5 +1,5 @@
 //! GPU-accelerated Snow (`SnowLayer` 1D window ledges + particles + icicles + frost)
-//! and Rain (`RainSim` streaks + ballistic splashes + offscreen Liquid Glass droplets).
+//! and Rain (`RainSim` streaks + ballistic splashes + offscreen wet-glass droplets).
 
 pub mod ledge;
 pub mod rain;
@@ -313,7 +313,7 @@ struct SnowGpuResources {
 }
 
 /// Per-monitor GPU compute + render pipeline for Snow (`SnowLayer` 1D ledges, icicles, frost,
-/// sparkles, wallpaper tint) and Rain (`RainSim` streaks, splashes, Liquid Glass droplets).
+/// sparkles, wallpaper tint) and Rain (`RainSim` streaks, splashes, wet-glass droplets).
 pub struct SnowMonitorScene {
     mask_bgl: BindGroupLayout,
     ledge_sim_bgl: BindGroupLayout,
@@ -1343,8 +1343,9 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             }
         }
 
-        // Step Rain simulation + offscreen Liquid Glass scalar-field pass
+        // Step Rain simulation + offscreen wet-glass scalar-field pass
         if has_rain {
+            let rain_wind = wind_vector(cfg.rain.wind_direction_deg, cfg.rain.wind_strength);
             let rain_out = self.rain_sim.step(
                 ctx.monitor,
                 &ctx.state.windows,
@@ -1353,10 +1354,9 @@ impl OverlaySceneRenderer for SnowMonitorScene {
                     self.smoothed_cursor_vel[0] / scale,
                     self.smoothed_cursor_vel[1] / scale,
                 ),
-                wind,
+                rain_wind,
                 ctx.dt_secs,
                 &cfg.rain,
-                max_for_preset,
                 cfg.snow.rounded_corners,
                 cfg.snow.corner_radius_px,
                 cfg.snow.window_shake_sensitivity,
@@ -1404,9 +1404,9 @@ impl OverlaySceneRenderer for SnowMonitorScene {
                     bytemuck::cast_slice(&rain_out.glass_blobs[..self.glass_blob_count as usize]),
                 );
 
-                // Offscreen Liquid Glass scalar-field accumulation pass (only when glass drops exist!)
+                // Offscreen wet-glass scalar-field accumulation pass (only when glass drops exist!)
                 let mut fpass = ctx.encoder.begin_render_pass(&RenderPassDescriptor {
-                    label: Some("rain-liquid-glass-field-pass"),
+                    label: Some("rain-wet-glass-field-pass"),
                     color_attachments: &[Some(RenderPassColorAttachment {
                         view: &res.rain_field_view,
                         depth_slice: None,

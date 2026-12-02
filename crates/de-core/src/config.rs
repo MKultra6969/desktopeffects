@@ -120,10 +120,18 @@ impl SnowConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RainConfig {
+    /// Falling-streak density only; window droplets use `glass_density`.
     pub intensity: f32,
+    /// Droplet/streak size only.
     pub drop_size: f32,
+    /// Alpha only; never changes the simulated or rendered size.
     pub opacity: f32,
-    pub wind_sensitivity: f32,
+    /// Rain's own wind magnitude (px/s), independent of the snow wind.
+    pub wind_strength: f32,
+    /// Rain's own wind direction in degrees (0 = right, 90 = down, 180 = left).
+    pub wind_direction_deg: f32,
+    /// Window droplet spawn rate and per-window cap multiplier.
+    pub glass_density: f32,
     pub glass_drops_enabled: bool,
     pub splashes_enabled: bool,
     pub cursor_wiper_enabled: bool,
@@ -136,7 +144,9 @@ impl Default for RainConfig {
             intensity: 1.0,
             drop_size: 1.0,
             opacity: 0.90,
-            wind_sensitivity: 3.0,
+            wind_strength: 170.0,
+            wind_direction_deg: 55.0,
+            glass_density: 1.0,
             glass_drops_enabled: true,
             splashes_enabled: true,
             cursor_wiper_enabled: true,
@@ -150,7 +160,9 @@ impl RainConfig {
         self.intensity = self.intensity.clamp(0.0, 2.5);
         self.drop_size = self.drop_size.clamp(0.5, 2.5);
         self.opacity = self.opacity.clamp(0.0, 1.0);
-        self.wind_sensitivity = self.wind_sensitivity.clamp(0.0, 5.0);
+        self.wind_strength = self.wind_strength.clamp(-300.0, 300.0);
+        self.wind_direction_deg = self.wind_direction_deg.rem_euclid(360.0);
+        self.glass_density = self.glass_density.clamp(0.0, 2.0);
         self.mist_intensity = self.mist_intensity.clamp(0.0, 1.0);
     }
 }

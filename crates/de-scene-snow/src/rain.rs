@@ -1,4 +1,4 @@
-//! Rain, ballistic splashes, and window "Liquid Glass" droplet simulation (`RainSim`).
+//! Rain, ballistic splashes, and window wet-glass droplet simulation (`RainSim`).
 //!
 //! Simulates falling rain streaks (with 3x wind sensitivity), top-edge micro-spray,
 //! running glass drops with dust-speck catching/bulge/jiggle, drying wet film trails,
@@ -18,13 +18,15 @@ const SPRAY_REACH: f32 = 14.0;
 const MAX_SPRAY_DEPTH: f32 = 42.0;
 const RUN_SHARE: f32 = 0.045;
 const SPECK_SHARE: f32 = 0.05;
-const LARGEST_DROP: f32 = 4.3;
+const LARGEST_DROP: f32 = 10.0;
 const HEAVY_HANGING: f32 = 2.0;
-const MAX_GLASS_DROPS_PER_WIN: usize = 20;
-const MAX_SPRAY_PER_WIN: usize = 28;
-const MAX_BEADS_PER_WIN: usize = 42;
-const MAX_FILM_PER_WIN: usize = 48;
-const MAX_HANGING_PER_WIN: usize = 16;
+const MAX_GLASS_DROPS_PER_WIN: usize = 48;
+const MAX_SPRAY_PER_WIN: usize = 56;
+const MAX_BEADS_PER_WIN: usize = 96;
+const MAX_FILM_PER_WIN: usize = 96;
+const MAX_HANGING_PER_WIN: usize = 24;
+/// Peak wet-film field amplitude (before the shader's 0.35 gain).
+const FILM_FIELD_STRENGTH: f32 = 0.30;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable, Debug, Default)]
@@ -43,10 +45,12 @@ pub struct GpuGlassBlob {
     pub pos: [f32; 2],
     pub radius_px: f32,
     pub stretch_y: f32,
+    /// Metaball field amplitude; kept constant so size no longer depends on opacity.
     pub strength: f32,
     pub kind: u32, // 0 = droplet/bead/drop, 1 = hanging pear, 2 = wet film streak
     pub angle: f32,
-    pub _pad0: f32,
+    /// Coverage multiplier independent of `strength`.
+    pub alpha: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -214,7 +218,6 @@ impl RainSim {
         wind_logical: Vec2,
         dt_secs: f32,
         rain_cfg: &RainConfig,
-        max_preset_particles: u32,
         rounded_corners: bool,
         corner_radius_cfg: f32,
         shake_sensitivity: f32,
@@ -224,11 +227,19 @@ impl RainSim {
         let scale = monitor.scale_factor.max(0.25);
         let mon_w = monitor.logical_width().max(1.0);
         let mon_h = monitor.logical_height().max(1.0);
+        let glass_density = rain_cfg.glass_density.clamp(0.0, 2.0);
+        let max_drops = (MAX_GLASS_DROPS_PER_WIN as f32 * glass_density).round() as usize;
+        let max_spray = (MAX_SPRAY_PER_WIN as f32 * glass_density).round() as usize;
+        let max_beads = (MAX_BEADS_PER_WIN as f32 * glass_density).round() as usize;
+        let max_film = (MAX_FILM_PER_WIN as f32 * glass_density).round() as usize;
+        let max_hanging = (MAX_HANGING_PER_WIN as f32 * glass_density).round() as usize;
 
+        // Density is derived from monitor area, never from the snow preset.
         let target_streaks = if rain_cfg.intensity <= 0.001 || rain_cfg.opacity <= 0.001 {
             0
         } else {
-            let base = (max_preset_particles as f32 * 0.09).clamp(60.0, 2200.0);
+            let area_factor = (mon_w * mon_h / (1920.0 * 1080.0)).clamp(0.35, 4.0);
+            let base = 400.0 * area_factor;
             (base * rain_cfg.intensity).round().clamp(1.0, 3200.0) as usize
         };
 
@@ -238,7 +249,7 @@ impl RainSim {
             self.streaks.push(Streak {
                 pos: Vec2::new(self.rng.range(-40.0, mon_w + 40.0), self.rng.range(-40.0, mon_h)),
                 vel: Vec2::new(
-                    wind_logical.x * rain_cfg.wind_sensitivity * (0.6 + 0.5 * depth),
+                    wind_logical.x * (0.6 + 0.5 * depth),
                     self.rng.range(760.0, 1180.0) * (0.7 + 0.4 * depth),
                 ),
                 depth,
@@ -297,7 +308,8 @@ impl RainSim {
         vis_wins.sort_by_key(|w| w.z_order);
 
         let mut any_interactive = false;
-        let mut any_lively = !self.splashes.is_empty();
+        // Rain always needs the lively (>=60 FPS) pace tier; 24-30 FPS reads as judder.
+        let mut any_lively = target_streaks > 0 || !self.splashes.is_empty();
 
         let prev_cursor = self.prev_cursor_logical.unwrap_or(cursor_logical);
         let cursor_moved = (cursor_logical - prev_cursor).length();
@@ -404,7 +416,7 @@ impl RainSim {
                             smeared_beads.push(Bead {
                                 local_x: nx,
                                 local_y: ny,
-                                radius: 1.3 + self.rng.range(0.0, 0.7),
+                                radius: (2.2 + self.rng.range(0.0, 0.8)) * rain_cfg.drop_size,
                                 life: 3.0,
                             });
                         }
@@ -414,7 +426,7 @@ impl RainSim {
                     }
                 });
                 for b in smeared_beads {
-                    if state.beads.len() < MAX_BEADS_PER_WIN {
+                    if state.beads.len() < max_beads {
                         state.beads.push(b);
                     }
                 }
@@ -444,7 +456,7 @@ impl RainSim {
         // Advance falling rain streaks & handle top-edge collisions
         let mut new_splashes = Vec::new();
         for s in &mut self.streaks {
-            let target_vx = wind_logical.x * rain_cfg.wind_sensitivity * (0.6 + 0.5 * s.depth);
+            let target_vx = wind_logical.x * (0.6 + 0.5 * s.depth);
             s.vel.x += (target_vx - s.vel.x) * (dt * 6.0).min(1.0);
             if let Some((gx, gdir)) = blow_gust
                 && (s.pos.x - gx).abs() < 220.0
@@ -462,18 +474,16 @@ impl RainSim {
                 s.pos.x -= mon_w + 80.0;
             }
 
-            // Check window top edge hit (highest Z-order first).
-            // Skip windows flush with the top bezel (`w.y <= 4.0`) so falling rain streaks
-            // are never trapped recycling in the top 15px of the monitor.
-            let mut hit_win: Option<usize> = None;
+            // Check window top edge hit (highest Z-order first). Windows flush with the top
+            // bezel still receive splash/droplet effects; their streaks are not respawned but
+            // keep falling through.
+            let mut hit_win: Option<(usize, bool)> = None;
             if s.vel.y > 0.0 && s.depth > 0.62 {
                 for (wi, w) in vis_wins.iter().enumerate().rev() {
                     if s.pos.x >= w.x && s.pos.x <= w.x + w.w {
                         let edge_y = w.y + corner_drop(s.pos.x - w.x, w.w, w.corner_r);
                         if prev_pos.y <= edge_y && s.pos.y >= edge_y {
-                            if w.y <= 4.0 {
-                                break;
-                            }
+                            let flush_top = w.y <= 4.0;
                             // Ensure not occluded at (s.pos.x, edge_y) by higher window
                             let occluded = vis_wins[wi + 1..].iter().any(|upper| {
                                 s.pos.x >= upper.x
@@ -482,7 +492,7 @@ impl RainSim {
                                     && edge_y <= upper.y + upper.h
                             });
                             if !occluded {
-                                hit_win = Some(wi);
+                                hit_win = Some((wi, flush_top));
                             }
                             break;
                         }
@@ -490,7 +500,7 @@ impl RainSim {
                 }
             }
 
-            if let Some(wi) = hit_win {
+            if let Some((wi, flush_top)) = hit_win {
                 let w = &vis_wins[wi];
                 let local_x = (s.pos.x - w.x).clamp(2.0, (w.w - 2.0).max(2.0));
                 let hit_y = w.y + corner_drop(local_x, w.w, w.corner_r);
@@ -506,7 +516,7 @@ impl RainSim {
                             ),
                             life: 0.0,
                             max_life: self.rng.range(0.16, 0.30),
-                            size: self.rng.range(1.0, 1.9) * rain_cfg.drop_size,
+                            size: self.rng.range(1.4, 2.4) * rain_cfg.drop_size,
                         });
                     }
                 }
@@ -524,14 +534,14 @@ impl RainSim {
                         .drops
                         .iter()
                         .any(|d| d.local_y < 26.0 && (d.local_x - local_x).abs() < 22.0);
-                    if self.rng.f32() < RUN_SHARE
-                        && gw.drops.len() < MAX_GLASS_DROPS_PER_WIN
+                    if self.rng.f32() < (RUN_SHARE * glass_density).min(0.5)
+                        && gw.drops.len() < max_drops
                         && !near_top_drop
                     {
                         gw.drops.push(GlassDrop {
                             local_x,
                             local_y: start_y,
-                            mass: self.rng.range(1.6, 2.6) * rain_cfg.drop_size,
+                            mass: self.rng.range(4.5, 7.0) * rain_cfg.drop_size,
                             vel_y: self.rng.range(26.0, 52.0),
                             steer_x: 0.0,
                             stall_timer: 0.0,
@@ -541,7 +551,7 @@ impl RainSim {
                             last_film_y: 0.0,
                             checked_cell_y: -1,
                         });
-                    } else if gw.spray.len() < MAX_SPRAY_PER_WIN {
+                    } else if gw.spray.len() < max_spray {
                         let depth_y =
                             4.0 + (-self.rng.f32().ln() * SPRAY_REACH).min(MAX_SPRAY_DEPTH);
                         let sy = corner_drop(local_x, w.w, w.corner_r) + depth_y;
@@ -550,13 +560,13 @@ impl RainSim {
                                 (sp.local_x - local_x).abs() < 12.0 && (sp.local_y - sy).abs() < 12.0
                             });
                             if let Some(sp) = merged {
-                                sp.radius = (sp.radius + 0.2).min(1.55 * rain_cfg.drop_size);
+                                sp.radius = (sp.radius + 0.3).min(2.7 * rain_cfg.drop_size);
                                 sp.life = 9.0;
                             } else {
                                 gw.spray.push(Droplet {
                                     local_x,
                                     local_y: sy,
-                                    radius: self.rng.range(0.75, 1.25) * rain_cfg.drop_size,
+                                    radius: self.rng.range(1.6, 2.5) * rain_cfg.drop_size,
                                     life: self.rng.range(6.0, 11.0),
                                 });
                             }
@@ -564,11 +574,13 @@ impl RainSim {
                     }
                 }
 
-                // Respawn streak at top (across the full horizontal wrap span)
-                s.pos = Vec2::new(
-                    self.rng.range(-40.0, mon_w + 40.0),
-                    -self.rng.range(10.0, 90.0),
-                );
+                if !flush_top {
+                    // Respawn streak at top (across the full horizontal wrap span)
+                    s.pos = Vec2::new(
+                        self.rng.range(-40.0, mon_w + 40.0),
+                        -self.rng.range(10.0, 90.0),
+                    );
+                }
                 continue;
             }
 
@@ -585,7 +597,7 @@ impl RainSim {
                             ),
                             life: 0.0,
                             max_life: self.rng.range(0.18, 0.34),
-                            size: self.rng.range(1.2, 2.3) * rain_cfg.drop_size,
+                            size: self.rng.range(1.4, 2.4) * rain_cfg.drop_size,
                         });
                     }
                 }
@@ -615,8 +627,6 @@ impl RainSim {
         // Advance window glass drops, beads, film, and hanging drops
         let mut detached_drops: Vec<(Vec2, f32)> = Vec::new();
         if rain_cfg.glass_drops_enabled {
-            let face_drop_prob = (4.2 * rain_cfg.intensity.clamp(0.0, 2.5) * dt).min(0.25);
-            let face_spray_prob = (9.0 * rain_cfg.intensity.clamp(0.0, 2.5) * dt).min(0.40);
             for (wi, w) in vis_wins.iter().enumerate() {
                 if w.is_panel {
                     continue;
@@ -624,14 +634,17 @@ impl RainSim {
                 let Some(gw) = self.windows.get_mut(&w.id) else {
                     continue;
                 };
+                let area_scale = (w.w * w.h / (1920.0 * 1080.0)).clamp(0.35, 2.5);
+                let face_drop_prob = (4.2 * glass_density * area_scale * dt).min(0.30);
+                let face_spray_prob = (9.0 * glass_density * area_scale * dt).min(0.50);
 
                 // Seed natural sparse raindrops onto windows flush against top bezel (`w.y <= 4.0`),
                 // or softly onto any large glass pane without creating top-edge pileups.
                 if w.w > 72.0 && w.h > 96.0 && (w.y <= 4.0 || self.rng.f32() < 0.35) {
                     let seed_face_drop = self.rng.f32() < face_drop_prob;
                     let seed_face_spray = !seed_face_drop && self.rng.f32() < face_spray_prob;
-                    if (seed_face_drop && gw.drops.len() < MAX_GLASS_DROPS_PER_WIN)
-                        || (seed_face_spray && gw.spray.len() < MAX_SPRAY_PER_WIN)
+                    if (seed_face_drop && gw.drops.len() < max_drops)
+                        || (seed_face_spray && gw.spray.len() < max_spray)
                     {
                         let fx = self.rng.range(14.0, (w.w - 14.0).max(15.0));
                         let fy = self.rng.range(18.0, (w.h * 0.72).max(20.0));
@@ -652,7 +665,7 @@ impl RainSim {
                                 gw.drops.push(GlassDrop {
                                     local_x: fx,
                                     local_y: fy,
-                                    mass: self.rng.range(1.6, 2.6) * rain_cfg.drop_size,
+                                    mass: self.rng.range(4.5, 7.0) * rain_cfg.drop_size,
                                     vel_y: self.rng.range(24.0, 50.0),
                                     steer_x: 0.0,
                                     stall_timer: 0.0,
@@ -670,7 +683,7 @@ impl RainSim {
                                 gw.spray.push(Droplet {
                                     local_x: fx,
                                     local_y: fy,
-                                    radius: self.rng.range(0.75, 1.25) * rain_cfg.drop_size,
+                                    radius: self.rng.range(1.6, 2.5) * rain_cfg.drop_size,
                                     life: self.rng.range(6.0, 10.0),
                                 });
                             }
@@ -703,11 +716,11 @@ impl RainSim {
                             d.jiggle = 1.0;
                             d.bulge = 0.0;
                             d.vel_y = (d.vel_y + 42.0).min(240.0);
-                            if gw.beads.len() < MAX_BEADS_PER_WIN {
+                            if gw.beads.len() < max_beads {
                                 gw.beads.push(Bead {
                                     local_x: d.local_x,
                                     local_y: d.local_y,
-                                    radius: 0.85,
+                                    radius: 1.8 * rain_cfg.drop_size,
                                     life: 5.0,
                                 });
                             }
@@ -737,13 +750,13 @@ impl RainSim {
 
                         // Leave wet film & occasional beads behind
                         if (d.local_y - d.last_film_y).abs() >= 7.0 {
-                            if gw.film.len() < MAX_FILM_PER_WIN {
+                            if gw.film.len() < max_film {
                                 let dy = d.local_y - prev_y;
                                 let dx = d.local_x - prev_x;
                                 gw.film.push(FilmPiece {
                                     local_x: d.local_x,
                                     local_y: d.local_y - 3.5,
-                                    width: (d.mass * 0.45).clamp(0.75, 1.75),
+                                    width: (d.mass * 0.30).clamp(1.2, 3.0),
                                     length: 8.0,
                                     angle: dx.atan2(dy.max(0.1)),
                                     life: self.rng.range(1.6, 2.8),
@@ -753,14 +766,14 @@ impl RainSim {
                             d.last_film_y = d.local_y;
                         }
                         if (d.local_y - d.last_bead_y).abs() >= 28.0 {
-                            if self.rng.f32() < 0.35 && gw.beads.len() < MAX_BEADS_PER_WIN {
+                            if self.rng.f32() < 0.35 && gw.beads.len() < max_beads {
                                 gw.beads.push(Bead {
                                     local_x: d.local_x,
                                     local_y: d.local_y - 2.0,
-                                    radius: self.rng.range(0.60, 1.00),
+                                    radius: self.rng.range(1.4, 2.6) * rain_cfg.drop_size,
                                     life: self.rng.range(3.0, 5.5),
                                 });
-                                d.mass = (d.mass - 0.10).max(1.0);
+                                d.mass = (d.mass - 0.25).max(2.0);
                             }
                             d.last_bead_y = d.local_y;
                         }
@@ -810,7 +823,7 @@ impl RainSim {
                                     gw.hanging.iter_mut().find(|h| (h.local_x - hx).abs() < 12.0)
                                 {
                                     existing.mass = (existing.mass + d.mass * 0.45).min(2.6);
-                                } else if gw.hanging.len() < MAX_HANGING_PER_WIN {
+                                } else if gw.hanging.len() < max_hanging {
                                     gw.hanging.push(HangingDrop {
                                         local_x: hx,
                                         mass: (d.mass * 0.45).min(2.4),
@@ -865,14 +878,15 @@ impl RainSim {
         let opacity = rain_cfg.opacity.clamp(0.0, 1.0);
         if opacity > 0.005 {
             for s in &self.streaks {
-                let len = (20.0 + s.depth * 22.0) * rain_cfg.drop_size * scale;
-                let thick = (1.35 + s.depth * 0.95) * rain_cfg.drop_size * scale;
+                let speed = s.vel.length();
+                let len = (speed * 0.034).clamp(14.0, 42.0) * rain_cfg.drop_size * scale;
+                let thick = (0.9 + s.depth * 0.7) * rain_cfg.drop_size * scale;
                 streaks_out.push(GpuRainStreak {
                     pos: [s.pos.x * scale, s.pos.y * scale],
                     vel: [s.vel.x * scale, s.vel.y * scale],
                     length_px: len,
                     thickness_px: thick,
-                    alpha: (0.42 + s.depth * 0.48) * opacity,
+                    alpha: (0.12 + s.depth * 0.18) * opacity,
                     kind: 0,
                 });
             }
@@ -881,9 +895,9 @@ impl RainSim {
                 streaks_out.push(GpuRainStreak {
                     pos: [sp.pos.x * scale, sp.pos.y * scale],
                     vel: [sp.vel.x * scale, sp.vel.y * scale],
-                    length_px: sp.size * 3.0 * scale,
+                    length_px: sp.size * scale,
                     thickness_px: sp.size * scale,
-                    alpha: fade * 0.80 * opacity,
+                    alpha: fade * 0.45 * opacity,
                     kind: 1,
                 });
             }
@@ -916,10 +930,10 @@ impl RainSim {
                             pos: [gx * scale, gy * scale],
                             radius_px: f.width * scale,
                             stretch_y: (f.length / f.width.max(0.5)).max(1.0),
-                            strength: fade * 0.30 * opacity,
+                            strength: fade * FILM_FIELD_STRENGTH,
                             kind: 2,
                             angle: f.angle,
-                            _pad0: 0.0,
+                            alpha: 1.0,
                         });
                     }
                 }
@@ -932,10 +946,10 @@ impl RainSim {
                             pos: [gx * scale, gy * scale],
                             radius_px: sp.radius * scale,
                             stretch_y: 1.0,
-                            strength: fade * opacity,
+                            strength: 1.0,
                             kind: 0,
                             angle: 0.0,
-                            _pad0: 0.0,
+                            alpha: fade,
                         });
                     }
                 }
@@ -948,10 +962,10 @@ impl RainSim {
                             pos: [gx * scale, gy * scale],
                             radius_px: b.radius * scale,
                             stretch_y: 1.0,
-                            strength: fade * opacity,
+                            strength: 1.0,
                             kind: 0,
                             angle: 0.0,
-                            _pad0: 0.0,
+                            alpha: fade,
                         });
                     }
                 }
@@ -964,10 +978,10 @@ impl RainSim {
                             pos: [gx * scale, gy * scale],
                             radius_px: d.mass * jiggle_x * scale,
                             stretch_y: 1.28 + d.bulge * 0.35,
-                            strength: opacity,
+                            strength: 1.0,
                             kind: 0,
                             angle: 0.0,
-                            _pad0: 0.0,
+                            alpha: 1.0,
                         });
                     }
                 }
@@ -977,12 +991,12 @@ impl RainSim {
                     if gy < mon_h - 2.0 && !is_occluded(gx, gy) {
                         blobs_out.push(GpuGlassBlob {
                             pos: [gx * scale, gy * scale],
-                            radius_px: (0.9 + h.mass * 0.75) * scale,
+                            radius_px: (3.2 + h.mass * 1.8) * rain_cfg.drop_size * scale,
                             stretch_y: 1.15 + h.stretch * 1.45,
-                            strength: opacity,
+                            strength: 1.0,
                             kind: 1,
                             angle: 0.0,
-                            _pad0: 0.0,
+                            alpha: 1.0,
                         });
                     }
                 }
@@ -1017,51 +1031,144 @@ fn corner_drop(local_x: f32, width: f32, r: f32) -> f32 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn rain_sim_generates_streaks_splashes_and_glass_drops() {
-        let mon = MonitorInfo {
+    fn test_monitor(width: u32, height: u32) -> MonitorInfo {
+        MonitorInfo {
             id: 1,
             name: "DP-1".into(),
             x: 0,
             y: 0,
-            width: 1920,
-            height: 1080,
+            width,
+            height,
             scale_factor: 1.0,
             refresh_hz: 60.0,
-        };
-        let win = WindowRect {
-            id: 99,
-            x: 200,
-            y: 250,
-            width: 800,
-            height: 500,
+        }
+    }
+
+    fn test_window(id: u64, x: i32, y: i32, width: u32, height: u32) -> WindowRect {
+        WindowRect {
+            id,
+            x,
+            y,
+            width,
+            height,
             z_order: 1,
             app_class: "firefox".into(),
             ..Default::default()
-        };
+        }
+    }
+
+    fn run_step(
+        sim: &mut RainSim,
+        mon: &MonitorInfo,
+        windows: &[WindowRect],
+        cfg: &RainConfig,
+    ) -> RainOutput {
+        sim.step(
+            mon,
+            windows,
+            Vec2::new(10.0, 10.0),
+            Vec2::ZERO,
+            Vec2::new(80.0, 0.0),
+            0.016,
+            cfg,
+            true,
+            6.0,
+            1.0,
+            None,
+        )
+    }
+
+    #[test]
+    fn rain_sim_generates_streaks_splashes_and_glass_drops() {
+        let mon = test_monitor(1920, 1080);
+        let win = test_window(99, 200, 250, 800, 500);
         let cfg = RainConfig::default();
         let mut sim = RainSim::new(42);
         let mut saw_glass = false;
         for _ in 0..90 {
-            let out = sim.step(
-                &mon,
-                std::slice::from_ref(&win),
-                Vec2::new(10.0, 10.0),
-                Vec2::ZERO,
-                Vec2::new(25.0, 0.0),
-                0.016,
-                &cfg,
-                15_000,
-                true,
-                6.0,
-                1.0,
-                None,
-            );
+            let out = run_step(&mut sim, &mon, std::slice::from_ref(&win), &cfg);
             assert!(!out.streaks.is_empty());
             if out.has_glass_drops {
                 saw_glass = true;
             }
         }
-        assert!(saw_glass, "expected rain hits on window to spawn liquid glass drops");
+        assert!(saw_glass, "expected rain hits on window to spawn wet-glass drops");
+    }
+
+    #[test]
+    fn glass_drops_are_large_enough_to_be_visible() {
+        let mon = test_monitor(1920, 1080);
+        let win = test_window(99, 200, 250, 800, 500);
+        // Size must not collapse when opacity is lowered.
+        let cfg = RainConfig {
+            opacity: 0.30,
+            ..RainConfig::default()
+        };
+        let mut sim = RainSim::new(7);
+        let mut max_radius = 0.0f32;
+        let mut max_strength = 0.0f32;
+        for _ in 0..600 {
+            let out = run_step(&mut sim, &mon, std::slice::from_ref(&win), &cfg);
+            for b in &out.glass_blobs {
+                if b.kind == 0 && b.radius_px > max_radius {
+                    max_radius = b.radius_px;
+                    max_strength = b.strength;
+                }
+            }
+        }
+        assert!(
+            max_radius * 2.0 >= 6.0,
+            "running drop diameter regressed to {:.1} px at low opacity",
+            max_radius * 2.0
+        );
+        assert!(
+            (max_strength - 1.0).abs() < f32::EPSILON,
+            "drop field amplitude must stay independent of opacity"
+        );
+    }
+
+    #[test]
+    fn wet_film_alpha_clears_the_visibility_threshold() {
+        // Mirrors rain_glass.wgsl: field gain 0.35, alpha gain 0.40.
+        let opacity = RainConfig::default().opacity;
+        let film_alpha = FILM_FIELD_STRENGTH * 0.35 * 0.40 * opacity;
+        assert!(
+            film_alpha >= 0.02,
+            "wet film alpha {film_alpha:.4} would be invisible"
+        );
+    }
+
+    #[test]
+    fn flush_top_windows_still_receive_splashes() {
+        let mon = test_monitor(1920, 1080);
+        let win = test_window(99, 0, 0, 800, 500);
+        let cfg = RainConfig::default();
+        let mut sim = RainSim::new(3);
+        sim.streaks.push(Streak {
+            pos: Vec2::new(100.0, -10.0),
+            vel: Vec2::new(0.0, 900.0),
+            depth: 0.9,
+        });
+        let out = run_step(&mut sim, &mon, std::slice::from_ref(&win), &cfg);
+        assert!(
+            out.streaks.iter().any(|s| s.kind == 1),
+            "flush-top window must still get a splash"
+        );
+        assert!(
+            sim.streaks[0].pos.y > 0.0,
+            "flush-top impact must not respawn the streak"
+        );
+    }
+
+    #[test]
+    fn streak_density_is_area_based() {
+        let cfg = RainConfig::default();
+        let mut sim = RainSim::new(11);
+        let out = run_step(&mut sim, &test_monitor(1920, 1080), &[], &cfg);
+        let streaks = out.streaks.iter().filter(|s| s.kind == 0).count();
+        assert!(
+            (350..=450).contains(&streaks),
+            "expected ~400 streaks at 1080p, got {streaks}"
+        );
     }
 }

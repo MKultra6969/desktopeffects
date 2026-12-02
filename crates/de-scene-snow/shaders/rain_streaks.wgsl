@@ -1,6 +1,6 @@
 // Instanced rain streaks & ballistic splash droplets.
-// Uses two-layer dark sheath + bright core shading so rain stays readable on both
-// white documents and dark terminals.
+// Slim bright head with a transparent tail; no wide dark sheath, so rain reads as water
+// instead of glowing rods on dark desktops.
 
 struct RainUniforms {
     screen_size: vec2<f32>,
@@ -48,8 +48,9 @@ fn vs_rain(
     let dir = select(vec2<f32>(0.0, 1.0), s.vel / vlen, vlen > 1.0);
     let perp = vec2<f32>(-dir.y, dir.x);
 
-    let half_w = max(s.thickness_px * 1.65, 1.6);
-    let half_l = select(s.length_px * 0.5, max(s.thickness_px * 1.65, 2.0), s.kind == 1u);
+    // thickness_px is the full stroke width; keep it at roughly 1-2 physical pixels.
+    let half_w = max(s.thickness_px * 0.5, 0.55);
+    let half_l = select(s.length_px * 0.5, max(s.thickness_px * 0.5, 0.8), s.kind == 1u);
 
     let world_px = s.pos + perp * (c.x * half_w) + dir * (c.y * half_l);
     let ndc_x = (world_px.x / max(u.screen_size.x, 1.0)) * 2.0 - 1.0;
@@ -78,27 +79,23 @@ fn fs_rain(in: VsOut) -> @location(0) vec4<f32> {
         if (r > 1.0) {
             discard;
         }
-        let sheath = smoothstep(1.0, 0.45, r) * 0.35;
-        let core = smoothstep(0.65, 0.0, r);
-        let rgb = mix(vec3<f32>(0.12, 0.16, 0.22), vec3<f32>(0.88, 0.94, 1.0), core);
-        return format_rain(rgb, max(sheath, core * 0.82) * in.alpha);
+        let core = 1.0 - smoothstep(0.0, 0.85, r);
+        let rgb = mix(vec3<f32>(0.58, 0.72, 0.92), vec3<f32>(0.92, 0.97, 1.0), core);
+        return format_rain(rgb, core * in.alpha);
     }
 
-    // Two-layer sheath + head-brightened core along streak
     let ax = abs(in.uv.x);
     let along = in.uv.y * 0.5 + 0.5; // 0 = tail, 1 = leading head
-    let tip_fade = smoothstep(0.0, 0.35, along) * smoothstep(1.0, 0.86, along);
-    if (tip_fade <= 0.002) {
+    let tail = smoothstep(0.0, 0.55, along);
+    let head = 1.0 - smoothstep(0.88, 1.0, along);
+    let shape = tail * head;
+    let core = (1.0 - smoothstep(0.15, 0.55, ax)) * shape;
+    let soft = (1.0 - smoothstep(0.55, 1.0, ax)) * shape * 0.30;
+    let total_a = core + soft;
+    if (total_a <= 0.002) {
         discard;
     }
 
-    let sheath = smoothstep(1.0, 0.38, ax) * tip_fade * 0.32;
-    let core_w = mix(0.28, 0.55, along);
-    let core = smoothstep(core_w, 0.0, ax) * tip_fade * mix(0.35, 1.0, along);
-
-    let sheath_col = vec3<f32>(0.10, 0.14, 0.20);
-    let core_col = vec3<f32>(0.86, 0.93, 1.0);
-    let total_a = clamp(sheath + core * 0.78, 0.0, 1.0);
-    let rgb = mix(sheath_col, core_col, clamp(core / max(total_a, 0.01), 0.0, 1.0));
+    let rgb = mix(vec3<f32>(0.58, 0.72, 0.94), vec3<f32>(0.92, 0.97, 1.0), smoothstep(0.25, 0.95, along));
     return format_rain(rgb, total_a * in.alpha);
 }

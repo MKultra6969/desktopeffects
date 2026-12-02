@@ -110,7 +110,9 @@ pub enum Message {
     RainIntensityChanged(f32),
     RainDropSizeChanged(f32),
     RainOpacityChanged(f32),
-    RainWindSensitivityChanged(f32),
+    RainWindStrengthChanged(f32),
+    RainWindDirectionChanged(f32),
+    RainGlassDensityChanged(f32),
     RainGlassDropsToggled(bool),
     RainSplashesToggled(bool),
     RainCursorWiperToggled(bool),
@@ -766,8 +768,16 @@ impl SettingsApp {
                 self.config.rain.opacity = v;
                 self.push_live_config();
             }
-            Message::RainWindSensitivityChanged(v) => {
-                self.config.rain.wind_sensitivity = v;
+            Message::RainWindStrengthChanged(v) => {
+                self.config.rain.wind_strength = v;
+                self.push_live_config();
+            }
+            Message::RainWindDirectionChanged(v) => {
+                self.config.rain.wind_direction_deg = v;
+                self.push_live_config();
+            }
+            Message::RainGlassDensityChanged(v) => {
+                self.config.rain.glass_density = v;
                 self.push_live_config();
             }
             Message::RainGlassDropsToggled(v) => {
@@ -1153,7 +1163,9 @@ pub(crate) fn sanitize(config: &mut Config) {
     fix(&mut c.intensity, r.intensity);
     fix(&mut c.drop_size, r.drop_size);
     fix(&mut c.opacity, r.opacity);
-    fix(&mut c.wind_sensitivity, r.wind_sensitivity);
+    fix(&mut c.wind_strength, r.wind_strength);
+    fix(&mut c.wind_direction_deg, r.wind_direction_deg);
+    fix(&mut c.glass_density, r.glass_density);
     fix(&mut c.mist_intensity, r.mist_intensity);
     let c = &mut config.atmosphere;
     fix(&mut c.icicle_max_length_px, a.icicle_max_length_px);

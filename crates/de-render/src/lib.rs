@@ -226,7 +226,7 @@ pub enum PaceHint {
     /// Quiet snowfall or idle drifts (~24-30 FPS, integer divisor of monitor refresh).
     #[default]
     Calm,
-    /// Active clumps, gusts, splashes, or flowing glass drops (up to 60 FPS).
+    /// Active clumps, gusts, splashes, or flowing glass drops (>=60 FPS on high-refresh displays).
     Lively,
     /// Recent cursor sweep or window dragging/shaking (up to monitor refresh / cap).
     Interactive,
@@ -793,8 +793,9 @@ pub fn paced_frame_interval(
             if ceiling_hz <= 60.0 {
                 ceiling_hz
             } else {
-                let div = (monitor_hz / 60.0).ceil().max(1.0);
-                (monitor_hz / div).min(ceiling_hz).max(24.0)
+                // Floor (not ceil) keeps 144 Hz at 72 FPS instead of dropping to 48 FPS.
+                let div = (monitor_hz / 60.0).floor().max(1.0);
+                (monitor_hz / div).min(ceiling_hz).max(60.0)
             }
         }
         (PaceMode::Adaptive, PaceHint::Calm) => {
@@ -1001,6 +1002,11 @@ mod tests {
 
         let calm_144 = paced_frame_interval(&m144, 0, PaceMode::Adaptive, PaceHint::Calm);
         assert!(calm_144 >= Duration::from_millis(33));
+        let lively_144 = paced_frame_interval(&m144, 0, PaceMode::Adaptive, PaceHint::Lively);
+        assert!(
+            lively_144 <= Duration::from_secs_f64(1.0 / 60.0),
+            "Lively must stay at >=60 FPS on high-refresh monitors"
+        );
         let interactive_144 =
             paced_frame_interval(&m144, 0, PaceMode::Adaptive, PaceHint::Interactive);
         assert!(interactive_144 < Duration::from_millis(8));
