@@ -164,6 +164,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ---
 
+## Acknowledgements
+
+- [`Snowhush`](https://github.com/mbezruchko/Snowhush) — an independent desktop snow/atmosphere project discovered after `desktopeffects` had already been started. Its approaches to window snow ledges, rain droplets, and liquid glass were used as a reference for improving this project. `desktopeffects` is not a fork of `Snowhush` and was not built on top of it.
+
+---
+
 ## License
 
 Licensed under the [**WTFPL — Do What The Fuck You Want To Public License (Version 2)**](LICENSE).
