@@ -142,6 +142,24 @@ fn format_output(rgb: vec3<f32>, alpha: f32) -> vec4<f32> {
     return vec4<f32>(tinted, a);
 }
 
+/// Window-shed shards/clumps/dust carry their source ledge slot in the upper 8 flag bits.
+/// Resolve that slot's current Z rank so a restack also hides particles already in flight.
+fn occluded_by_higher_window(px: vec2<f32>, particle_flags: u32) -> bool {
+    let source_slot = min((particle_flags >> 16u) & 0xFFu, FLOOR_LEDGE_SLOT);
+    let source_z = (ledge_metas[source_slot].flags >> 16u) & 0xFFFFu;
+    if (source_z == 0u || u.grid_size.x == 0u || u.grid_size.y == 0u) {
+        return false;
+    }
+    let gx = u32(clamp(px.x / u.cell_px, 0.0, f32(u.grid_size.x - 1u)));
+    let gy = u32(clamp(px.y / u.cell_px, 0.0, f32(u.grid_size.y - 1u)));
+    let cell = mask_grid[gy * u.grid_size.x + gx];
+    if (cell.owner_id == FLOOR_OWNER_ID || (cell.flags & MASK_IS_PANEL) != 0u) {
+        return false;
+    }
+    let mask_z = (cell.flags >> 8u) & 0xFFFFu;
+    return mask_z > source_z;
+}
+
 // ---------- Fullscreen Snow Drift & Blizzard Mist Passes ----------
 
 struct DriftVsOut {
@@ -404,6 +422,11 @@ fn fs_flakes(in: FlakeVsOut) -> @location(0) vec4<f32> {
     let r = length(in.uv);
     if (r > 1.0) {
         discard;
+    }
+
+    if ((in.flags & (PARTICLE_IS_SHARD | PARTICLE_IS_CLUMP | PARTICLE_IS_DUST)) != 0u
+        && occluded_by_higher_window(in.pos.xy, in.flags)) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
 
     let c = cos(in.rotation);

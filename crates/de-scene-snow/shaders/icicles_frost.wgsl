@@ -127,7 +127,7 @@ fn rand01(seed: u32) -> f32 {
     return f32(hash_u32(seed) & 0x00FFFFFFu) / 16777216.0;
 }
 
-fn push_ice_shard(pos: vec2<f32>, vel: vec2<f32>, size: f32) {
+fn push_ice_shard(pos: vec2<f32>, vel: vec2<f32>, size: f32, source_slot: u32) {
     if (u.spawn_capacity == 0u) {
         return;
     }
@@ -137,7 +137,7 @@ fn push_ice_shard(pos: vec2<f32>, vel: vec2<f32>, size: f32) {
         return;
     }
     let slot = atomicAdd(&spawn_ctrl.write_head, 1u) % u.spawn_capacity;
-    spawn_ring[slot] = SpawnParticle(pos, vel, size, 1u, 0u, 0u);
+    spawn_ring[slot] = SpawnParticle(pos, vel, size, 1u | (source_slot << 16u), 0u, 0u);
 }
 
 fn tooth_target_len(tooth_id: u32, slot_seed: u32) -> f32 {
@@ -200,7 +200,8 @@ fn cs_icicles(@builtin(global_invocation_id) gid: vec3<u32>) {
             push_ice_shard(
                 vec2<f32>(world_x, world_y + cur_len * 0.5),
                 vec2<f32>(lm.vel_x * 0.35, 65.0),
-                clamp(cur_len / (18.0 * u.scale_factor), 0.7, 1.5)
+                clamp(cur_len / (18.0 * u.scale_factor), 0.7, 1.5),
+                slot
             );
         }
         icicle_out[cell_idx] = 0.0;
@@ -218,7 +219,8 @@ fn cs_icicles(@builtin(global_invocation_id) gid: vec3<u32>) {
             push_ice_shard(
                 vec2<f32>(world_x, world_y + len_px * 0.5),
                 vec2<f32>(lm.vel_x * 0.35, 75.0),
-                clamp(len_px / (18.0 * u.scale_factor), 0.7, 1.5)
+                clamp(len_px / (18.0 * u.scale_factor), 0.7, 1.5),
+                slot
             );
         }
         len_px = len_px * 0.25;

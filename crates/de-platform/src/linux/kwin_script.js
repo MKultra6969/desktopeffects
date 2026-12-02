@@ -225,6 +225,10 @@
         if (w.maximizedChanged) {
             w.maximizedChanged.connect(scheduleSnapshot);
         }
+        // KWin 6 exposes stacking changes per-window; Workspace.stackingOrderChanged does not exist.
+        if (w.stackingOrderChanged) {
+            w.stackingOrderChanged.connect(scheduleSnapshot);
+        }
         if (w.opacityChanged) {
             w.opacityChanged.connect(scheduleSnapshot);
         }

@@ -90,6 +90,8 @@ pub struct GpuWindowDelta {
 #[derive(Debug, Clone)]
 struct LedgeState {
     slot_idx: usize,
+    /// Mask Z rank (1-based) of this window; travels with shed particles for occlusion.
+    z_rank: u32,
     raw_pos: Vec2,
     raw_size: Vec2,
     track_pos: Vec2,
@@ -171,6 +173,8 @@ pub struct LedgeTracker {
     free_slots: Vec<usize>,
     seq: u64,
     floor_cleared: bool,
+    /// Bottom-to-top owner IDs of the last stepped stack; any change re-rasterizes the mask.
+    last_stack: Vec<u32>,
 }
 
 impl Default for LedgeTracker {
@@ -189,6 +193,7 @@ impl LedgeTracker {
             free_slots,
             seq: 1,
             floor_cleared: false,
+            last_stack: Vec::new(),
         }
     }
 
@@ -197,6 +202,7 @@ impl LedgeTracker {
         self.parked.clear();
         self.dormant.clear();
         self.free_slots = (0..MAX_WINDOW_SLOTS).rev().collect();
+        self.last_stack.clear();
         self.floor_cleared = false;
     }
 
@@ -316,11 +322,19 @@ impl LedgeTracker {
         }
         self.trim_dormant_cache();
 
+        // Z-order-only changes (raise/lower, focus click) must re-rasterize the mask even when no
+        // window geometry changed, otherwise snowdrifts/icicles stay pinned above a covered window.
+        let stack: Vec<u32> = visible_sorted
+            .iter()
+            .map(|w| window_owner_id(w.id))
+            .collect();
+        let mut mask_dirty = stack != self.last_stack;
+        self.last_stack = stack;
+
         let mut next_active: HashMap<u32, LedgeState> = HashMap::with_capacity(visible_sorted.len());
         let mut gpu_windows = Vec::with_capacity(visible_sorted.len().min(MAX_WINDOW_SLOTS));
         let mut metas = vec![GpuLedgeMeta::default(); MAX_LEDGE_SLOTS];
         let mut deltas = Vec::with_capacity(16);
-        let mut mask_dirty = false;
         let mut any_interactive = false;
 
         for w in visible_sorted {
@@ -368,6 +382,7 @@ impl LedgeTracker {
                 mask_dirty = true;
                 LedgeState {
                     slot_idx,
+                    z_rank: 0,
                     raw_pos: cur_pos,
                     raw_size: cur_size,
                     track_pos: cur_pos,
@@ -606,6 +621,8 @@ impl LedgeTracker {
                 w_flags |= 4;
             }
 
+            let z_rank = gpu_windows.len() as u32 + 1;
+            st.z_rank = z_rank;
             if gpu_windows.len() < MAX_WINDOW_SLOTS {
                 gpu_windows.push(GpuWindowRect {
                     min_x: min_x_phys,
@@ -635,7 +652,9 @@ impl LedgeTracker {
                 regrowth_alpha,
                 corner_radius_px: corner_phys,
                 scrape_cols,
-                flags,
+                // Upper 16 bits carry the window's mask rank so shed clumps/shard particles
+                // can be occluded by windows above their source.
+                flags: flags | (z_rank << 16),
                 max_drift_px: max_drift_px * scale,
             };
 
@@ -680,7 +699,10 @@ impl LedgeTracker {
                     regrowth_alpha: 1.0,
                     corner_radius_px: pk.state.corner_radius_logical * scale,
                     scrape_cols: 0,
-                    flags: LEDGE_FLAG_ACTIVE | LEDGE_FLAG_CLOSE_BURST | LEDGE_FLAG_CLEAR_SLOT,
+                    flags: LEDGE_FLAG_ACTIVE
+                        | LEDGE_FLAG_CLOSE_BURST
+                        | LEDGE_FLAG_CLEAR_SLOT
+                        | (pk.state.z_rank << 16),
                     max_drift_px: max_drift_px * scale,
                 };
                 deltas.push(GpuWindowDelta {
@@ -862,6 +884,65 @@ mod tests {
         assert_eq!(out3.gpu_windows[0].slot_idx as usize, slot);
         assert!(out3.ledge_metas[slot].regrowth_alpha < 0.2);
         assert_eq!(out3.ledge_metas[slot].flags & LEDGE_FLAG_CLEAR_SLOT, 0);
+    }
+
+    #[test]
+    fn z_order_change_alone_dirties_mask() {
+        let mon = test_monitor();
+        let mut tracker = LedgeTracker::new();
+        let mut low = win(1, 100, 100, 500, 400);
+        low.z_order = 0;
+        let mut high = win(2, 200, 200, 500, 400);
+        high.z_order = 1;
+
+        let first = tracker.step(
+            &mon,
+            std::slice::from_ref(&mon),
+            &[low.clone(), high.clone()],
+            0.016,
+            1.0,
+            true,
+            6.0,
+            26.0,
+            3.0,
+        );
+        assert!(first.mask_dirty, "initial stack must build the mask");
+        for (idx, gw) in first.gpu_windows.iter().enumerate() {
+            let rank = (first.ledge_metas[gw.slot_idx as usize].flags >> 16) & 0xFFFF;
+            assert_eq!(rank, idx as u32 + 1, "ledge must carry its mask Z rank");
+        }
+
+        let steady = tracker.step(
+            &mon,
+            std::slice::from_ref(&mon),
+            &[low.clone(), high.clone()],
+            0.016,
+            1.0,
+            true,
+            6.0,
+            26.0,
+            3.0,
+        );
+        assert!(!steady.mask_dirty, "unchanged stack must not re-rasterize");
+
+        // Raise the lower window without moving/resizing: occlusion edges changed.
+        low.z_order = 2;
+        let raised = tracker.step(
+            &mon,
+            std::slice::from_ref(&mon),
+            &[low, high],
+            0.016,
+            1.0,
+            true,
+            6.0,
+            26.0,
+            3.0,
+        );
+        assert!(raised.mask_dirty, "z-order-only change must re-rasterize the mask");
+        for (idx, gw) in raised.gpu_windows.iter().enumerate() {
+            let rank = (raised.ledge_metas[gw.slot_idx as usize].flags >> 16) & 0xFFFF;
+            assert_eq!(rank, idx as u32 + 1, "raised stack must re-rank ledges");
+        }
     }
 
     #[test]

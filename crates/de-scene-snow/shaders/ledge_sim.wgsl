@@ -125,7 +125,7 @@ fn rand01(seed: u32) -> f32 {
     return f32(hash_u32(seed) & 0x00FFFFFFu) / 16777216.0;
 }
 
-fn push_spawn(pos: vec2<f32>, vel: vec2<f32>, size: f32, flags: u32) {
+fn push_spawn(pos: vec2<f32>, vel: vec2<f32>, size: f32, flags: u32, source_slot: u32) {
     if (u.spawn_capacity == 0u) {
         return;
     }
@@ -135,7 +135,7 @@ fn push_spawn(pos: vec2<f32>, vel: vec2<f32>, size: f32, flags: u32) {
         return;
     }
     let slot = atomicAdd(&spawn_ctrl.write_head, 1u) % u.spawn_capacity;
-    spawn_ring[slot] = SpawnParticle(pos, vel, size, flags, 0u, 0u);
+    spawn_ring[slot] = SpawnParticle(pos, vel, size, flags | (source_slot << 16u), 0u, 0u);
 }
 
 fn corner_bed_drop(col: u32, col_count: u32, col_w: f32, r: f32) -> f32 {
@@ -199,7 +199,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let clump_size = clamp(0.95 + cur.mass * 0.06, 0.9, 2.1);
             let vx = lm.vel_x * 0.45 + (rand01(seed_base + 1u) - 0.5) * 115.0;
             let vy = lm.vel_y * 0.35 + 25.0 + rand01(seed_base + 2u) * 55.0;
-            push_spawn(vec2<f32>(world_x, world_y - cur.mass * 0.5), vec2<f32>(vx, vy), clump_size, 2u);
+            push_spawn(vec2<f32>(world_x, world_y - cur.mass * 0.5), vec2<f32>(vx, vy), clump_size, 2u, slot);
         }
         ledge_out[cell_idx] = LedgeCell(0.0, 0.0);
         return;
@@ -209,7 +209,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if ((lm.flags & LEDGE_FLAG_TELEPORTED) != 0u && ledge_in[cell_idx].mass > 1.2 && (col % 5u) == 0u) {
             let vx = (rand01(seed_base + 3u) - 0.5) * 90.0;
             let vy = 25.0 + rand01(seed_base + 4u) * 40.0;
-            push_spawn(vec2<f32>(world_x, world_y), vec2<f32>(vx, vy), 1.15, 2u);
+            push_spawn(vec2<f32>(world_x, world_y), vec2<f32>(vx, vy), 1.15, 2u, slot);
         }
         ledge_out[cell_idx] = LedgeCell(0.0, 0.0);
         return;
@@ -231,7 +231,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let side = select(1.0, -1.0, edge_check < 0);
                 let vx = lm.vel_x * 0.65 + side * (35.0 + rand01(seed_base + 5u) * 40.0);
                 let vy = lm.vel_y * 0.50 + 20.0;
-                push_spawn(vec2<f32>(world_x, world_y - overhang.mass * 0.5), vec2<f32>(vx, vy), clamp(0.9 + overhang.mass * 0.04, 0.9, 1.8), 2u);
+                push_spawn(vec2<f32>(world_x, world_y - overhang.mass * 0.5), vec2<f32>(vx, vy), clamp(0.9 + overhang.mass * 0.04, 0.9, 1.8), 2u, slot);
             }
         }
     }
@@ -241,7 +241,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (cell.mass > 0.8 && (col % 3u) == 0u) {
             let vx = lm.vel_x * 0.35 + (rand01(seed_base + 6u) - 0.5) * 95.0;
             let vy = (rand01(seed_base + 7u) - 0.2) * 40.0;
-            push_spawn(vec2<f32>(world_x, world_y - cell.mass * 0.5), vec2<f32>(vx, vy), clamp(1.05 + cell.mass * 0.05, 1.0, 2.2), 2u);
+            push_spawn(vec2<f32>(world_x, world_y - cell.mass * 0.5), vec2<f32>(vx, vy), clamp(1.05 + cell.mass * 0.05, 1.0, 2.2), 2u, slot);
         }
         ledge_out[cell_idx] = LedgeCell(0.0, 0.0);
         return;
@@ -254,7 +254,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let frac = 1.0 - f32(col) / max(f32(wedge_cols), 1.0);
             cell.mass = cell.mass + frac * SCRAPE_PACKING * 2.5 * u.scale_factor;
             if (col < 3u && rand01(seed_base + 8u) < 0.35) {
-                push_spawn(vec2<f32>(max(2.0, world_x), world_y - cell.mass), vec2<f32>(45.0 + rand01(seed_base + 9u) * 55.0, -35.0), 1.0, 2u);
+                push_spawn(vec2<f32>(max(2.0, world_x), world_y - cell.mass), vec2<f32>(45.0 + rand01(seed_base + 9u) * 55.0, -35.0), 1.0, 2u, slot);
             }
         }
     } else if ((lm.flags & LEDGE_FLAG_SCRAPE_RIGHT) != 0u && lm.scrape_cols > 0u) {
@@ -264,7 +264,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let frac = 1.0 - f32(dist_r) / max(f32(wedge_cols), 1.0);
             cell.mass = cell.mass + frac * SCRAPE_PACKING * 2.5 * u.scale_factor;
             if (dist_r < 3u && rand01(seed_base + 10u) < 0.35) {
-                push_spawn(vec2<f32>(min(u.screen_size.x - 2.0, world_x), world_y - cell.mass), vec2<f32>(-45.0 - rand01(seed_base + 11u) * 55.0, -35.0), 1.0, 2u);
+                push_spawn(vec2<f32>(min(u.screen_size.x - 2.0, world_x), world_y - cell.mass), vec2<f32>(-45.0 - rand01(seed_base + 11u) * 55.0, -35.0), 1.0, 2u, slot);
             }
         }
     }
@@ -293,7 +293,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (take > 0.4 && (col % 2u) == 0u) {
                 let vx = lm.vel_x * 0.3 + (rand01(seed_base + 13u) - 0.5) * 140.0;
                 let vy = lm.vel_y * 0.2 + 25.0 + rand01(seed_base + 14u) * 45.0;
-                push_spawn(vec2<f32>(world_x, world_y - cell.mass * 0.5), vec2<f32>(vx, vy), clamp(0.9 + take * 0.08, 0.9, 1.8), 2u);
+                push_spawn(vec2<f32>(world_x, world_y - cell.mass * 0.5), vec2<f32>(vx, vy), clamp(0.9 + take * 0.08, 0.9, 1.8), 2u, slot);
             }
         }
     }
@@ -309,7 +309,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (lift > 0.35 && rand01(seed_base + 15u) < 0.40) {
                 let vx = u.blow_gust_dir * (380.0 + rand01(seed_base + 16u) * 260.0);
                 let vy = -65.0 - rand01(seed_base + 17u) * 110.0;
-                push_spawn(vec2<f32>(world_x, world_y - cell.mass), vec2<f32>(vx, vy), clamp(0.85 + lift * 0.08, 0.8, 1.6), 2u);
+                push_spawn(vec2<f32>(world_x, world_y - cell.mass), vec2<f32>(vx, vy), clamp(0.85 + lift * 0.08, 0.8, 1.6), 2u, slot);
             }
         }
     }
@@ -347,7 +347,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let away_x = select(0.0, dx_c / max(abs(dx_c), 1.0), abs(dx_c) > 0.5);
                     let impulse = clamp(u.cursor_vel * 0.32, vec2<f32>(-380.0, -280.0), vec2<f32>(380.0, 180.0))
                         + vec2<f32>(away_x * 45.0 + (rand01(seed_base + 19u) - 0.5) * 60.0, -65.0 - rand01(seed_base + 20u) * 55.0);
-                    push_spawn(vec2<f32>(world_x, closest_y), impulse, clamp(0.85 + knock * 0.14, 0.85, 1.45), 2u);
+                    push_spawn(vec2<f32>(world_x, closest_y), impulse, clamp(0.85 + knock * 0.14, 0.85, 1.45), 2u, slot);
                 }
             }
         }
@@ -426,7 +426,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let erode = min(base_mass * 0.08, (abs(wind_x) - 10.0) * 0.012 * u.dt * u.scale_factor);
             delta_m = delta_m - erode;
             if (erode > 0.04) {
-                push_spawn(vec2<f32>(world_x, world_y - base_mass), vec2<f32>(wind_x * 1.1, -14.0), 0.85, 0u);
+                push_spawn(vec2<f32>(world_x, world_y - base_mass), vec2<f32>(wind_x * 1.1, -14.0), 0.85, 0u, slot);
             }
         }
     }
@@ -465,7 +465,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                                 26.0 + rand01(seed_base + 24u) * 34.0
                             ),
                             0.85 + rand01(seed_base + 25u) * 0.45,
-                            2u
+                            2u,
+                            slot
                         );
                     }
                 }

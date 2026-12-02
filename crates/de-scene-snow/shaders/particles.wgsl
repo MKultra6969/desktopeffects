@@ -118,6 +118,8 @@ const PARTICLE_ACTIVE: u32 = 1u;
 const PARTICLE_IS_SHARD: u32 = 2u;
 const PARTICLE_IS_CLUMP: u32 = 4u;
 const PARTICLE_IS_DUST: u32 = 8u;
+// Upper 8 bits carry the source ledge slot; its current Z rank is read at draw time.
+const PARTICLE_SLOT_MASK: u32 = 0x00FF0000u;
 
 @group(0) @binding(0) var<uniform> u: SimUniforms;
 @group(0) @binding(1) var<storage, read_write> particles: array<Particle>;
@@ -210,16 +212,17 @@ fn push_burst_particle(pos: vec2<f32>, vel: vec2<f32>, size: f32, flags: u32) {
 }
 
 fn map_spawn_flags(sp_flags: u32) -> u32 {
+    let slot_bits = sp_flags & PARTICLE_SLOT_MASK;
     if ((sp_flags & 1u) != 0u) {
-        return PARTICLE_ACTIVE | PARTICLE_IS_SHARD;
+        return slot_bits | PARTICLE_ACTIVE | PARTICLE_IS_SHARD;
     }
     if ((sp_flags & 2u) != 0u) {
-        return PARTICLE_ACTIVE | PARTICLE_IS_CLUMP;
+        return slot_bits | PARTICLE_ACTIVE | PARTICLE_IS_CLUMP;
     }
     if ((sp_flags & 4u) != 0u) {
-        return PARTICLE_ACTIVE | PARTICLE_IS_DUST;
+        return slot_bits | PARTICLE_ACTIVE | PARTICLE_IS_DUST;
     }
-    return PARTICLE_ACTIVE;
+    return slot_bits | PARTICLE_ACTIVE;
 }
 
 fn respawn_particle(p: ptr<function, Particle>, rng: ptr<function, u32>, allow_burst_hijack: bool) {
@@ -255,14 +258,14 @@ fn respawn_particle(p: ptr<function, Particle>, rng: ptr<function, u32>, allow_b
     (*p).vel = vec2<f32>(0.0, mix(42.0, 128.0, rz));
 }
 
-fn spawn_clump_impact_burst(pos: vec2<f32>, rng: ptr<function, u32>, scale: f32) {
+fn spawn_clump_impact_burst(pos: vec2<f32>, rng: ptr<function, u32>, scale: f32, slot_bits: u32) {
     let count = 6u + (pcg_hash(*rng) % 4u);
     for (var i: u32 = 0u; i < count; i = i + 1u) {
         let ang = -0.15 - rand01(rng) * 2.84;
         let spd = (45.0 + rand01(rng) * 115.0) * scale;
         let vel = vec2<f32>(cos(ang) * spd, sin(ang) * spd - 18.0);
         let sz = mix(0.42, 0.72, rand01(rng));
-        push_burst_particle(pos - vec2<f32>(0.0, 2.0 * scale), vel, sz, 4u);
+        push_burst_particle(pos - vec2<f32>(0.0, 2.0 * scale), vel, sz, slot_bits | 4u);
     }
 }
 
@@ -433,7 +436,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             if ((mask.flags & MASK_IS_SURFACE) != 0u && (is_clump || p.z_depth > 0.15)) {
                 if (is_clump) {
-                    spawn_clump_impact_burst(p.pos, &rng, u.scale_factor);
+                    spawn_clump_impact_burst(p.pos, &rng, u.scale_factor, p.flags & PARTICLE_SLOT_MASK);
                     if (u.accumulation_rate > 0.001) {
                         deposit_to_ledge(mask.slot_idx, p.pos.x, p.size * 1.15, u.accumulation_rate, u.scale_factor);
                     }
@@ -466,7 +469,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if (p.pos.y >= u.screen_size.y + 12.0) {
         if (is_clump && p.life > 0.12) {
-            spawn_clump_impact_burst(vec2<f32>(p.pos.x, u.screen_size.y - 2.0), &rng, u.scale_factor);
+            spawn_clump_impact_burst(vec2<f32>(p.pos.x, u.screen_size.y - 2.0), &rng, u.scale_factor, p.flags & PARTICLE_SLOT_MASK);
         }
         respawn_particle(&p, &rng, true);
     }
