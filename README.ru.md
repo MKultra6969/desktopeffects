@@ -85,8 +85,8 @@
 Скачайте последний архив из [**GitHub Releases**](https://github.com/MKultra6969/desktopeffects/releases). Каждый архив содержит бинарник **glibc (`>= 2.30`)** и **динамический musl** (для Alpine / Void musl / Chimera, так как Vulkan/Wayland/X11/xkbcommon загружаются через `dlopen`), а также расширение GNOME Shell и `.desktop`-файлы:
 
 ```bash
-tar -xzf desktopeffects-*-linux-x86_64-gnome-test.tar.gz
-cd desktopeffects-*-linux-x86_64-gnome-test
+tar -xzf desktopeffects-*-linux-x86_64.tar.gz
+cd desktopeffects-*-linux-x86_64
 ./install.sh          # установка в ~/.local (без sudo); --system для /usr; --uninstall для удаления
 ```
 
@@ -182,6 +182,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 - [`smithay-client-toolkit`](https://github.com/Smithay/client-toolkit) и [`wayland-rs`](https://github.com/Smithay/wayland-rs) — Wayland-биндинги и `wlr-layer-shell`
 - [`x11rb`](https://github.com/psychon/x11rb) — чистые Rust-биндинги протокола X11
 - [`zbus`](https://dbus2.github.io/zbus/) и [`ksni`](https://github.com/iovxw/ksni) — D-Bus и системный трей StatusNotifierItem
+
+---
+
+## Участники
+
+- [@rydsu](https://github.com/rydsu) — UI/UX настроек: минималистичный редизайн, плавающая панель сохранения, IPC/обновления, анимации и `DESIGN.md`.
+- [@kexol](https://github.com/kexol) — исправления Windows-оверлея, live-настройки и DirectComposition.
+- [@MKultra6969](https://github.com/MKultra6969) — архитектура проекта, GPU-симуляция, рендеринг, платформенные бэкенды и релизы.
 
 ---
 

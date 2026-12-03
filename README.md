@@ -85,8 +85,8 @@
 Download the latest archive from [**GitHub Releases**](https://github.com/MKultra6969/desktopeffects/releases). Each bundle ships both a **glibc (`>= 2.30`)** binary and a **dynamic musl** binary (for Alpine / Void musl / Chimera, since Vulkan/Wayland/X11/xkbcommon are loaded via `dlopen`), along with the GNOME Shell extension and `.desktop` entries:
 
 ```bash
-tar -xzf desktopeffects-*-linux-x86_64-gnome-test.tar.gz
-cd desktopeffects-*-linux-x86_64-gnome-test
+tar -xzf desktopeffects-*-linux-x86_64.tar.gz
+cd desktopeffects-*-linux-x86_64
 ./install.sh          # installs to ~/.local (no sudo); --system for /usr; --uninstall to remove
 ```
 
@@ -182,6 +182,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 - [`smithay-client-toolkit`](https://github.com/Smithay/client-toolkit) & [`wayland-rs`](https://github.com/Smithay/wayland-rs) — Wayland & `wlr-layer-shell` client bindings
 - [`x11rb`](https://github.com/psychon/x11rb) — Pure-Rust X11 protocol bindings
 - [`zbus`](https://dbus2.github.io/zbus/) & [`ksni`](https://github.com/iovxw/ksni) — D-Bus & StatusNotifierItem system tray
+
+---
+
+## Contributors
+
+- [@rydsu](https://github.com/rydsu) — settings UI/UX: restrained minimal redesign, floating save bar, IPC/update flow, animations and `DESIGN.md`.
+- [@kexol](https://github.com/kexol) — Windows overlay fixes, live settings and DirectComposition support.
+- [@MKultra6969](https://github.com/MKultra6969) — project architecture, GPU simulation, rendering, platform backends and release engineering.
 
 ---
 
