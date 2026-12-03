@@ -30,6 +30,8 @@ fn builtin_presets_match_architecture_targets() {
     assert!(!pentium.icicles_enabled);
     assert!(!pentium.frost_enabled);
     assert_eq!(pentium.drift_smoothing, DriftSmoothing::Nearest);
+    assert_eq!(pentium.glass_field_scale_div, 2);
+    assert_eq!(pentium.blur_pyramid_levels, 0);
 
     let low = table.get(PresetKind::Low);
     assert_eq!(low.target_max_fps, 60);
@@ -37,6 +39,8 @@ fn builtin_presets_match_architecture_targets() {
     assert_eq!(low.grid_cell_size_px, 4);
     assert!(low.frost_enabled);
     assert!(!low.icicles_enabled);
+    assert_eq!(low.glass_field_scale_div, 2);
+    assert_eq!(low.blur_pyramid_levels, 2);
 
     let mid = table.get(PresetKind::Mid);
     assert_eq!(mid.max_particles_per_monitor, 15000);
@@ -45,12 +49,16 @@ fn builtin_presets_match_architecture_targets() {
     assert!(mid.icicles_enabled);
     assert!(mid.frost_enabled);
     assert_eq!(mid.drift_smoothing, DriftSmoothing::SmoothSdf);
+    assert_eq!(mid.glass_field_scale_div, 2);
+    assert_eq!(mid.blur_pyramid_levels, 3);
 
     let high = table.get(PresetKind::High);
     assert_eq!(high.target_max_fps, 144);
     assert_eq!(high.max_particles_per_monitor, 45000);
     assert_eq!(high.grid_cell_size_px, 2);
     assert!(high.time_of_day_tint_enabled);
+    assert_eq!(high.glass_field_scale_div, 1);
+    assert_eq!(high.blur_pyramid_levels, 4);
 
     let ultra = table.get(PresetKind::SuperMegaUltra);
     assert_eq!(ultra.target_max_fps, 0);
@@ -58,6 +66,8 @@ fn builtin_presets_match_architecture_targets() {
     assert_eq!(ultra.grid_cell_size_px, 1);
     assert_eq!(ultra.depth_layers, 5);
     assert_eq!(ultra.drift_smoothing, DriftSmoothing::SubpixelRim);
+    assert_eq!(ultra.glass_field_scale_div, 1);
+    assert_eq!(ultra.blur_pyramid_levels, 4);
 }
 
 #[test]
@@ -72,6 +82,7 @@ fn config_toml_roundtrip_and_preset_application() {
     assert_eq!(cfg.active_preset, PresetKind::Pentium);
     assert!(!cfg.atmosphere.icicles_enabled);
     assert!(!cfg.atmosphere.frost_enabled);
+    assert!(!cfg.atmosphere.desktop_ice_enabled);
 
     cfg.apply_preset(PresetKind::SuperMegaUltra);
     assert_eq!(cfg.active_preset, PresetKind::SuperMegaUltra);
@@ -242,6 +253,8 @@ fn ipc_protocol_roundtrip_over_stream() {
     for req in [
         IpcRequest::DropAllIcicles,
         IpcRequest::RegrowAllIcicles,
+        IpcRequest::ClearCondensation,
+        IpcRequest::ResetDesktopIce,
         IpcRequest::TriggerClickEffect { x: -80.5, y: 32.0 },
     ] {
         let wire = encode_message(&req).unwrap();
@@ -505,4 +518,55 @@ fn scene_rain_and_screen_lock_policy_work() {
     cfg.performance.pause_on_screen_lock = false;
     let pol2 = ctrl.evaluate(&[], &cfg);
     assert!(!pol2.paused);
+}
+
+#[test]
+fn rain_condensation_ice_and_liquid_glass_config_defaults_and_clamping() {
+    use de_core::types::{
+        BackdropStatus, CondensationZone, DesktopIceStyle, LiquidGlassMode, RainDropSurface,
+    };
+
+    let mut cfg = Config::default();
+    assert_eq!(cfg.rain.drop_surface, RainDropSurface::Windows);
+    assert!((cfg.rain.gustiness - 0.35).abs() < 1e-6);
+    assert!(!cfg.condensation.enabled);
+    assert_eq!(cfg.condensation.zone, CondensationZone::Edges);
+    assert!((cfg.condensation.density - 0.65).abs() < 1e-6);
+    assert!((cfg.condensation.wipe_radius_px - 34.0).abs() < 1e-6);
+    assert!(cfg.condensation.drips_enabled);
+    assert_eq!(cfg.atmosphere.desktop_ice_style, DesktopIceStyle::Crystalline);
+    assert!((cfg.atmosphere.desktop_ice_intensity - 0.75).abs() < 1e-6);
+    assert!((cfg.atmosphere.desktop_ice_refreeze_rate - 0.06).abs() < 1e-6);
+    assert!(cfg.atmosphere.desktop_ice_only_winter);
+    assert_eq!(cfg.liquid_glass.backdrop_mode, LiquidGlassMode::Wallpaper);
+    assert_eq!(LiquidGlassMode::default(), LiquidGlassMode::Procedural);
+    assert_eq!(cfg.liquid_glass.live_capture_fps, 20);
+    assert_eq!(RuntimeStatus::default().backdrop_status, BackdropStatus::ProceduralOnly);
+
+    cfg.rain.gustiness = 9.0;
+    cfg.condensation.density = -1.0;
+    cfg.condensation.buildup_rate = 0.0;
+    cfg.condensation.refog_rate = 5.0;
+    cfg.condensation.wipe_radius_px = 500.0;
+    cfg.atmosphere.desktop_ice_intensity = 2.0;
+    cfg.atmosphere.desktop_ice_refreeze_rate = 2.0;
+    cfg.liquid_glass.refraction_strength = 4.0;
+    cfg.liquid_glass.blur_strength = -0.2;
+    cfg.liquid_glass.dispersion = 2.0;
+    cfg.liquid_glass.caustic_intensity = f32::NAN;
+    cfg.liquid_glass.live_capture_fps = 120;
+    cfg.validate();
+
+    assert_eq!(cfg.rain.gustiness, 1.5);
+    assert_eq!(cfg.condensation.density, 0.0);
+    assert_eq!(cfg.condensation.buildup_rate, 0.05);
+    assert_eq!(cfg.condensation.refog_rate, 1.0);
+    assert_eq!(cfg.condensation.wipe_radius_px, 90.0);
+    assert_eq!(cfg.atmosphere.desktop_ice_intensity, 1.0);
+    assert_eq!(cfg.atmosphere.desktop_ice_refreeze_rate, 0.5);
+    assert_eq!(cfg.liquid_glass.refraction_strength, 1.5);
+    assert_eq!(cfg.liquid_glass.blur_strength, 0.0);
+    assert_eq!(cfg.liquid_glass.dispersion, 1.0);
+    assert!((cfg.liquid_glass.caustic_intensity - 0.65).abs() < 1e-6);
+    assert_eq!(cfg.liquid_glass.live_capture_fps, 60);
 }

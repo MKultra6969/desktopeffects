@@ -24,6 +24,7 @@ use x11rb::protocol::xproto::{
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::xcb_ffi::XCBConnection;
 
+use super::backdrop_capture::{LinuxBackdropCapture, LinuxCaptureCapability};
 use super::services::LinuxServices;
 use crate::{OverlayBackend, OverlayEvent, OverlayTarget, PlatformError};
 
@@ -78,6 +79,7 @@ pub struct X11OverlayBackend {
     prev_secondary: bool,
     shift_keys: u8,
     services: LinuxServices,
+    backdrop_capture: LinuxBackdropCapture,
 }
 
 impl X11OverlayBackend {
@@ -147,6 +149,10 @@ impl X11OverlayBackend {
         );
 
         let services = LinuxServices::start(initial_preset, language)?;
+        let backdrop_capture = LinuxBackdropCapture::new(
+            LinuxCaptureCapability::X11,
+            Some(services.runtime().clone()),
+        );
 
         let mut backend = Self {
             conn,
@@ -163,6 +169,7 @@ impl X11OverlayBackend {
             prev_secondary: false,
             shift_keys: 0,
             services,
+            backdrop_capture,
         };
 
         for monitor in monitors {
@@ -596,6 +603,9 @@ impl OverlayBackend for X11OverlayBackend {
         }
 
         self.services.drain_events(&mut events);
+        let (wp_init, has_wp) = self.services.wallpaper_state();
+        self.backdrop_capture.set_wallpaper_state(wp_init, has_wp);
+        self.backdrop_capture.drain_events(&mut events);
         Ok(events)
     }
 
@@ -613,6 +623,15 @@ impl OverlayBackend for X11OverlayBackend {
 
     fn sync_tray_language(&mut self, language: Language) {
         self.services.sync_tray_language(language);
+    }
+
+    fn set_show_in_screenshots(&mut self, show: bool) {
+        self.backdrop_capture.set_show_in_screenshots(show);
+    }
+
+    fn set_live_capture(&mut self, enabled: bool, fps: u32, show_in_screenshots: bool) {
+        self.backdrop_capture
+            .set_live_capture(enabled, fps, show_in_screenshots);
     }
 
     fn ack_surface_destroyed(&mut self, monitor_id: u64) {

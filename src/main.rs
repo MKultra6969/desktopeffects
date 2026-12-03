@@ -3,7 +3,7 @@
 
 mod ipc_server;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::process::Command;
 use std::str::FromStr;
@@ -18,7 +18,9 @@ use de_core::config::Config;
 use de_core::ipc::{IpcRequest, IpcResponse, ipc_endpoint_path};
 use de_core::policy::{BatteryTransition, RuntimePolicyController, visible_top_edge_segments};
 use de_core::presets::PresetKind;
-use de_core::types::{RuntimeStatus, SessionBackend, SoundEvent, WindowRect};
+use de_core::types::{
+    BackdropStatus, LiquidGlassMode, RuntimeStatus, SessionBackend, SoundEvent, WindowRect,
+};
 use de_core::update::{UpdateInfo, check_latest_release, current_version};
 use de_platform::{
     OverlayBackend, OverlayEvent, OverlayTarget, TrayCommand, create_platform_overlay_backend,
@@ -230,6 +232,7 @@ fn read_config_mtime() -> Option<SystemTime> {
     fs::metadata(path).ok()?.modified().ok()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_runtime_status(
     backend: &dyn OverlayBackend,
     policy: &RuntimePolicyController,
@@ -238,6 +241,7 @@ fn build_runtime_status(
     paused: bool,
     fullscreen_paused_by: &Option<String>,
     latest_update: Option<&UpdateInfo>,
+    backdrop_status: &BackdropStatus,
 ) -> RuntimeStatus {
     let mut per_monitor_fps: Vec<(String, f32)> = workers
         .values()
@@ -276,6 +280,7 @@ fn build_runtime_status(
         latest_version: latest_update.map(|info| info.latest_version.clone()),
         update_url: latest_update.map(|info| info.url.clone()),
         update_available: latest_update.is_some_and(|info| info.update_available),
+        backdrop_status: backdrop_status.clone(),
     }
 }
 
@@ -340,6 +345,11 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
     )
     .context("failed to initialize platform overlay backend")?;
     backend.set_show_in_screenshots(config.performance.show_in_screenshots);
+    backend.set_live_capture(
+        config.liquid_glass.backdrop_mode == LiquidGlassMode::LiveScreen,
+        config.liquid_glass.live_capture_fps,
+        config.performance.show_in_screenshots,
+    );
     backend.sync_tray_scene(&config.scene);
     backend.sync_tray_effects(config.garland.enabled, config.audio.enabled);
 
@@ -396,6 +406,8 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
     let mut applied_paused = false;
     let mut applied_fs_override: Option<u32> = None;
     let mut applied_fullscreen_by: Option<String> = None;
+    let mut backdrop_status = BackdropStatus::ProceduralOnly;
+    let mut has_wallpaper_backdrop = false;
     let mut last_cursor_log = Instant::now();
     let mut last_hotreload_check = Instant::now();
 
@@ -628,6 +640,28 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                         OverlayEvent::GnomeStatusChanged(status) => {
                             tracing::info!(?status, "GNOME extension status updated");
                         }
+                        OverlayEvent::WallpaperImageUpdated(image) => {
+                            has_wallpaper_backdrop = true;
+                            if let Ok(mut guard) = shared_state.write() {
+                                guard.wallpaper_backdrop = Some(image);
+                            }
+                            if config.liquid_glass.backdrop_mode == LiquidGlassMode::Wallpaper
+                                && backdrop_status == BackdropStatus::ProceduralOnly
+                            {
+                                backdrop_status = BackdropStatus::WallpaperActive;
+                            }
+                        }
+                        OverlayEvent::LiveBackdropUpdated { monitor_id, image } => {
+                            if let Ok(mut guard) = shared_state.write() {
+                                let mut next = (*guard.live_backdrops).clone();
+                                next.insert(monitor_id, image);
+                                guard.live_backdrops = Arc::new(next);
+                            }
+                        }
+                        OverlayEvent::BackdropStatusChanged(status) => {
+                            tracing::debug!(?status, "Liquid Glass backdrop status updated");
+                            backdrop_status = status;
+                        }
                     }
                 }
             }
@@ -650,6 +684,7 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                         applied_paused,
                         &applied_fullscreen_by,
                         latest_update.as_ref(),
+                        &backdrop_status,
                     );
                     IpcResponse::State {
                         config: Box::new(config.clone()),
@@ -744,6 +779,12 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                 IpcRequest::RegrowAllIcicles => {
                     update_scene_for_ipc(&shared_state, SharedSceneState::regrow_all_icicles)
                 }
+                IpcRequest::ClearCondensation => {
+                    update_scene_for_ipc(&shared_state, SharedSceneState::clear_condensation)
+                }
+                IpcRequest::ResetDesktopIce => {
+                    update_scene_for_ipc(&shared_state, SharedSceneState::reset_desktop_ice)
+                }
                 IpcRequest::Shutdown => {
                     shutdown.store(true, Ordering::Relaxed);
                     IpcResponse::Ok
@@ -798,6 +839,25 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
 
         if config_dirty {
             backend.set_show_in_screenshots(config.performance.show_in_screenshots);
+            let live_requested = config.liquid_glass.backdrop_mode == LiquidGlassMode::LiveScreen;
+            backend.set_live_capture(
+                live_requested,
+                config.liquid_glass.live_capture_fps,
+                config.performance.show_in_screenshots,
+            );
+            if !live_requested {
+                backdrop_status = match config.liquid_glass.backdrop_mode {
+                    LiquidGlassMode::Procedural => BackdropStatus::ProceduralOnly,
+                    LiquidGlassMode::Wallpaper => {
+                        if has_wallpaper_backdrop {
+                            BackdropStatus::WallpaperActive
+                        } else {
+                            BackdropStatus::ProceduralOnly
+                        }
+                    }
+                    LiquidGlassMode::LiveScreen => backdrop_status,
+                };
+            }
             backend.sync_tray_scene(&config.scene);
             backend.sync_tray_language(config.language);
             backend.sync_tray_effects(config.garland.enabled, config.audio.enabled);
@@ -814,6 +874,9 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                 applied_audio_volume = config.audio.volume;
             }
             if let Ok(mut guard) = shared_state.write() {
+                if !live_requested && !guard.live_backdrops.is_empty() {
+                    guard.live_backdrops = Arc::new(BTreeMap::new());
+                }
                 guard.config = config.clone();
                 guard.revision = guard.revision.wrapping_add(1);
             }

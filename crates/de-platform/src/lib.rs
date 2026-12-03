@@ -13,7 +13,8 @@ pub use windows::autostart;
 use de_core::config::SceneConfig;
 use de_core::presets::PresetKind;
 use de_core::types::{
-    CursorState, GnomeExtensionStatus, Language, MonitorInfo, SceneMode, SessionBackend, WindowRect,
+    BackdropImage, BackdropStatus, CursorState, GnomeExtensionStatus, Language, MonitorInfo,
+    SceneMode, SessionBackend, WindowRect,
 };
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use thiserror::Error;
@@ -95,6 +96,12 @@ pub enum OverlayEvent {
     ScreenLockedChanged(bool),
     /// Averaged lower-quarter wallpaper tint color `[r, g, b]` in `0.0..=1.0`.
     WallpaperTintUpdated([f32; 3]),
+    /// Decoded desktop wallpaper RGBA8 image for Tier 2 Liquid Glass refraction/blur.
+    WallpaperImageUpdated(BackdropImage),
+    /// Per-monitor live captured RGBA8 backdrop for opt-in Tier 3 Liquid Glass.
+    LiveBackdropUpdated { monitor_id: u64, image: BackdropImage },
+    /// Live runtime status of the Liquid Glass backdrop pipeline.
+    BackdropStatusChanged(BackdropStatus),
     /// User clicked an item in the tray or GNOME panel indicator.
     TrayCommand(TrayCommand),
     /// GNOME Shell extension state updated.
@@ -129,6 +136,9 @@ pub trait OverlayBackend {
 
     /// Updates whether the overlay is visible in screenshots / screen captures.
     fn set_show_in_screenshots(&mut self, _show: bool) {}
+
+    /// Enables or disables opt-in Tier 3 live screen backdrop capture.
+    fn set_live_capture(&mut self, _enabled: bool, _fps: u32, _show_in_screenshots: bool) {}
 
     /// Releases the retired native window/surface once its `wgpu::Surface` has been dropped.
     fn ack_surface_destroyed(&mut self, monitor_id: u64);

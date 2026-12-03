@@ -9,8 +9,8 @@ use thiserror::Error;
 
 use crate::presets::{PresetKind, PresetTable, SnowQualitySettings};
 use crate::types::{
-    ClickEffectStyle, GarlandMode, GarlandPalette, Language, PaceMode, SceneMode, SnowShape,
-    SnowStyle,
+    ClickEffectStyle, CondensationZone, DesktopIceStyle, GarlandMode, GarlandPalette, Language,
+    LiquidGlassMode, PaceMode, RainDropSurface, SceneMode, SnowShape, SnowStyle,
 };
 
 /// Errors encountered while reading or writing configuration files.
@@ -141,6 +141,10 @@ pub struct RainConfig {
     pub wind_strength: f32,
     /// Rain's own wind direction in degrees (0 = right, 90 = down, 180 = left).
     pub wind_direction_deg: f32,
+    /// Dynamic squall/gust intensity modulating falling rain waves (`0.0..=1.5`).
+    pub gustiness: f32,
+    /// Surface where rain droplets accumulate (`Windows`, `Screen`, or `Both`).
+    pub drop_surface: RainDropSurface,
     /// Window droplet spawn rate and per-window cap multiplier.
     pub glass_density: f32,
     pub glass_drops_enabled: bool,
@@ -157,6 +161,8 @@ impl Default for RainConfig {
             opacity: 0.90,
             wind_strength: 170.0,
             wind_direction_deg: 55.0,
+            gustiness: 0.35,
+            drop_surface: RainDropSurface::Windows,
             glass_density: 1.0,
             glass_drops_enabled: true,
             splashes_enabled: true,
@@ -168,13 +174,113 @@ impl Default for RainConfig {
 
 impl RainConfig {
     pub fn clamp(&mut self) {
-        self.intensity = self.intensity.clamp(0.0, 2.5);
-        self.drop_size = self.drop_size.clamp(0.5, 2.5);
-        self.opacity = self.opacity.clamp(0.0, 1.0);
-        self.wind_strength = self.wind_strength.clamp(-300.0, 300.0);
-        self.wind_direction_deg = self.wind_direction_deg.rem_euclid(360.0);
-        self.glass_density = self.glass_density.clamp(0.0, 2.0);
-        self.mist_intensity = self.mist_intensity.clamp(0.0, 1.0);
+        self.intensity = clamp_slider(self.intensity, 0.0, 2.5, Self::default().intensity);
+        self.drop_size = clamp_slider(self.drop_size, 0.5, 2.5, Self::default().drop_size);
+        self.opacity = clamp_slider(self.opacity, 0.0, 1.0, Self::default().opacity);
+        self.wind_strength = clamp_slider(
+            self.wind_strength,
+            -300.0,
+            300.0,
+            Self::default().wind_strength,
+        );
+        self.wind_direction_deg = if self.wind_direction_deg.is_nan() {
+            Self::default().wind_direction_deg
+        } else {
+            self.wind_direction_deg.rem_euclid(360.0)
+        };
+        self.gustiness = clamp_slider(self.gustiness, 0.0, 1.5, Self::default().gustiness);
+        self.glass_density =
+            clamp_slider(self.glass_density, 0.0, 2.0, Self::default().glass_density);
+        self.mist_intensity =
+            clamp_slider(self.mist_intensity, 0.0, 1.0, Self::default().mist_intensity);
+    }
+}
+
+/// Interactive frosted glass condensation parameters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CondensationConfig {
+    pub enabled: bool,
+    pub zone: CondensationZone,
+    pub density: f32,
+    pub buildup_rate: f32,
+    pub refog_rate: f32,
+    pub wipe_radius_px: f32,
+    pub drips_enabled: bool,
+}
+
+impl Default for CondensationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            zone: CondensationZone::Edges,
+            density: 0.65,
+            buildup_rate: 0.35,
+            refog_rate: 0.15,
+            wipe_radius_px: 34.0,
+            drips_enabled: true,
+        }
+    }
+}
+
+impl CondensationConfig {
+    pub fn clamp(&mut self) {
+        self.density = clamp_slider(self.density, 0.0, 1.0, Self::default().density);
+        self.buildup_rate =
+            clamp_slider(self.buildup_rate, 0.05, 2.0, Self::default().buildup_rate);
+        self.refog_rate = clamp_slider(self.refog_rate, 0.0, 1.0, Self::default().refog_rate);
+        self.wipe_radius_px = clamp_slider(
+            self.wipe_radius_px,
+            12.0,
+            90.0,
+            Self::default().wipe_radius_px,
+        );
+    }
+}
+
+/// Liquid Glass refraction, Dual-Kawase blur, dispersion, and caustic optics settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiquidGlassConfig {
+    pub backdrop_mode: LiquidGlassMode,
+    pub refraction_strength: f32,
+    pub blur_strength: f32,
+    pub dispersion: f32,
+    pub caustic_intensity: f32,
+    pub live_capture_fps: u32,
+}
+
+impl Default for LiquidGlassConfig {
+    fn default() -> Self {
+        Self {
+            backdrop_mode: LiquidGlassMode::Wallpaper,
+            refraction_strength: 0.75,
+            blur_strength: 0.65,
+            dispersion: 0.35,
+            caustic_intensity: 0.65,
+            live_capture_fps: 20,
+        }
+    }
+}
+
+impl LiquidGlassConfig {
+    pub fn clamp(&mut self) {
+        self.refraction_strength = clamp_slider(
+            self.refraction_strength,
+            0.0,
+            1.5,
+            Self::default().refraction_strength,
+        );
+        self.blur_strength =
+            clamp_slider(self.blur_strength, 0.0, 1.0, Self::default().blur_strength);
+        self.dispersion = clamp_slider(self.dispersion, 0.0, 1.0, Self::default().dispersion);
+        self.caustic_intensity = clamp_slider(
+            self.caustic_intensity,
+            0.0,
+            1.0,
+            Self::default().caustic_intensity,
+        );
+        self.live_capture_fps = self.live_capture_fps.clamp(5, 60);
     }
 }
 
@@ -222,6 +328,10 @@ pub struct AtmosphereConfig {
     pub icicle_max_length_px: f32,
     pub frost_enabled: bool,
     pub desktop_ice_enabled: bool,
+    pub desktop_ice_style: DesktopIceStyle,
+    pub desktop_ice_intensity: f32,
+    pub desktop_ice_refreeze_rate: f32,
+    pub desktop_ice_only_winter: bool,
     pub deep_corner_frost: bool,
     pub corner_frost_cursor_melt: bool,
     pub frost_density: f32,
@@ -238,6 +348,10 @@ impl Default for AtmosphereConfig {
             icicle_max_length_px: 38.0,
             frost_enabled: true,
             desktop_ice_enabled: true,
+            desktop_ice_style: DesktopIceStyle::Crystalline,
+            desktop_ice_intensity: 0.75,
+            desktop_ice_refreeze_rate: 0.06,
+            desktop_ice_only_winter: true,
             deep_corner_frost: false,
             corner_frost_cursor_melt: true,
             frost_density: 0.45,
@@ -249,9 +363,32 @@ impl Default for AtmosphereConfig {
 
 impl AtmosphereConfig {
     pub fn clamp(&mut self) {
-        self.icicle_max_length_px = self.icicle_max_length_px.clamp(4.0, 140.0);
-        self.frost_density = self.frost_density.clamp(0.0, 1.0);
-        self.fog_blizzard_intensity = self.fog_blizzard_intensity.clamp(0.0, 1.0);
+        self.icicle_max_length_px = clamp_slider(
+            self.icicle_max_length_px,
+            4.0,
+            140.0,
+            Self::default().icicle_max_length_px,
+        );
+        self.desktop_ice_intensity = clamp_slider(
+            self.desktop_ice_intensity,
+            0.0,
+            1.0,
+            Self::default().desktop_ice_intensity,
+        );
+        self.desktop_ice_refreeze_rate = clamp_slider(
+            self.desktop_ice_refreeze_rate,
+            0.0,
+            0.5,
+            Self::default().desktop_ice_refreeze_rate,
+        );
+        self.frost_density =
+            clamp_slider(self.frost_density, 0.0, 1.0, Self::default().frost_density);
+        self.fog_blizzard_intensity = clamp_slider(
+            self.fog_blizzard_intensity,
+            0.0,
+            1.0,
+            Self::default().fog_blizzard_intensity,
+        );
     }
 }
 
@@ -409,6 +546,8 @@ pub struct Config {
     pub quality: SnowQualitySettings,
     pub snow: SnowConfig,
     pub rain: RainConfig,
+    pub condensation: CondensationConfig,
+    pub liquid_glass: LiquidGlassConfig,
     pub atmosphere: AtmosphereConfig,
     pub garland: GarlandConfig,
     pub click_effects: ClickEffectsConfig,
@@ -426,6 +565,8 @@ impl Default for Config {
             quality: SnowQualitySettings::default(),
             snow: SnowConfig::default(),
             rain: RainConfig::default(),
+            condensation: CondensationConfig::default(),
+            liquid_glass: LiquidGlassConfig::default(),
             atmosphere: AtmosphereConfig::default(),
             garland: GarlandConfig::default(),
             click_effects: ClickEffectsConfig::default(),
@@ -511,6 +652,8 @@ impl Config {
         self.atmosphere.window_icicles_enabled = quality.icicles_enabled;
         self.atmosphere.icicle_drops_enabled = quality.icicles_enabled;
         self.atmosphere.frost_enabled = quality.frost_enabled;
+        self.atmosphere.desktop_ice_enabled =
+            preset != PresetKind::Pentium && quality.frost_enabled;
         self.atmosphere.time_of_day_tint = quality.time_of_day_tint_enabled;
         self.quality = quality;
         self.validate();
@@ -530,6 +673,8 @@ impl Config {
         self.quality = self.quality.clone().clamped();
         self.snow.clamp();
         self.rain.clamp();
+        self.condensation.clamp();
+        self.liquid_glass.clamp();
         self.atmosphere.clamp();
         self.garland.clamp();
         self.click_effects.clamp();

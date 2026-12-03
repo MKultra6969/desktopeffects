@@ -29,6 +29,7 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1:
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
+use super::backdrop_capture::{LinuxBackdropCapture, LinuxCaptureCapability};
 use super::kwin_bridge::{KWinBridgeHandle, KWinBridgeUpdate};
 use super::services::LinuxServices;
 use super::wayland_common::{
@@ -186,6 +187,7 @@ pub struct KdeWaylandOverlayBackend {
     services: LinuxServices,
     kwin_rx: mpsc::Receiver<KWinBridgeUpdate>,
     _kwin_bridge: Option<KWinBridgeHandle>,
+    backdrop_capture: LinuxBackdropCapture,
 }
 
 impl KdeWaylandOverlayBackend {
@@ -250,6 +252,10 @@ impl KdeWaylandOverlayBackend {
         );
 
         let services = LinuxServices::start(initial_preset, language)?;
+        let backdrop_capture = LinuxBackdropCapture::new(
+            LinuxCaptureCapability::KdeWayland,
+            Some(services.runtime().clone()),
+        );
         let (kwin_tx, kwin_rx) = mpsc::channel();
         let kwin_bridge = match KWinBridgeHandle::start(services.runtime().clone(), kwin_tx) {
             Ok(bridge) => Some(bridge),
@@ -269,6 +275,7 @@ impl KdeWaylandOverlayBackend {
             services,
             kwin_rx,
             _kwin_bridge: kwin_bridge,
+            backdrop_capture,
         })
     }
 }
@@ -305,6 +312,13 @@ impl OverlayBackend for KdeWaylandOverlayBackend {
             }
         }
         self.services.drain_events(&mut events);
+        if let Some(bridge) = &self._kwin_bridge {
+            self.backdrop_capture
+                .set_kwin_exclusion_confirmed(bridge.exclude_from_capture_supported());
+        }
+        let (wp_init, has_wp) = self.services.wallpaper_state();
+        self.backdrop_capture.set_wallpaper_state(wp_init, has_wp);
+        self.backdrop_capture.drain_events(&mut events);
         Ok(events)
     }
 
@@ -328,6 +342,17 @@ impl OverlayBackend for KdeWaylandOverlayBackend {
         if let Some(bridge) = &self._kwin_bridge {
             bridge.set_show_in_screenshots(show);
         }
+        self.backdrop_capture.set_show_in_screenshots(show);
+    }
+
+    fn set_live_capture(&mut self, enabled: bool, fps: u32, show_in_screenshots: bool) {
+        if let Some(bridge) = &self._kwin_bridge {
+            bridge.set_show_in_screenshots(show_in_screenshots);
+            self.backdrop_capture
+                .set_kwin_exclusion_confirmed(bridge.exclude_from_capture_supported());
+        }
+        self.backdrop_capture
+            .set_live_capture(enabled, fps, show_in_screenshots);
     }
 
     fn ack_surface_destroyed(&mut self, monitor_id: u64) {

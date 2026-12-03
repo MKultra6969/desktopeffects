@@ -70,6 +70,18 @@ pub struct SnowQualitySettings {
     pub fog_blizzard_level: u32,
     pub time_of_day_tint_enabled: bool,
     pub drift_smoothing: DriftSmoothing,
+    #[serde(default = "default_glass_field_scale_div")]
+    pub glass_field_scale_div: u32,
+    #[serde(default = "default_blur_pyramid_levels")]
+    pub blur_pyramid_levels: u32,
+}
+
+fn default_glass_field_scale_div() -> u32 {
+    2
+}
+
+fn default_blur_pyramid_levels() -> u32 {
+    3
 }
 
 impl Default for SnowQualitySettings {
@@ -88,6 +100,8 @@ impl SnowQualitySettings {
         self.icicles_detail_level = self.icicles_detail_level.min(3);
         self.frost_detail_level = self.frost_detail_level.min(3);
         self.fog_blizzard_level = self.fog_blizzard_level.min(3);
+        self.glass_field_scale_div = self.glass_field_scale_div.clamp(1, 4);
+        self.blur_pyramid_levels = self.blur_pyramid_levels.min(4);
         self
     }
 }

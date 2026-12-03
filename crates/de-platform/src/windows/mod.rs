@@ -3,6 +3,7 @@
 
 #[cfg(target_os = "windows")]
 pub mod autostart;
+pub mod backdrop;
 
 use de_core::types::{MonitorInfo, WindowRect};
 
@@ -96,11 +97,13 @@ mod win32_impl {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GA_ROOT,
         GetAncestor, GetClassNameW, GetCursorPos, GetSystemMetrics, GetWindowTextW, IsIconic,
         IsWindowVisible, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, RegisterClassExW, SM_SWAPBUTTON,
-        SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, ShowWindow, TranslateMessage,
-        WINDOW_EX_STYLE, WNDCLASSEXW, WS_POPUP, WindowFromPoint,
+        SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, SetWindowDisplayAffinity, ShowWindow,
+        TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_EX_STYLE, WNDCLASSEXW, WS_POPUP,
+        WindowFromPoint,
     };
     use windows::core::{BOOL, PCWSTR, w};
 
+    use super::backdrop::WindowsBackdropManager;
     use super::{
         ac_line_status_to_on_battery, assign_bottom_up_z_order, is_win32_shell_class,
         monitor_from_win32_bounds, normalize_win32_rect, overlay_ex_style_flags,
@@ -126,6 +129,8 @@ mod win32_impl {
         tray_ids: HashMap<String, TrayCommand>,
         tray_checks: [CheckMenuItem; 2],
         language: Language,
+        show_in_screenshots: bool,
+        backdrop: WindowsBackdropManager,
     }
 
     impl WindowsOverlayBackend {
@@ -146,6 +151,8 @@ mod win32_impl {
 
                 let monitors = enumerate_monitors();
                 let mut windows = HashMap::with_capacity(monitors.len());
+                let mut all_excluded = !monitors.is_empty();
+                let backdrop_monitors = monitors.clone();
 
                 for mon in monitors {
                     let hwnd = CreateWindowExW(
@@ -165,12 +172,17 @@ mod win32_impl {
                     .map_err(|e| PlatformError::InitFailed(format!("CreateWindowExW: {e}")))?;
 
                     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                    if let Err(err) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
+                        tracing::warn!(?err, "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed");
+                        all_excluded = false;
+                    }
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
                     windows.insert(mon.id, Win32OverlayWindow { monitor: mon, hwnd });
                 }
 
                 let (tray_icon, tray_ids, tray_checks) = create_win32_tray(language, [true, false]);
+                let backdrop = WindowsBackdropManager::start(backdrop_monitors, all_excluded);
 
                 Ok(Self {
                     hinstance: hinstance.0 as isize,
@@ -186,6 +198,8 @@ mod win32_impl {
                     tray_ids,
                     tray_checks,
                     language,
+                    show_in_screenshots: false,
+                    backdrop,
                 })
             }
         }
@@ -288,7 +302,12 @@ mod win32_impl {
                 }
             }
 
+            self.backdrop.drain_events(&mut events);
             Ok(events)
+        }
+
+        fn sync_tray_state(&self, paused: bool, _preset: PresetKind) {
+            self.backdrop.set_paused(paused);
         }
 
         fn sync_tray_language(&mut self, language: Language) {
@@ -309,6 +328,33 @@ mod win32_impl {
         fn sync_tray_effects(&self, garland: bool, sound: bool) {
             self.tray_checks[0].set_checked(garland);
             self.tray_checks[1].set_checked(sound);
+        }
+
+        fn set_show_in_screenshots(&mut self, show: bool) {
+            self.show_in_screenshots = show;
+            let affinity = if show {
+                WDA_NONE
+            } else {
+                WDA_EXCLUDEFROMCAPTURE
+            };
+            let mut all_ok = !self.windows.is_empty();
+            for win in self.windows.values() {
+                unsafe {
+                    if let Err(err) = SetWindowDisplayAffinity(win.hwnd, affinity) {
+                        tracing::warn!(?err, show, "SetWindowDisplayAffinity failed");
+                        all_ok = false;
+                    }
+                }
+            }
+            self.backdrop.set_exclusion_state(show, !show && all_ok);
+        }
+
+        fn set_live_capture(&mut self, enabled: bool, fps: u32, show_in_screenshots: bool) {
+            if self.show_in_screenshots != show_in_screenshots {
+                self.set_show_in_screenshots(show_in_screenshots);
+            }
+            self.backdrop
+                .set_live_capture(enabled, fps, show_in_screenshots);
         }
 
         fn ack_surface_destroyed(&mut self, monitor_id: u64) {

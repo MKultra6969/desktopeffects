@@ -1,6 +1,7 @@
 //! Linux platform backend modules (X11, KDE Wayland, GNOME Wayland, UPower, Tray).
 
 pub mod autostart;
+pub mod backdrop_capture;
 mod bridge_types;
 pub mod detect;
 mod gnome_bridge;

@@ -1,32 +1,113 @@
-// Wet-glass window water rendering (stylized, deliberately no background refraction):
-// Pass A (`vs_blob`, `fs_field`): accumulates metaball scalar field (`r`), film trail wetness (`g`)
-// and per-blob coverage (`b`) into an offscreen Rgba16Float texture (with additive blending).
-// Pass B (`vs_glass_fs`, `fs_glass`): computes surface normal from field gradients, a dark outer
-// rim, a light lower crescent, a small specular highlight and a soft drop shadow.
+// Liquid Glass droplet & wet-film rendering:
+//
+// Pass A (`vs_blob`, `fs_field`):
+//   Bindings:
+//     0: GlassUniforms (uniform)
+//     1: blobs: array<GlassBlob> (storage, read)
+//     2: mask_grid_field: array<MaskCell> (storage, read)
+//   Accumulates into an offscreen Rgba16Float target (additive blending):
+//     R: metaball height field h
+//     G: wet trail film wetness
+//     B: coverage * alpha (weighted alpha numerator)
+//     A: coverage (normalization denominator to prevent fade-overlap opacity pops)
+//   Per-pixel Z-occlusion discards fragments covered by higher-Z windows in `mask_grid_field`.
+//
+// Pass B (`vs_fullscreen`, `fs_glass`):
+//   Bindings:
+//     0: GlassUniforms (uniform)
+//     1: field_tex: texture_2d<f32>
+//     2: field_sampler: sampler
+//     3: backdrop_sharp_tex: texture_2d<f32>
+//     4: mask_grid: array<MaskCell> (storage, read)
+//     5: garland_bulbs: array<BulbInstance> (storage, read)
+//   Computes Sobel 3x3 normals, water refraction (IOR 1.333) with RGB dispersion when a
+//   backdrop is active, synthetic hemispherical IBL Liquid Glass fallback on Tier 1 or
+//   non-live windows, focused caustic shadow underneath droplets, and glossy wet-film sheen.
 
 struct GlassUniforms {
     screen_size: vec2<f32>,
     texel_size: vec2<f32>,
     premultiplied: u32,
     opacity: f32,
-    _pad0: u32,
-    _pad1: u32,
+    refraction_strength: f32,
+    dispersion: f32,
+    caustic_intensity: f32,
+    has_backdrop: u32,
+    backdrop_is_live: u32,
+    time_of_day_tint: f32,
+    time_of_day_hour: f32,
+    garland_enabled: u32,
+    bulb_count: u32,
+    grid_size_x: u32,
+    grid_size_y: u32,
+    cell_px: f32,
+    _pad0: vec2<u32>,
+    wallpaper_tint: vec3<f32>,
+    _pad1: f32,
 };
 
-struct GpuGlassBlob {
+struct GlassBlob {
     pos: vec2<f32>,
     radius_px: f32,
     stretch_y: f32,
     strength: f32,
-    kind: u32, // 0 = drop/bead/spray, 1 = hanging pear, 2 = wet film
+    kind: u32, // low 8 bits: 0 = drop/bead/spray, 1 = hanging pear, 2 = wet film; high 16 bits: z_rank
     angle: f32,
     alpha: f32,
 };
 
+struct MaskCell {
+    owner_id: u32,
+    flags: u32,
+    slot_idx: u32,
+    _pad0: u32,
+};
+
+struct BulbInstance {
+    anchor_pos: vec2<f32>,
+    size: f32,
+    angle: f32,
+    color: vec3<f32>,
+    brightness: f32,
+};
+
+const FLOOR_OWNER_ID: u32 = 0xFFFFFFFFu;
+const TOP_EDGE_OWNER_ID: u32 = 0xFFFFFFFEu;
+
+// Shared uniform binding
 @group(0) @binding(0) var<uniform> u: GlassUniforms;
-@group(0) @binding(1) var<storage, read> blobs: array<GpuGlassBlob>;
-@group(0) @binding(2) var field_tex: texture_2d<f32>;
-@group(0) @binding(3) var field_sampler: sampler;
+
+// Pass A bindings (`vs_blob` + `fs_field`)
+@group(0) @binding(1) var<storage, read> blobs: array<GlassBlob>;
+@group(0) @binding(2) var<storage, read> mask_grid_field: array<MaskCell>;
+
+// Pass B bindings (`vs_fullscreen` + `fs_glass`)
+@group(0) @binding(1) var field_tex: texture_2d<f32>;
+@group(0) @binding(2) var field_sampler: sampler;
+@group(0) @binding(3) var backdrop_sharp_tex: texture_2d<f32>;
+@group(0) @binding(4) var<storage, read> mask_grid: array<MaskCell>;
+@group(0) @binding(5) var<storage, read> garland_bulbs: array<BulbInstance>;
+
+fn mask_cell_index(px: vec2<f32>, grid_len: u32) -> i32 {
+    if (u.grid_size_x == 0u || u.grid_size_y == 0u || u.cell_px <= 0.0 || grid_len == 0u) {
+        return -1;
+    }
+    let gx = clamp(i32(floor(px.x / u.cell_px)), 0, i32(u.grid_size_x) - 1);
+    let gy = clamp(i32(floor(px.y / u.cell_px)), 0, i32(u.grid_size_y) - 1);
+    let idx = u32(gy) * u.grid_size_x + u32(gx);
+    if (idx >= grid_len) {
+        return -1;
+    }
+    return i32(idx);
+}
+
+fn is_real_window_owner(owner_id: u32) -> bool {
+    return owner_id != 0u && owner_id != FLOOR_OWNER_ID && owner_id != TOP_EDGE_OWNER_ID;
+}
+
+// ---------------------------------------------------------------------------
+// Pass A: Offscreen Metaball & Wet-Film Field Accumulation
+// ---------------------------------------------------------------------------
 
 struct BlobVsOut {
     @builtin(position) pos: vec4<f32>,
@@ -34,6 +115,7 @@ struct BlobVsOut {
     @location(1) @interpolate(flat) kind: u32,
     @location(2) alpha: f32,
     @location(3) strength: f32,
+    @location(4) world_px: vec2<f32>,
 };
 
 @vertex
@@ -71,14 +153,30 @@ fn vs_blob(
     out.kind = b.kind;
     out.alpha = b.alpha;
     out.strength = b.strength;
+    out.world_px = world_px;
     return out;
 }
 
 @fragment
 fn fs_field(in: BlobVsOut) -> @location(0) vec4<f32> {
+    let kind_low = in.kind & 0xFFu;
+    let z_rank = in.kind >> 16u;
+
+    // Per-pixel occlusion against higher-Z windows so lower-window metaballs never bleed over them.
+    if (z_rank > 0u && z_rank < 0xFFFFu) {
+        let cell_idx = mask_cell_index(in.world_px, arrayLength(&mask_grid_field));
+        if (cell_idx >= 0) {
+            let cell = mask_grid_field[u32(cell_idx)];
+            let cell_z = (cell.flags >> 8u) & 0xFFFFu;
+            if (is_real_window_owner(cell.owner_id) && cell_z > z_rank) {
+                discard;
+            }
+        }
+    }
+
     var p = in.uv;
-    if (in.kind == 1u) {
-        // Pear-shaped hanging drop (narrower neck at top, plumper bottom)
+    if (kind_low == 1u) {
+        // Pear-shaped hanging drop (narrower neck at top, plumper bottom).
         let neck = mix(1.45, 0.85, clamp(p.y * 0.5 + 0.5, 0.0, 1.0));
         p.x = p.x * neck;
     }
@@ -91,11 +189,17 @@ fn fs_field(in: BlobVsOut) -> @location(0) vec4<f32> {
     let coverage = falloff * falloff;
     let metaball = coverage * in.strength;
 
-    if (in.kind == 2u) {
-        return vec4<f32>(0.0, metaball * 0.35, 0.0, 0.0);
+    if (kind_low == 2u) {
+        // Wet trail film contributes only to channel G.
+        return vec4<f32>(0.0, metaball * 0.42, 0.0, 0.0);
     }
-    return vec4<f32>(metaball * 1.15, 0.0, coverage * in.alpha, 0.0);
+    // R: height field, G: film, B: coverage * alpha, A: coverage weight for normalization.
+    return vec4<f32>(metaball * 1.15, 0.0, coverage * in.alpha, coverage);
 }
+
+// ---------------------------------------------------------------------------
+// Pass B: Liquid Glass Optical Shading & Caustics
+// ---------------------------------------------------------------------------
 
 struct FullVsOut {
     @builtin(position) pos: vec4<f32>,
@@ -103,7 +207,7 @@ struct FullVsOut {
 };
 
 @vertex
-fn vs_glass_fs(@builtin(vertex_index) idx: u32) -> FullVsOut {
+fn vs_fullscreen(@builtin(vertex_index) idx: u32) -> FullVsOut {
     var out: FullVsOut;
     let x = f32((idx & 1u) * 4u) - 1.0;
     let y = f32((idx & 2u) * 2u) - 1.0;
@@ -112,7 +216,70 @@ fn vs_glass_fs(@builtin(vertex_index) idx: u32) -> FullVsOut {
     return out;
 }
 
-fn format_glass(rgb: vec3<f32>, alpha: f32) -> vec4<f32> {
+fn time_of_day_color() -> vec3<f32> {
+    if (u.time_of_day_tint <= 0.01) {
+        return vec3<f32>(1.0, 1.0, 1.0);
+    }
+    let h = u.time_of_day_hour;
+    var tint = vec3<f32>(1.0, 1.0, 1.0);
+    if (h < 5.5 || h >= 21.0) {
+        tint = vec3<f32>(0.76, 0.87, 1.0);
+    } else if (h < 8.5) {
+        let t = smoothstep(5.5, 8.5, h);
+        tint = mix(vec3<f32>(1.0, 0.86, 0.78), vec3<f32>(1.0, 1.0, 1.0), t);
+    } else if (h >= 17.0 && h < 21.0) {
+        let t = smoothstep(17.0, 21.0, h);
+        let dusk = vec3<f32>(1.0, 0.85, 0.74);
+        let night = vec3<f32>(0.76, 0.87, 1.0);
+        tint = mix(dusk, night, t);
+    }
+    return mix(vec3<f32>(1.0, 1.0, 1.0), tint, clamp(u.time_of_day_tint, 0.0, 1.0));
+}
+
+struct GarlandSample {
+    color: vec3<f32>,
+    dir: vec2<f32>,
+    intensity: f32,
+};
+
+fn sample_garland_light(px: vec2<f32>) -> GarlandSample {
+    var result = GarlandSample(vec3<f32>(0.0), vec2<f32>(0.0, -1.0), 0.0);
+    if (u.garland_enabled == 0u || u.bulb_count == 0u) {
+        return result;
+    }
+    let count = min(u.bulb_count, arrayLength(&garland_bulbs));
+    let scale_est = max(u.screen_size.y / 1080.0, 0.65);
+    let reach = 220.0 * scale_est;
+    let reach_sq = reach * reach;
+    var best_score = 0.0;
+    var accum_col = vec3<f32>(0.0);
+    var accum_w = 0.0;
+
+    for (var i: u32 = 0u; i < count; i = i + 1u) {
+        let b = garland_bulbs[i];
+        let d = b.anchor_pos - px;
+        let d_sq = dot(d, d);
+        if (d_sq < reach_sq) {
+            let dist = sqrt(d_sq);
+            let fall = clamp(1.0 - dist / reach, 0.0, 1.0);
+            let w = fall * fall * clamp(b.brightness, 0.15, 1.5);
+            accum_col += b.color * w;
+            accum_w += w;
+            if (w > best_score) {
+                best_score = w;
+                result.dir = d / max(dist, 1.0);
+            }
+        }
+    }
+
+    if (accum_w > 0.001) {
+        result.color = accum_col / accum_w;
+        result.intensity = clamp(accum_w * 0.55, 0.0, 1.0);
+    }
+    return result;
+}
+
+fn format_output_raw(rgb: vec3<f32>, alpha: f32) -> vec4<f32> {
     let a = clamp(alpha, 0.0, 1.0);
     if (u.premultiplied != 0u) {
         return vec4<f32>(rgb * a, a);
@@ -120,64 +287,210 @@ fn format_glass(rgb: vec3<f32>, alpha: f32) -> vec4<f32> {
     return vec4<f32>(rgb, a);
 }
 
+fn format_output_layered(rgb_premul: vec3<f32>, alpha: f32) -> vec4<f32> {
+    let a = clamp(alpha, 0.0, 1.0);
+    if (u.premultiplied != 0u) {
+        return vec4<f32>(rgb_premul, a);
+    }
+    let straight = select(vec3<f32>(0.0), rgb_premul / max(a, 0.001), a > 0.001);
+    return vec4<f32>(straight, a);
+}
+
 @fragment
 fn fs_glass(in: FullVsOut) -> @location(0) vec4<f32> {
-    let center = textureSample(field_tex, field_sampler, in.uv);
+    let center = textureSampleLevel(field_tex, field_sampler, in.uv, 0.0);
     let f_c = center.r;
     let film = center.g;
-    let coverage = clamp(center.b, 0.0, 1.0);
+    let eff_alpha = clamp(center.b / max(center.a, 0.001), 0.0, 1.0);
 
-    let step_uv = u.texel_size * 1.25;
-    let f_l = textureSample(field_tex, field_sampler, in.uv - vec2<f32>(step_uv.x, 0.0)).r;
-    let f_r = textureSample(field_tex, field_sampler, in.uv + vec2<f32>(step_uv.x, 0.0)).r;
-    let f_u = textureSample(field_tex, field_sampler, in.uv - vec2<f32>(0.0, step_uv.y)).r;
-    let f_d = textureSample(field_tex, field_sampler, in.uv + vec2<f32>(0.0, step_uv.y)).r;
-    let shadow = textureSample(field_tex, field_sampler, in.uv - vec2<f32>(0.0, step_uv.y * 2.2));
-    let f_shadow = shadow.r;
-    let c_shadow = clamp(shadow.b, 0.0, 1.0);
+    let light_dir = normalize(vec3<f32>(-0.42, -0.68, 0.60));
+    let shadow_uv = clamp(
+        in.uv + light_dir.xy * u.texel_size * 3.0,
+        vec2<f32>(0.0),
+        vec2<f32>(1.0),
+    );
+    let shadow_s = textureSampleLevel(field_tex, field_sampler, shadow_uv, 0.0);
+    let f_sh = shadow_s.r;
+    let a_sh = clamp(shadow_s.b / max(shadow_s.a, 0.001), 0.0, 1.0);
 
-    let thresh = 0.30;
-    if (f_c <= thresh) {
-        // Soft directional shadow below drops + visible wet-film sheen.
-        let under_shadow = smoothstep(thresh, thresh + 0.65, f_shadow) * 0.20 * c_shadow;
-        let film_alpha = smoothstep(0.0, 0.015, film) * clamp(film, 0.0, 1.0) * 0.40;
-        if (under_shadow > film_alpha) {
-            return format_glass(vec3<f32>(0.03, 0.05, 0.09), under_shadow * u.opacity);
-        }
-        if (film_alpha > 0.006) {
-            return format_glass(vec3<f32>(0.78, 0.90, 1.0), film_alpha * u.opacity);
-        }
+    let thresh = 0.28;
+    let frag_px = in.uv * u.screen_size;
+    let tod = time_of_day_color();
+    let caustic_gain = clamp(u.caustic_intensity, 0.0, 1.0);
+
+    // Early out for completely dry, unshadowed pixels.
+    if (f_c <= thresh && f_sh <= thresh && film <= 0.004) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
 
-    let grad = vec2<f32>(f_l - f_r, f_u - f_d) * 2.6;
-    let n = normalize(vec3<f32>(grad.x, grad.y, 1.05));
-    let dome = clamp((f_c - thresh) / 0.80, 0.0, 1.0);
+    let garland = sample_garland_light(frag_px);
 
-    let light_dir = normalize(vec3<f32>(-0.48, -0.64, 0.60));
+    // Outside droplet body: render caustic shadow under droplet + glossy wet film trail.
+    if (f_c <= thresh) {
+        let shadow_mask = smoothstep(thresh, thresh + 0.55, f_sh) * a_sh;
+        let caustic_spot = pow(smoothstep(thresh + 0.14, thresh + 0.90, f_sh), 2.1)
+            * a_sh * caustic_gain;
+
+        // Soft dark shadow rim around a focused bright caustic interior spot.
+        let shadow_alpha = shadow_mask * (1.0 - caustic_spot * 0.72) * 0.22;
+        let shadow_rgb = vec3<f32>(0.02, 0.04, 0.08);
+
+        let caustic_alpha = caustic_spot * 0.34;
+        let caustic_rgb = clamp(vec3<f32>(0.92, 0.97, 1.0) * tod + garland.color * garland.intensity * 0.45, vec3<f32>(0.0), vec3<f32>(1.0));
+
+        // Glossy wet-film trail with subtle environment & garland reflection.
+        let film_alpha = smoothstep(0.0, 0.018, film) * clamp(film, 0.0, 1.0) * 0.34;
+        let env_base = mix(vec3<f32>(0.76, 0.88, 1.0), clamp(u.wallpaper_tint * 0.55 + vec3<f32>(0.45), vec3<f32>(0.0), vec3<f32>(1.0)), 0.35);
+        let film_rgb = clamp(env_base * tod + garland.color * garland.intensity * 0.55, vec3<f32>(0.0), vec3<f32>(1.0));
+
+        // Premultiplied over-compositing of shadow -> caustic -> wet film.
+        var out_rgb = shadow_rgb * shadow_alpha;
+        var out_a = shadow_alpha;
+
+        out_rgb = caustic_rgb * caustic_alpha + out_rgb * (1.0 - caustic_alpha);
+        out_a = caustic_alpha + out_a * (1.0 - caustic_alpha);
+
+        out_rgb = film_rgb * film_alpha + out_rgb * (1.0 - film_alpha);
+        out_a = film_alpha + out_a * (1.0 - film_alpha);
+
+        let final_a = clamp(out_a * u.opacity, 0.0, 1.0);
+        let final_premul = out_rgb * u.opacity;
+        if (final_a <= 0.002) {
+            return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        }
+        return format_output_layered(final_premul, final_a);
+    }
+
+    // Sobel 3x3 gradient on height field `field_tex.r` for smooth normals even at half-res.
+    let s = u.texel_size * 1.15;
+    let f_tl = textureSampleLevel(field_tex, field_sampler, in.uv + vec2<f32>(-s.x, -s.y), 0.0).r;
+    let f_t  = textureSampleLevel(field_tex, field_sampler, in.uv + vec2<f32>( 0.0, -s.y), 0.0).r;
+    let f_tr = textureSampleLevel(field_tex, field_sampler, in.uv + vec2<f32>( s.x, -s.y), 0.0).r;
+    let f_l  = textureSampleLevel(field_tex, field_sampler, in.uv + vec2<f32>(-s.x,  0.0), 0.0).r;
+    let f_r  = textureSampleLevel(field_tex, field_sampler, in.uv + vec2<f32>( s.x,  0.0), 0.0).r;
+    let f_bl = textureSampleLevel(field_tex, field_sampler, in.uv + vec2<f32>(-s.x,  s.y), 0.0).r;
+    let f_b  = textureSampleLevel(field_tex, field_sampler, in.uv + vec2<f32>( 0.0,  s.y), 0.0).r;
+    let f_br = textureSampleLevel(field_tex, field_sampler, in.uv + vec2<f32>( s.x,  s.y), 0.0).r;
+
+    let gx = (f_tl + 2.0 * f_l + f_bl) - (f_tr + 2.0 * f_r + f_br);
+    let gy = (f_tl + 2.0 * f_t + f_tr) - (f_bl + 2.0 * f_b + f_br);
+    let grad = vec2<f32>(gx, gy) * 0.72;
+    let n = normalize(vec3<f32>(grad.x, grad.y, 1.0));
+
+    let dome = clamp((f_c - thresh) / 0.82, 0.0, 1.0);
+    let edge_aa = smoothstep(thresh, thresh + 0.065, f_c);
+    let edge_zone = 1.0 - smoothstep(0.14, 0.72, dome);
+
+    // Physical water refraction (IOR 1.333).
+    let view_in = vec3<f32>(0.0, 0.0, -1.0);
     let view_dir = vec3<f32>(0.0, 0.0, 1.0);
-    let half_vec = normalize(light_dir + view_dir);
+    let refract_vec = refract(view_in, n, 1.0 / 1.333);
 
-    let edge_zone = 1.0 - smoothstep(0.15, 0.72, dome);
-    let spec = pow(max(dot(n, half_vec), 0.0), 120.0);
-    let fresnel = pow(1.0 - max(n.z, 0.0), 2.2) * edge_zone;
-    // n.y > 0 is the lower half of the droplet (uv.y grows downward).
-    let crescent = smoothstep(0.05, 0.52, n.y) * edge_zone;
-    // Dark outer rim keeps the droplet readable on white windows.
-    let dark_rim = 1.0 - smoothstep(0.0, 0.32, dome);
-    let edge_aa = smoothstep(thresh, thresh + 0.07, f_c);
+    // Fresnel (Schlick for water F0 = 0.02) + grazing TIR silhouette rim.
+    let ndotv = clamp(n.z, 0.0, 1.0);
+    let fresnel = (0.02 + 0.98 * pow(1.0 - ndotv, 3.6)) * (0.35 + 0.65 * edge_zone);
+    let dark_rim = (1.0 - smoothstep(0.0, 0.28, dome)) * (1.0 - smoothstep(0.55, 0.95, ndotv));
 
-    let rim_tint = vec3<f32>(0.03, 0.06, 0.10);
-    let glass_tint = vec3<f32>(0.80, 0.90, 1.0);
-    let highlight = vec3<f32>(1.0, 1.0, 1.0);
+    // Dual specular highlights: crisp primary top-left + softer secondary internal bounce.
+    let half_primary = normalize(light_dir + view_dir);
+    let spec_primary = pow(max(dot(n, half_primary), 0.0), 136.0);
 
-    let light_w = clamp(crescent * 0.90 + fresnel * 0.70 + spec * 1.60, 0.0, 1.0);
-    var rgb = mix(rim_tint, glass_tint, light_w);
-    rgb = mix(rgb, highlight, clamp(spec * 1.30 + crescent * 0.35, 0.0, 1.0));
+    let light_secondary = normalize(vec3<f32>(0.36, 0.62, 0.70));
+    let half_secondary = normalize(light_secondary + view_dir);
+    let spec_secondary = pow(max(dot(n, half_secondary), 0.0), 38.0) * 0.42;
 
-    let body = 0.10 + dark_rim * 0.22 + fresnel * 0.12;
-    let glint = crescent * 0.34 + spec * 0.80;
-    let alpha = clamp(body + glint, 0.0, 0.95) * coverage * edge_aa * u.opacity;
+    // Inverted-lens crescent concentrated along the lower slope (n.y > 0 as uv.y grows downward).
+    let crescent = smoothstep(0.06, 0.54, n.y) * (0.45 + 0.55 * edge_zone);
+    let upper_shade = smoothstep(-0.04, -0.58, n.y) * (0.40 + 0.60 * edge_zone);
 
-    return format_glass(rgb, alpha);
+    // Subtle prismatic edge fringe scaled by dispersion.
+    let disp_param = clamp(u.dispersion, 0.0, 1.0);
+    let prism_side = clamp(n.x * 1.45, -1.0, 1.0);
+    let prism_warm = max(prism_side, 0.0) * vec3<f32>(1.0, 0.42, 0.14);
+    let prism_cool = max(-prism_side, 0.0) * vec3<f32>(0.14, 0.62, 1.0);
+    let prism_tint = (prism_warm + prism_cool) * disp_param * (fresnel * 0.65 + crescent * 0.30);
+
+    // Directional garland reflection inside droplet.
+    let g_light_dir = normalize(vec3<f32>(garland.dir.x, garland.dir.y, 0.55));
+    let g_half = normalize(g_light_dir + view_dir);
+    let g_spec = pow(max(dot(n, g_half), 0.0), 42.0) * garland.intensity;
+    let g_glow = (fresnel * 0.45 + crescent * 0.35 + g_spec * 0.85) * garland.color * garland.intensity;
+
+    // Determine whether we can sample the real backdrop texture at this pixel.
+    var is_on_window = false;
+    if (u.has_backdrop != 0u && u.backdrop_is_live == 0u) {
+        let cell_idx = mask_cell_index(frag_px, arrayLength(&mask_grid));
+        if (cell_idx >= 0) {
+            is_on_window = is_real_window_owner(mask_grid[u32(cell_idx)].owner_id);
+        }
+    }
+    let can_use_backdrop = (u.has_backdrop != 0u) && ((u.backdrop_is_live != 0u) || !is_on_window);
+
+    let spec_col = vec3<f32>(1.0, 1.0, 1.0) * mix(vec3<f32>(1.0), tod, 0.35);
+
+    if (can_use_backdrop) {
+        // Real Liquid Glass refraction with RGB chromatic dispersion.
+        let aspect = u.screen_size.x / max(u.screen_size.y, 1.0);
+        let disp_vec = vec2<f32>(refract_vec.x / max(aspect, 0.5), refract_vec.y)
+            * clamp(u.refraction_strength, 0.0, 1.5)
+            * (0.024 + 0.016 * dome);
+        let chrom = disp_param * 0.12;
+
+        let uv_r = clamp(in.uv + disp_vec * (1.0 + chrom), vec2<f32>(0.001), vec2<f32>(0.999));
+        let uv_g = clamp(in.uv + disp_vec, vec2<f32>(0.001), vec2<f32>(0.999));
+        let uv_b = clamp(in.uv + disp_vec * (1.0 - chrom), vec2<f32>(0.001), vec2<f32>(0.999));
+
+        let refr_r = textureSampleLevel(backdrop_sharp_tex, field_sampler, uv_r, 0.0).r;
+        let refr_g = textureSampleLevel(backdrop_sharp_tex, field_sampler, uv_g, 0.0).g;
+        let refr_b = textureSampleLevel(backdrop_sharp_tex, field_sampler, uv_b, 0.0).b;
+        var col = vec3<f32>(refr_r, refr_g, refr_b);
+
+        // Internal lens contrast: subtle upper darkening + focused lower caustic brightening.
+        col *= 1.0 - upper_shade * 0.16;
+        col += vec3<f32>(0.90, 0.96, 1.0) * tod * crescent * (0.14 + 0.18 * caustic_gain);
+
+        // Dark TIR rim for silhouette definition on bright backgrounds.
+        col = mix(col, vec3<f32>(0.04, 0.07, 0.12), dark_rim * 0.52);
+
+        // Fresnel grazing reflection, prismatic fringe, garland bounce, and dual speculars.
+        let sky_refl = mix(vec3<f32>(0.78, 0.90, 1.0), clamp(u.wallpaper_tint + vec3<f32>(0.25), vec3<f32>(0.0), vec3<f32>(1.0)), 0.30) * tod;
+        col = mix(col, sky_refl, fresnel * 0.42);
+        col += prism_tint * 0.45 + g_glow * 0.65;
+        col += spec_col * (spec_primary * 1.15 + spec_secondary * 0.55);
+        col = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
+
+        let alpha = clamp(0.86 + dark_rim * 0.12 + spec_primary * 0.14, 0.0, 0.98)
+            * eff_alpha * edge_aa * u.opacity;
+        return format_output_raw(col, alpha);
+    }
+
+    // Tier 1 Procedural Liquid Glass (synthetic hemispherical IBL from wallpaper_tint + ToD + garland).
+    let wp = clamp(u.wallpaper_tint, vec3<f32>(0.06), vec3<f32>(0.96));
+    let sky_ibl = clamp(mix(vec3<f32>(0.84, 0.93, 1.0), wp * 0.65 + vec3<f32>(0.42), 0.32) * tod, vec3<f32>(0.0), vec3<f32>(1.0));
+    let ground_ibl = clamp(mix(vec3<f32>(0.06, 0.10, 0.17), wp * 0.38, 0.45) * tod, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    // Inverted lens mapping: refract_vec.y < 0 at bottom (samples sky), > 0 at top (samples ground).
+    let ibl_t = clamp(0.5 - refract_vec.y * (1.35 + 0.45 * clamp(u.refraction_strength, 0.0, 1.5)), 0.0, 1.0);
+    var rgb = mix(ground_ibl, sky_ibl, smoothstep(0.15, 0.88, ibl_t));
+
+    // Dark TIR contour rim (crisp on white windows without muddying dark terminals).
+    let rim_tint = vec3<f32>(0.03, 0.06, 0.11);
+    rgb = mix(rgb, rim_tint, clamp(dark_rim * 0.72 + upper_shade * 0.24, 0.0, 0.82));
+
+    // Focused lower caustic crescent, Fresnel sheen, prismatic edge fringe, garland & dual specular.
+    let caustic_col = clamp(vec3<f32>(0.90, 0.96, 1.0) * tod, vec3<f32>(0.0), vec3<f32>(1.0));
+    let light_w = clamp(crescent * (0.68 + 0.34 * caustic_gain) + fresnel * 0.58 + spec_secondary * 0.75, 0.0, 1.0);
+    rgb = mix(rgb, caustic_col, light_w * 0.78);
+    rgb += prism_tint * 0.55 + g_glow * 0.72;
+    rgb = mix(rgb, spec_col, clamp(spec_primary * 1.25 + spec_secondary * 0.38, 0.0, 1.0));
+    rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    let body = 0.08 + dark_rim * 0.26 + upper_shade * 0.08 + fresnel * 0.16;
+    let glint = crescent * (0.30 + 0.14 * caustic_gain)
+        + spec_primary * 0.86
+        + spec_secondary * 0.30
+        + garland.intensity * 0.10;
+    let alpha = clamp(body + glint, 0.0, 0.96) * eff_alpha * edge_aa * u.opacity;
+
+    return format_output_raw(rgb, alpha);
 }

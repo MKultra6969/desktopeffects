@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::presets::PresetKind;
@@ -165,6 +166,69 @@ pub enum ClickEffectStyle {
     Mixed,
 }
 
+/// Surface layer where rain droplets accumulate and slide.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RainDropSurface {
+    #[default]
+    Windows,
+    Screen,
+    Both,
+}
+
+/// Screen/window region where interactive glass condensation builds up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CondensationZone {
+    #[default]
+    Edges,
+    Windows,
+    WallpaperOnly,
+    Fullscreen,
+}
+
+/// Visual crystal rendering style for desktop wallpaper ice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DesktopIceStyle {
+    #[default]
+    Crystalline,
+    Frosted,
+    Cracked,
+}
+
+/// Optical backdrop tier for Liquid Glass refraction and frosted blur.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LiquidGlassMode {
+    #[default]
+    Procedural,
+    Wallpaper,
+    LiveScreen,
+}
+
+/// Live runtime status of the Liquid Glass optical backdrop pipeline.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BackdropStatus {
+    #[default]
+    ProceduralOnly,
+    WallpaperActive,
+    LiveCaptureActive,
+    FallbackToWallpaper(String),
+    FallbackToProcedural(String),
+}
+
+/// Decoded RGBA8 wallpaper or live-screen backdrop image shared with GPU renderers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackdropImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba8: Arc<[u8]>,
+    pub revision: u64,
+    pub is_live: bool,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SoundEventKind {
@@ -288,4 +352,5 @@ pub struct RuntimeStatus {
     pub latest_version: Option<String>,
     pub update_url: Option<String>,
     pub update_available: bool,
+    pub backdrop_status: BackdropStatus,
 }

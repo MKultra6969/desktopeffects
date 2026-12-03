@@ -1,16 +1,19 @@
 //! Atmosphere tab.
 
+use de_core::types::DesktopIceStyle;
 use iced::Element;
 use iced::widget::{column, row};
 
 use crate::format::percent;
 use crate::state::{Message, SettingsApp, SwitchId};
 use crate::theme::Kind;
-use crate::widgets::{btn, group, slider_row};
+use crate::widgets::{btn, control_row, group, label_block, segmented, slider_row, stacked};
 
 impl SettingsApp {
     pub(crate) fn view_atmosphere(&self) -> Element<'_, Message> {
         let a = &self.config.atmosphere;
+        let any_icicles = a.icicles_enabled || a.window_icicles_enabled;
+        let ice_on = a.desktop_ice_enabled;
 
         column![
             group(
@@ -42,12 +45,12 @@ impl SettingsApp {
                         SwitchId::IcicleDrops,
                         self.t("Melting drops", "Тающие капли"),
                         self.t(
-                            "Drips with water splashes.",
-                            "Капают водой с брызгами.",
+                            "Water drips with splashes from both top and window icicles.",
+                            "Водяные капли с брызгами с верхних и оконных сосулек.",
                         ),
                         a.icicle_drops_enabled,
                         Message::IcicleDropsToggled,
-                        a.icicles_enabled,
+                        any_icicles,
                     ),
                     row![
                         btn(
@@ -71,7 +74,7 @@ impl SettingsApp {
                         a.icicle_max_length_px,
                         1.0,
                         Message::IcicleLengthChanged,
-                        a.icicles_enabled || a.window_icicles_enabled,
+                        any_icicles,
                     ),
                 ],
             ),
@@ -84,17 +87,6 @@ impl SettingsApp {
                         "",
                         a.frost_enabled,
                         Message::FrostToggled,
-                        true,
-                    ),
-                    self.toggle_row(
-                        SwitchId::DesktopIce,
-                        self.t("Ice-covered desktop", "Лёд на рабочем столе"),
-                        self.t(
-                            "Frost covers the wallpaper. Scratch it with the cursor; hold the left button for deeper marks.",
-                            "Наледь на обоях. Шкрябайте курсором; с зажатой ЛКМ — глубже.",
-                        ),
-                        a.desktop_ice_enabled,
-                        Message::DesktopIceToggled,
                         true,
                     ),
                     self.toggle_row(
@@ -128,6 +120,87 @@ impl SettingsApp {
                         0.02,
                         Message::FrostDensityChanged,
                         a.frost_enabled,
+                    ),
+                    self.toggle_row(
+                        SwitchId::DesktopIce,
+                        self.t("Desktop ice", "Лёд на рабочем столе"),
+                        self.t(
+                            "Frost covers the wallpaper. Scratch it with the cursor; hold the left button for deeper marks.",
+                            "Наледь на обоях. Шкрябайте курсором; с зажатой ЛКМ — глубже.",
+                        ),
+                        a.desktop_ice_enabled,
+                        Message::DesktopIceToggled,
+                        true,
+                    ),
+                    stacked(
+                        label_block(self.t("Ice style", "Стиль льда"), "", ice_on),
+                        segmented(
+                            vec![
+                                (
+                                    self.t("Crystalline", "Кристаллы"),
+                                    a.desktop_ice_style == DesktopIceStyle::Crystalline,
+                                    Message::DesktopIceStyleChanged(DesktopIceStyle::Crystalline),
+                                ),
+                                (
+                                    self.t("Frosted", "Матовый"),
+                                    a.desktop_ice_style == DesktopIceStyle::Frosted,
+                                    Message::DesktopIceStyleChanged(DesktopIceStyle::Frosted),
+                                ),
+                                (
+                                    self.t("Cracked", "Трещины"),
+                                    a.desktop_ice_style == DesktopIceStyle::Cracked,
+                                    Message::DesktopIceStyleChanged(DesktopIceStyle::Cracked),
+                                ),
+                            ],
+                            ice_on,
+                        ),
+                    ),
+                    slider_row(
+                        self.t("Ice density", "Плотность льда"),
+                        "",
+                        percent(a.desktop_ice_intensity),
+                        0.0..=1.0,
+                        a.desktop_ice_intensity,
+                        0.02,
+                        Message::DesktopIceIntensityChanged,
+                        ice_on,
+                    ),
+                    slider_row(
+                        self.t("Refreeze speed", "Скорость замерзания"),
+                        self.t(
+                            "How quickly scratched ice freezes back over.",
+                            "Как быстро процарапанный лёд замерзает обратно.",
+                        ),
+                        percent(a.desktop_ice_refreeze_rate),
+                        0.0..=0.5,
+                        a.desktop_ice_refreeze_rate,
+                        0.01,
+                        Message::DesktopIceRefreezeChanged,
+                        ice_on,
+                    ),
+                    self.toggle_row(
+                        SwitchId::DesktopIceOnlyWinter,
+                        self.t("Winter mode only", "Только в зимнем режиме"),
+                        self.t(
+                            "Hide desktop ice when only rain is active.",
+                            "Скрывать лёд на обоях в режиме чистого дождя.",
+                        ),
+                        a.desktop_ice_only_winter,
+                        Message::DesktopIceOnlyWinterToggled,
+                        ice_on,
+                    ),
+                    control_row(
+                        self.t("Scratched ice", "Царапины на льду"),
+                        self.t(
+                            "Clear scratches and regrow the ice layer.",
+                            "Убрать царапины и заново заморозить слой льда.",
+                        ),
+                        btn(
+                            self.t("Reset ice", "Обновить лёд"),
+                            Kind::Secondary,
+                            ice_on.then_some(Message::ResetDesktopIce),
+                        ),
+                        ice_on,
                     ),
                 ],
             ),

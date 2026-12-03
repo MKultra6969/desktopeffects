@@ -4,7 +4,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use de_core::config::Config;
 use de_core::ipc::IpcResponse;
 use de_core::presets::PresetKind;
-use de_core::types::{ClickEffectStyle, Language, RuntimeStatus, SceneMode};
+use de_core::types::{
+    BackdropStatus, ClickEffectStyle, CondensationZone, DesktopIceStyle, Language,
+    LiquidGlassMode, RainDropSurface, RuntimeStatus, SceneMode,
+};
 use iced::time::Instant;
 use iced::{Animation, window};
 
@@ -398,10 +401,296 @@ fn every_tab_renders_in_both_languages() {
 fn sanitize_replaces_non_finite_values_with_defaults() {
     let mut a = Config::default();
     a.snow.intensity = f32::NAN;
+    a.rain.gustiness = f32::NAN;
+    a.condensation.density = f32::NAN;
+    a.condensation.buildup_rate = f32::INFINITY;
+    a.condensation.refog_rate = f32::NEG_INFINITY;
+    a.condensation.wipe_radius_px = f32::NAN;
+    a.liquid_glass.refraction_strength = f32::INFINITY;
+    a.liquid_glass.blur_strength = f32::NAN;
+    a.liquid_glass.dispersion = f32::NEG_INFINITY;
+    a.liquid_glass.caustic_intensity = f32::NAN;
+    a.atmosphere.desktop_ice_intensity = f32::NAN;
+    a.atmosphere.desktop_ice_refreeze_rate = f32::INFINITY;
+
     let mut b = Config::default();
     b.snow.intensity = f32::INFINITY;
+    b.rain.gustiness = f32::INFINITY;
+    b.condensation.density = f32::NEG_INFINITY;
+    b.condensation.buildup_rate = f32::NAN;
+    b.condensation.refog_rate = f32::INFINITY;
+    b.condensation.wipe_radius_px = f32::INFINITY;
+    b.liquid_glass.refraction_strength = f32::NAN;
+    b.liquid_glass.blur_strength = f32::INFINITY;
+    b.liquid_glass.dispersion = f32::NAN;
+    b.liquid_glass.caustic_intensity = f32::INFINITY;
+    b.atmosphere.desktop_ice_intensity = f32::INFINITY;
+    b.atmosphere.desktop_ice_refreeze_rate = f32::NAN;
+
     sanitize(&mut a);
     sanitize(&mut b);
-    assert_eq!(a.snow.intensity, Config::default().snow.intensity);
+    let def = Config::default();
+    assert_eq!(a.snow.intensity, def.snow.intensity);
+    assert_eq!(a.rain.gustiness, def.rain.gustiness);
+    assert_eq!(a.condensation.density, def.condensation.density);
+    assert_eq!(a.condensation.buildup_rate, def.condensation.buildup_rate);
+    assert_eq!(a.condensation.refog_rate, def.condensation.refog_rate);
+    assert_eq!(a.condensation.wipe_radius_px, def.condensation.wipe_radius_px);
+    assert_eq!(
+        a.liquid_glass.refraction_strength,
+        def.liquid_glass.refraction_strength
+    );
+    assert_eq!(a.liquid_glass.blur_strength, def.liquid_glass.blur_strength);
+    assert_eq!(a.liquid_glass.dispersion, def.liquid_glass.dispersion);
+    assert_eq!(
+        a.liquid_glass.caustic_intensity,
+        def.liquid_glass.caustic_intensity
+    );
+    assert_eq!(
+        a.atmosphere.desktop_ice_intensity,
+        def.atmosphere.desktop_ice_intensity
+    );
+    assert_eq!(
+        a.atmosphere.desktop_ice_refreeze_rate,
+        def.atmosphere.desktop_ice_refreeze_rate
+    );
     assert_eq!(a, b);
+}
+
+#[test]
+fn rain_condensation_and_liquid_glass_controls_update_and_clamp() {
+    let mut app = offline_app();
+    app.tab = Tab::Rain;
+
+    let _ = app.update(Message::RainGustinessChanged(1.25));
+    assert!((app.config.rain.gustiness - 1.25).abs() < 1e-4);
+    let _ = app.update(Message::RainGustinessChanged(9.0));
+    assert!((app.config.rain.gustiness - 1.5).abs() < 1e-4);
+
+    let _ = app.update(Message::RainDropSurfaceChanged(RainDropSurface::Both));
+    assert_eq!(app.config.rain.drop_surface, RainDropSurface::Both);
+    let _ = app.update(Message::RainDropSurfaceChanged(RainDropSurface::Screen));
+    assert_eq!(app.config.rain.drop_surface, RainDropSurface::Screen);
+
+    let _ = app.update(Message::Switch {
+        id: SwitchId::Condensation,
+        on: true,
+        then: Box::new(Message::CondensationToggled(true)),
+    });
+    assert!(app.config.condensation.enabled);
+    assert!(app.switches[&SwitchId::Condensation].is_animating(app.now));
+
+    let _ = app.update(Message::CondensationZoneChanged(
+        CondensationZone::WallpaperOnly,
+    ));
+    assert_eq!(app.config.condensation.zone, CondensationZone::WallpaperOnly);
+
+    let _ = app.update(Message::CondensationDensityChanged(0.85));
+    assert!((app.config.condensation.density - 0.85).abs() < 1e-4);
+
+    let _ = app.update(Message::CondensationBuildupChanged(1.4));
+    assert!((app.config.condensation.buildup_rate - 1.4).abs() < 1e-4);
+    let _ = app.update(Message::CondensationBuildupChanged(0.0));
+    assert!((app.config.condensation.buildup_rate - 0.05).abs() < 1e-4);
+
+    let _ = app.update(Message::CondensationRefogChanged(0.42));
+    assert!((app.config.condensation.refog_rate - 0.42).abs() < 1e-4);
+
+    let _ = app.update(Message::CondensationWipeRadiusChanged(56.0));
+    assert!((app.config.condensation.wipe_radius_px - 56.0).abs() < 1e-4);
+    let _ = app.update(Message::CondensationWipeRadiusChanged(200.0));
+    assert!((app.config.condensation.wipe_radius_px - 90.0).abs() < 1e-4);
+
+    let _ = app.update(Message::Switch {
+        id: SwitchId::CondensationDrips,
+        on: false,
+        then: Box::new(Message::CondensationDripsToggled(false)),
+    });
+    assert!(!app.config.condensation.drips_enabled);
+
+    let _ = app.update(Message::LiquidGlassModeChanged(LiquidGlassMode::LiveScreen));
+    assert_eq!(
+        app.config.liquid_glass.backdrop_mode,
+        LiquidGlassMode::LiveScreen
+    );
+
+    let _ = app.update(Message::LiquidGlassRefractionChanged(1.2));
+    assert!((app.config.liquid_glass.refraction_strength - 1.2).abs() < 1e-4);
+    let _ = app.update(Message::LiquidGlassRefractionChanged(5.0));
+    assert!((app.config.liquid_glass.refraction_strength - 1.5).abs() < 1e-4);
+
+    let _ = app.update(Message::LiquidGlassBlurChanged(0.8));
+    assert!((app.config.liquid_glass.blur_strength - 0.8).abs() < 1e-4);
+
+    let _ = app.update(Message::LiquidGlassDispersionChanged(0.55));
+    assert!((app.config.liquid_glass.dispersion - 0.55).abs() < 1e-4);
+
+    let _ = app.update(Message::LiquidGlassCausticsChanged(0.9));
+    assert!((app.config.liquid_glass.caustic_intensity - 0.9).abs() < 1e-4);
+
+    let _ = app.update(Message::LiquidGlassCaptureFpsChanged(30));
+    assert_eq!(app.config.liquid_glass.live_capture_fps, 30);
+    let _ = app.update(Message::LiquidGlassCaptureFpsChanged(120));
+    assert_eq!(app.config.liquid_glass.live_capture_fps, 60);
+
+    // IPC action does not panic and routes cleanly through EffectAction reply.
+    let _ = app.update(Message::ClearCondensation);
+    let _ = app.update(Message::IpcReply(IpcOp::EffectAction, Ok(IpcResponse::Ok)));
+    assert!(app.daemon_connected);
+
+    assert!(app.dirty_unsaved);
+    assert!(app.derived.preset_modified);
+    assert!(app.derived.section_dirty[2]);
+}
+
+#[test]
+fn rain_reset_section_restores_rain_condensation_and_liquid_glass() {
+    let mut app = offline_app();
+    app.tab = Tab::Rain;
+
+    let _ = app.update(Message::RainGustinessChanged(1.1));
+    let _ = app.update(Message::RainDropSurfaceChanged(RainDropSurface::Both));
+    let _ = app.update(Message::CondensationToggled(true));
+    let _ = app.update(Message::CondensationZoneChanged(CondensationZone::Fullscreen));
+    let _ = app.update(Message::LiquidGlassModeChanged(LiquidGlassMode::Procedural));
+    let _ = app.update(Message::LiquidGlassCausticsChanged(0.15));
+    let _ = app.update(Message::DesktopIceStyleChanged(DesktopIceStyle::Cracked));
+
+    assert!(app.derived.section_dirty[2]);
+    assert!(app.derived.section_dirty[3]);
+    assert!(app.derived.preset_modified);
+
+    let _ = app.update(Message::ResetSection);
+    let def = Config::default();
+    assert_eq!(app.config.rain, def.rain);
+    assert_eq!(app.config.condensation, def.condensation);
+    assert_eq!(app.config.liquid_glass, def.liquid_glass);
+    assert!(!app.derived.section_dirty[2]);
+    // Atmosphere tab edit remains intact.
+    assert_eq!(
+        app.config.atmosphere.desktop_ice_style,
+        DesktopIceStyle::Cracked
+    );
+    assert!(app.derived.section_dirty[3]);
+}
+
+#[test]
+fn desktop_ice_controls_update_and_reset_with_atmosphere_section() {
+    let mut app = offline_app();
+    app.tab = Tab::Atmosphere;
+
+    let _ = app.update(Message::DesktopIceStyleChanged(DesktopIceStyle::Frosted));
+    assert_eq!(
+        app.config.atmosphere.desktop_ice_style,
+        DesktopIceStyle::Frosted
+    );
+
+    let _ = app.update(Message::DesktopIceIntensityChanged(0.92));
+    assert!((app.config.atmosphere.desktop_ice_intensity - 0.92).abs() < 1e-4);
+
+    let _ = app.update(Message::DesktopIceRefreezeChanged(0.25));
+    assert!((app.config.atmosphere.desktop_ice_refreeze_rate - 0.25).abs() < 1e-4);
+    let _ = app.update(Message::DesktopIceRefreezeChanged(3.0));
+    assert!((app.config.atmosphere.desktop_ice_refreeze_rate - 0.5).abs() < 1e-4);
+
+    let _ = app.update(Message::Switch {
+        id: SwitchId::DesktopIceOnlyWinter,
+        on: false,
+        then: Box::new(Message::DesktopIceOnlyWinterToggled(false)),
+    });
+    assert!(!app.config.atmosphere.desktop_ice_only_winter);
+    assert!(app.switches[&SwitchId::DesktopIceOnlyWinter].is_animating(app.now));
+
+    let _ = app.update(Message::ResetDesktopIce);
+    let _ = app.update(Message::IpcReply(IpcOp::EffectAction, Ok(IpcResponse::Ok)));
+    assert!(app.daemon_connected);
+
+    assert!(app.derived.section_dirty[3]);
+    assert!(app.derived.preset_modified);
+
+    let _ = app.update(Message::ResetSection);
+    let def = Config::default();
+    assert_eq!(app.config.atmosphere, def.atmosphere);
+    assert!(!app.derived.section_dirty[3]);
+    assert!(!app.derived.preset_modified);
+}
+
+#[test]
+fn liquid_glass_status_strings_and_views_cover_all_states_in_en_and_ru() {
+    let mut app = offline_app();
+    let states = [
+        BackdropStatus::ProceduralOnly,
+        BackdropStatus::WallpaperActive,
+        BackdropStatus::LiveCaptureActive,
+        BackdropStatus::FallbackToWallpaper("excluded capture required".into()),
+        BackdropStatus::FallbackToWallpaper("Wayland portal unavailable".into()),
+        BackdropStatus::FallbackToProcedural(String::new()),
+    ];
+
+    for language in [Language::Eng, Language::Rus] {
+        let _ = app.update(Message::LanguageSelected(language));
+        for connected in [false, true] {
+            app.daemon_connected = connected;
+            for mode in [
+                LiquidGlassMode::Procedural,
+                LiquidGlassMode::Wallpaper,
+                LiquidGlassMode::LiveScreen,
+            ] {
+                let _ = app.update(Message::LiquidGlassModeChanged(mode));
+                for status in &states {
+                    app.status.backdrop_status = status.clone();
+                    assert!(!app.liquid_glass_status_short().is_empty());
+                    assert!(!app.liquid_glass_status_hint().is_empty());
+
+                    app.tab = Tab::General;
+                    let _ = app.view();
+
+                    app.tab = Tab::Rain;
+                    let _ = app.view();
+
+                    app.tab = Tab::Atmosphere;
+                    let _ = app.view();
+                }
+            }
+        }
+    }
+
+    // Verify specific fallback hints mention screenshots when excluded capture is required.
+    app.daemon_connected = true;
+    app.status.backdrop_status =
+        BackdropStatus::FallbackToWallpaper("excluded capture required".into());
+    let _ = app.update(Message::LanguageSelected(Language::Eng));
+    assert!(app.liquid_glass_status_short().contains("fallback"));
+    assert!(app.liquid_glass_status_hint().contains("Show in screenshots"));
+
+    let _ = app.update(Message::LanguageSelected(Language::Rus));
+    assert!(app.liquid_glass_status_short().contains("откат"));
+    assert!(
+        app.liquid_glass_status_hint()
+            .contains("Показывать на скриншотах")
+    );
+}
+
+#[test]
+fn rain_and_atmosphere_tabs_render_with_dependent_controls_enabled_and_disabled() {
+    let mut app = offline_app();
+    for language in [Language::Eng, Language::Rus] {
+        let _ = app.update(Message::LanguageSelected(language));
+        for enabled in [false, true] {
+            let _ = app.update(Message::SceneSelected(if enabled {
+                SceneMode::Rain
+            } else {
+                SceneMode::Snow
+            }));
+            let _ = app.update(Message::CondensationToggled(enabled));
+            let _ = app.update(Message::DesktopIceToggled(enabled));
+            let _ = app.update(Message::IciclesToggled(false));
+            let _ = app.update(Message::WindowIciclesToggled(enabled));
+
+            app.tab = Tab::Rain;
+            let _ = app.view();
+            app.tab = Tab::Atmosphere;
+            let _ = app.view();
+        }
+    }
 }

@@ -125,6 +125,7 @@ impl SettingsApp {
             if let Some(g) = gnome {
                 rows.push(value_row(self.t("GNOME extension", "Расширение GNOME"), g));
             }
+            rows.push(value_row("Liquid Glass", self.liquid_glass_status_short()));
             rows.push(value_row(
                 self.t("Power", "Питание"),
                 if self.status.on_battery {

@@ -46,6 +46,8 @@ pub enum IpcRequest {
     BlowAway,
     DropAllIcicles,
     RegrowAllIcicles,
+    ClearCondensation,
+    ResetDesktopIce,
     /// Trigger a burst at global desktop coordinates in logical pixels.
     TriggerClickEffect {
         x: f32,

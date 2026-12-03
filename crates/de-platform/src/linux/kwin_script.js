@@ -17,6 +17,7 @@
     let dirty = false;
     let unanswered = 0;
     let showInScreenshots = false;
+    let excludeFromCaptureSupported = false;
 
     function getAllWindows() {
         if (typeof workspace.stackingOrder !== "undefined" && workspace.stackingOrder) {
@@ -46,6 +47,7 @@
         try {
             if (typeof w.excludeFromCapture !== "undefined") {
                 w.excludeFromCapture = !showInScreenshots;
+                excludeFromCaptureSupported = true;
             }
         } catch (_e) {
             // Older KWin versions may not expose excludeFromCapture.
@@ -132,7 +134,8 @@
         const payload = JSON.stringify({
             windows: windows,
             cursor_x: Number(cpos.x || 0),
-            cursor_y: Number(cpos.y || 0)
+            cursor_y: Number(cpos.y || 0),
+            exclude_from_capture_supported: excludeFromCaptureSupported
         });
 
         unanswered = Math.min(unanswered + 1, MAX_UNANSWERED + 1);

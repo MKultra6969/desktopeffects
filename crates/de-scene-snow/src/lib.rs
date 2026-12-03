@@ -2,11 +2,13 @@
 //! and Rain (`RainSim` streaks + ballistic splashes + offscreen wet-glass droplets).
 
 pub mod click_effects;
+pub mod condensation;
 pub mod corner_frost;
 pub mod desktop_ice;
 pub mod garland;
 pub mod icicles;
 pub mod ledge;
+pub mod liquid_glass;
 pub mod rain;
 pub mod snowball;
 
@@ -19,7 +21,9 @@ use bytemuck::{Pod, Zeroable};
 use de_core::math::wind_vector;
 use de_core::policy::is_own_overlay_class;
 use de_core::presets::DriftSmoothing;
-use de_core::types::{MonitorInfo, WindowRect};
+use de_core::types::{
+    LiquidGlassMode, MonitorInfo, SoundEvent, SoundEventKind, WindowRect,
+};
 use de_render::{OverlaySceneRenderer, PaceHint, SceneRenderContext, SharedSceneState};
 use glam::Vec2;
 use wgpu::{
@@ -37,26 +41,32 @@ use wgpu::{
 };
 
 use click_effects::{ClickDriftSurface, ClickEffectsSim};
+use condensation::{
+    CONDENSATION_WGSL, CondensationCursor, CondensationSim, CondensationUniforms,
+    CondensationWipeTrail, zone_mode_u32,
+};
 use corner_frost::{CornerFrostCursor, CornerFrostParams, CornerFrostSim, GpuCornerFrostUniforms};
-use desktop_ice::{DesktopIceCursor, DesktopIceSim};
+use desktop_ice::{DesktopIceCursor, DesktopIceSim, DesktopIceUniforms, desktop_ice_style_id};
 use garland::{GarlandSim, GarlandUniforms, GpuBulbInstance, GpuWireVertex};
 use icicles::{
     GpuDebrisInstance, GpuDropInstance, GpuIcicleInstance, IciclePassUniforms, IcicleState,
     IciclesConfig, IciclesSim, LightSample,
 };
+use liquid_glass::{BackdropPyramid, GpuGlassUniforms};
+use rain::{ExternalGlassDrop, GpuRainUniforms};
 use snowball::{GpuSnowballImpulse, LEDGE_SUMMARY_WORDS, MAX_SNOWBALL_IMPULSES, SnowPresenceCache};
 
 pub use ledge::{
     FLOOR_OWNER_ID, GpuLedgeMeta, GpuWindowDelta, GpuWindowRect, LedgeTracker, MAX_LEDGE_COLS,
     MAX_LEDGE_SLOTS, window_owner_id,
 };
-pub use rain::{GpuGlassBlob, GpuRainStreak, RainSim};
+pub use liquid_glass::GpuGlassUniforms as GlassUniforms;
+pub use rain::{GpuGlassBlob, GpuRainStreak, GpuRainUniforms as RainUniforms, RainSim};
 pub use snowball::{GpuSnowballSprite, SnowballSim};
 
 const WINDOW_MASK_WGSL: &str = include_str!("../shaders/window_mask.wgsl");
 const LEDGE_SIM_WGSL: &str = include_str!("../shaders/ledge_sim.wgsl");
 const PARTICLES_WGSL: &str = include_str!("../shaders/particles.wgsl");
-const ICICLES_FROST_WGSL: &str = include_str!("../shaders/icicles_frost.wgsl");
 const COMPOSITE_WGSL: &str = include_str!("../shaders/composite.wgsl");
 const RAIN_STREAKS_WGSL: &str = include_str!("../shaders/rain_streaks.wgsl");
 const RAIN_GLASS_WGSL: &str = include_str!("../shaders/rain_glass.wgsl");
@@ -169,15 +179,6 @@ pub struct LedgeCell {
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
-pub struct IcicleCell {
-    pub length_px: f32,
-    pub owner_id: u32,
-    pub phase: f32,
-    pub _pad0: u32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
 pub struct Particle {
     pub pos: [f32; 2],
     pub vel: [f32; 2],
@@ -207,25 +208,6 @@ pub struct SpawnParticle {
 pub struct SpawnCtrl {
     pub write_head: u32,
     pub read_head: u32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-pub struct RainUniforms {
-    pub screen_size: [f32; 2],
-    pub premultiplied: u32,
-    pub _pad0: u32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Pod, Zeroable)]
-pub struct GlassUniforms {
-    pub screen_size: [f32; 2],
-    pub texel_size: [f32; 2],
-    pub premultiplied: u32,
-    pub opacity: f32,
-    pub _pad0: u32,
-    pub _pad1: u32,
 }
 
 #[repr(C)]
@@ -383,17 +365,19 @@ struct SnowGpuResources {
     grid_h: u32,
     cell_px: u32,
     particle_cap: u32,
+    rain_field_scale_div: u32,
+    rain_field_w: u32,
+    rain_field_h: u32,
+    backdrop_view_gen: u64,
     uniform_buf: Buffer,
     window_buf: Buffer,
     delta_buf: Buffer,
     ledge_meta_buf: Buffer,
     particle_buf: Buffer,
-    _mask_buf: Buffer,
+    mask_buf: Buffer,
     _ledge_a_buf: Buffer,
     _ledge_b_buf: Buffer,
     _ledge_deposit_buf: Buffer,
-    _icicle_a_buf: Buffer,
-    _icicle_b_buf: Buffer,
     _spawn_ctrl_buf: Buffer,
     _spawn_ring_buf: Buffer,
     rain_uniform_buf: Buffer,
@@ -415,11 +399,20 @@ struct SnowGpuResources {
     corner_frost_uniform_buf: Buffer,
     corner_frost_bg: BindGroup,
     _corner_frost_tex: Texture,
+    desktop_ice_uniform_buf: Buffer,
     desktop_ice_tex: Texture,
-    _desktop_ice_sampler: Sampler,
+    desktop_ice_view: TextureView,
+    desktop_ice_sampler: Sampler,
     desktop_ice_bg: BindGroup,
     desktop_ice_w: u32,
     desktop_ice_h: u32,
+    condensation_uniform_buf: Buffer,
+    condensation_tex: Texture,
+    condensation_view: TextureView,
+    condensation_sampler: Sampler,
+    condensation_bg: BindGroup,
+    condensation_w: u32,
+    condensation_h: u32,
     click_uniform_buf: Buffer,
     click_particle_buf: Buffer,
     click_bg: BindGroup,
@@ -430,14 +423,10 @@ struct SnowGpuResources {
     snowball_impulse_bg: BindGroup,
     _rain_field_tex: Texture,
     rain_field_view: TextureView,
-    _rain_field_sampler: Sampler,
+    rain_field_sampler: Sampler,
     mask_bg: BindGroup,
     ledge_sim_bg: [BindGroup; 2],
     particles_bg: [BindGroup; 2],
-    #[allow(dead_code)]
-    icicles_compute_bg: [BindGroup; 2],
-    #[allow(dead_code)]
-    icicles_render_bg: [BindGroup; 2],
     composite_bg: [BindGroup; 2],
     rain_streaks_bg: BindGroup,
     rain_field_bg: BindGroup,
@@ -445,13 +434,12 @@ struct SnowGpuResources {
 }
 
 /// Per-monitor GPU compute + render pipeline for Snow (`SnowLayer` 1D ledges, icicles, frost,
-/// sparkles, wallpaper tint) and Rain (`RainSim` streaks, splashes, wet-glass droplets).
+/// sparkles, wallpaper tint), Rain (`RainSim` streaks, splashes, wet-glass droplets),
+/// Condensation, Desktop Ice, and Liquid Glass optics.
 pub struct SnowMonitorScene {
     mask_bgl: BindGroupLayout,
     ledge_sim_bgl: BindGroupLayout,
     particles_bgl: BindGroupLayout,
-    icicles_compute_bgl: BindGroupLayout,
-    icicles_render_bgl: BindGroupLayout,
     composite_bgl: BindGroupLayout,
     rain_streaks_bgl: BindGroupLayout,
     rain_field_bgl: BindGroupLayout,
@@ -461,19 +449,14 @@ pub struct SnowMonitorScene {
     icicles_new_bgl: BindGroupLayout,
     corner_frost_bgl: BindGroupLayout,
     desktop_ice_bgl: BindGroupLayout,
+    condensation_bgl: BindGroupLayout,
     click_particles_bgl: BindGroupLayout,
     snowball_impulse_bgl: BindGroupLayout,
     mask_pipeline: ComputePipeline,
     ledge_sim_pipeline: ComputePipeline,
     particles_pipeline: ComputePipeline,
-    #[allow(dead_code)]
-    icicles_compute_pipeline: ComputePipeline,
     snowball_impulse_pipeline: ComputePipeline,
     snow_summary_pipeline: ComputePipeline,
-    #[allow(dead_code)]
-    icicles_render_pipeline: RenderPipeline,
-    #[allow(dead_code)]
-    frost_render_pipeline: RenderPipeline,
     garland_bulb_glow_pipeline: RenderPipeline,
     garland_wire_pipeline: RenderPipeline,
     garland_bulb_body_pipeline: RenderPipeline,
@@ -483,6 +466,7 @@ pub struct SnowMonitorScene {
     top_frost_pipeline: RenderPipeline,
     corner_frost_pipeline: RenderPipeline,
     desktop_ice_pipeline: RenderPipeline,
+    condensation_pipeline: RenderPipeline,
     click_particles_pipeline: RenderPipeline,
     atmosphere_pipeline: RenderPipeline,
     drifts_pipeline: RenderPipeline,
@@ -491,6 +475,7 @@ pub struct SnowMonitorScene {
     rain_field_pipeline: RenderPipeline,
     rain_glass_pipeline: RenderPipeline,
     snowball_pipeline: RenderPipeline,
+    backdrop_pyramid: Option<BackdropPyramid>,
     resources: Option<SnowGpuResources>,
     ledge_tracker: LedgeTracker,
     rain_sim: RainSim,
@@ -499,6 +484,7 @@ pub struct SnowMonitorScene {
     icicles_sim: IciclesSim,
     corner_frost_sim: CornerFrostSim,
     desktop_ice_sim: DesktopIceSim,
+    condensation_sim: CondensationSim,
     click_effects_sim: ClickEffectsSim,
     snowball_count: u32,
     garland_bulb_count: u32,
@@ -512,6 +498,9 @@ pub struct SnowMonitorScene {
     last_click_seq: u64,
     last_drop_icicles_seq: u64,
     last_regrow_icicles_seq: u64,
+    last_clear_condensation_seq: u64,
+    last_reset_desktop_ice_seq: u64,
+    last_ice_sound_time: f32,
     presence_readback: Arc<Mutex<Option<[u32; LEDGE_SUMMARY_WORDS]>>>,
     presence_pending: Arc<AtomicBool>,
     presence_copy_queued: bool,
@@ -549,10 +538,6 @@ impl SnowMonitorScene {
             label: Some("snow-particles-wgsl"),
             source: ShaderSource::Wgsl(PARTICLES_WGSL.into()),
         });
-        let icicles_mod = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("snow-icicles-frost-wgsl"),
-            source: ShaderSource::Wgsl(ICICLES_FROST_WGSL.into()),
-        });
         let composite_mod = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("snow-composite-wgsl"),
             source: ShaderSource::Wgsl(COMPOSITE_WGSL.into()),
@@ -584,6 +569,10 @@ impl SnowMonitorScene {
         let desktop_ice_mod = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("desktop-ice-wgsl"),
             source: ShaderSource::Wgsl(DESKTOP_ICE_WGSL.into()),
+        });
+        let condensation_mod = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("condensation-wgsl"),
+            source: ShaderSource::Wgsl(CONDENSATION_WGSL.into()),
         });
         let click_particles_mod = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("click-particles-wgsl"),
@@ -623,30 +612,6 @@ impl SnowMonitorScene {
                 storage_entry(7, ShaderStages::COMPUTE, false),
             ],
         });
-        let icicles_compute_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("snow-icicles-compute-bgl"),
-            entries: &[
-                uniform_entry(0, ShaderStages::COMPUTE, std::mem::size_of::<SimUniforms>()),
-                storage_entry(2, ShaderStages::COMPUTE, true),
-                storage_entry(3, ShaderStages::COMPUTE, true),
-                storage_entry(4, ShaderStages::COMPUTE, false),
-                storage_entry(5, ShaderStages::COMPUTE, false),
-                storage_entry(6, ShaderStages::COMPUTE, false),
-            ],
-        });
-        let icicles_render_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("snow-icicles-render-bgl"),
-            entries: &[
-                uniform_entry(
-                    0,
-                    ShaderStages::VERTEX_FRAGMENT,
-                    std::mem::size_of::<SimUniforms>(),
-                ),
-                storage_entry(1, ShaderStages::FRAGMENT, true),
-                storage_entry(2, ShaderStages::FRAGMENT, true),
-                storage_entry(3, ShaderStages::FRAGMENT, true),
-            ],
-        });
         let composite_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("snow-composite-bgl"),
             entries: &[
@@ -668,7 +633,7 @@ impl SnowMonitorScene {
                 uniform_entry(
                     0,
                     ShaderStages::VERTEX_FRAGMENT,
-                    std::mem::size_of::<RainUniforms>(),
+                    std::mem::size_of::<GpuRainUniforms>(),
                 ),
                 storage_entry(1, ShaderStages::VERTEX, true),
             ],
@@ -679,9 +644,10 @@ impl SnowMonitorScene {
                 uniform_entry(
                     0,
                     ShaderStages::VERTEX_FRAGMENT,
-                    std::mem::size_of::<GlassUniforms>(),
+                    std::mem::size_of::<GpuGlassUniforms>(),
                 ),
                 storage_entry(1, ShaderStages::VERTEX, true),
+                storage_entry(2, ShaderStages::FRAGMENT, true),
             ],
         });
         let rain_glass_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -690,24 +656,13 @@ impl SnowMonitorScene {
                 uniform_entry(
                     0,
                     ShaderStages::VERTEX_FRAGMENT,
-                    std::mem::size_of::<GlassUniforms>(),
+                    std::mem::size_of::<GpuGlassUniforms>(),
                 ),
-                BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Texture {
-                        sample_type: TextureSampleType::Float { filterable: true },
-                        view_dimension: TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                    count: None,
-                },
+                texture_2d_entry(1, ShaderStages::FRAGMENT),
+                sampler_entry(2, ShaderStages::FRAGMENT),
+                texture_2d_entry(3, ShaderStages::FRAGMENT),
+                storage_entry(4, ShaderStages::FRAGMENT, true),
+                storage_entry(5, ShaderStages::FRAGMENT, true),
             ],
         });
         let snowball_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -778,25 +733,30 @@ impl SnowMonitorScene {
                 uniform_entry(
                     0,
                     ShaderStages::VERTEX_FRAGMENT,
-                    std::mem::size_of::<SimUniforms>(),
+                    std::mem::size_of::<DesktopIceUniforms>(),
                 ),
                 storage_entry(1, ShaderStages::FRAGMENT, true),
-                BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Texture {
-                        sample_type: TextureSampleType::Float { filterable: true },
-                        view_dimension: TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                    count: None,
-                },
+                texture_2d_entry(2, ShaderStages::FRAGMENT),
+                sampler_entry(3, ShaderStages::FRAGMENT),
+                texture_2d_entry(4, ShaderStages::FRAGMENT),
+                texture_2d_entry(5, ShaderStages::FRAGMENT),
+                storage_entry(6, ShaderStages::FRAGMENT, true),
+            ],
+        });
+        let condensation_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("condensation-bgl"),
+            entries: &[
+                uniform_entry(
+                    0,
+                    ShaderStages::VERTEX_FRAGMENT,
+                    std::mem::size_of::<CondensationUniforms>(),
+                ),
+                texture_2d_entry(1, ShaderStages::FRAGMENT),
+                sampler_entry(2, ShaderStages::FRAGMENT),
+                texture_2d_entry(3, ShaderStages::FRAGMENT),
+                texture_2d_entry(4, ShaderStages::FRAGMENT),
+                storage_entry(5, ShaderStages::FRAGMENT, true),
+                storage_entry(6, ShaderStages::FRAGMENT, true),
             ],
         });
         let click_particles_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -839,13 +799,6 @@ impl SnowMonitorScene {
             &particles_mod,
             "main",
         );
-        let icicles_compute_pipeline = create_compute_pipeline(
-            device,
-            "snow-icicles-compute-pipeline",
-            &icicles_compute_bgl,
-            &icicles_mod,
-            "cs_icicles",
-        );
         let snowball_impulse_pipeline = create_compute_pipeline2(
             device,
             "snowball-impulse-pipeline",
@@ -863,26 +816,6 @@ impl SnowMonitorScene {
             "cs_write_snow_summary",
         );
 
-        let icicles_render_pipeline = create_render_pipeline(
-            device,
-            "snow-icicles-render-pipeline",
-            &icicles_render_bgl,
-            &icicles_mod,
-            "vs_fullscreen",
-            "fs_icicles",
-            surface_format,
-            BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-        );
-        let frost_render_pipeline = create_render_pipeline(
-            device,
-            "snow-frost-render-pipeline",
-            &icicles_render_bgl,
-            &icicles_mod,
-            "vs_fullscreen",
-            "fs_frost",
-            surface_format,
-            BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-        );
         let atmosphere_pipeline = create_render_pipeline(
             device,
             "snow-atmosphere-pipeline",
@@ -950,7 +883,7 @@ impl SnowMonitorScene {
             "rain-glass-pipeline",
             &rain_glass_bgl,
             &rain_glass_mod,
-            "vs_glass_fs",
+            "vs_fullscreen",
             "fs_glass",
             surface_format,
             BlendState::PREMULTIPLIED_ALPHA_BLENDING,
@@ -1055,6 +988,16 @@ impl SnowMonitorScene {
             surface_format,
             BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
+        let condensation_pipeline = create_render_pipeline(
+            device,
+            "condensation-pipeline",
+            &condensation_bgl,
+            &condensation_mod,
+            "vs_fullscreen",
+            "fs_condensation",
+            surface_format,
+            BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        );
         let click_particles_pipeline = create_render_pipeline(
             device,
             "click-particles-pipeline",
@@ -1070,8 +1013,6 @@ impl SnowMonitorScene {
             mask_bgl,
             ledge_sim_bgl,
             particles_bgl,
-            icicles_compute_bgl,
-            icicles_render_bgl,
             composite_bgl,
             rain_streaks_bgl,
             rain_field_bgl,
@@ -1081,16 +1022,14 @@ impl SnowMonitorScene {
             icicles_new_bgl,
             corner_frost_bgl,
             desktop_ice_bgl,
+            condensation_bgl,
             click_particles_bgl,
             snowball_impulse_bgl,
             mask_pipeline,
             ledge_sim_pipeline,
             particles_pipeline,
-            icicles_compute_pipeline,
             snowball_impulse_pipeline,
             snow_summary_pipeline,
-            icicles_render_pipeline,
-            frost_render_pipeline,
             garland_bulb_glow_pipeline,
             garland_wire_pipeline,
             garland_bulb_body_pipeline,
@@ -1100,6 +1039,7 @@ impl SnowMonitorScene {
             top_frost_pipeline,
             corner_frost_pipeline,
             desktop_ice_pipeline,
+            condensation_pipeline,
             click_particles_pipeline,
             atmosphere_pipeline,
             drifts_pipeline,
@@ -1108,6 +1048,7 @@ impl SnowMonitorScene {
             rain_field_pipeline,
             rain_glass_pipeline,
             snowball_pipeline,
+            backdrop_pyramid: None,
             resources: None,
             ledge_tracker: LedgeTracker::new(),
             rain_sim: RainSim::new(0x51A7_900Du32),
@@ -1116,6 +1057,7 @@ impl SnowMonitorScene {
             icicles_sim: IciclesSim::new(),
             corner_frost_sim: CornerFrostSim::new(),
             desktop_ice_sim: DesktopIceSim::new(),
+            condensation_sim: CondensationSim::new(),
             click_effects_sim: ClickEffectsSim::new(),
             snowball_count: 0,
             garland_bulb_count: 0,
@@ -1129,6 +1071,9 @@ impl SnowMonitorScene {
             last_click_seq: 0,
             last_drop_icicles_seq: 0,
             last_regrow_icicles_seq: 0,
+            last_clear_condensation_seq: 0,
+            last_reset_desktop_ice_seq: 0,
+            last_ice_sound_time: -1.0,
             presence_readback: Arc::new(Mutex::new(None)),
             presence_pending: Arc::new(AtomicBool::new(false)),
             presence_copy_queued: false,
@@ -1152,6 +1097,7 @@ impl SnowMonitorScene {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_resources(
         &mut self,
         device: &Device,
@@ -1159,6 +1105,10 @@ impl SnowMonitorScene {
         height: u32,
         cell_px: u32,
         needed_particles: u32,
+        glass_field_scale_div: u32,
+        backdrop_sharp_view: &TextureView,
+        backdrop_blur_view: &TextureView,
+        backdrop_view_gen: u64,
     ) {
         let screen_w = width.max(1);
         let screen_h = height.max(1);
@@ -1166,9 +1116,15 @@ impl SnowMonitorScene {
         let grid_w = screen_w.div_ceil(cell_px).max(1);
         let grid_h = screen_h.div_ceil(cell_px).max(1);
         let target_cap = needed_particles.max(1024);
+        let rain_field_scale_div = glass_field_scale_div.clamp(1, 4);
+        let rain_field_w = (screen_w / rain_field_scale_div).max(1);
+        let rain_field_h = (screen_h / rain_field_scale_div).max(1);
         let (desktop_ice_w, desktop_ice_h) = self.desktop_ice_sim.grid_size();
         let desktop_ice_w = desktop_ice_w.max(1);
         let desktop_ice_h = desktop_ice_h.max(1);
+        let (condensation_w, condensation_h) = self.condensation_sim.grid_size();
+        let condensation_w = condensation_w.max(1);
+        let condensation_h = condensation_h.max(1);
 
         let needs_rebuild = match &self.resources {
             None => true,
@@ -1179,12 +1135,52 @@ impl SnowMonitorScene {
                     || res.grid_h != grid_h
                     || res.cell_px != cell_px
                     || res.particle_cap < target_cap
+                    || res.rain_field_scale_div != rain_field_scale_div
                     || res.desktop_ice_w != desktop_ice_w
                     || res.desktop_ice_h != desktop_ice_h
+                    || res.condensation_w != condensation_w
+                    || res.condensation_h != condensation_h
             }
         };
 
         if !needs_rebuild {
+            if let Some(res) = self.resources.as_mut()
+                && res.backdrop_view_gen != backdrop_view_gen
+            {
+                res.desktop_ice_bg = make_desktop_ice_bg(
+                    device,
+                    &self.desktop_ice_bgl,
+                    &res.desktop_ice_uniform_buf,
+                    &res.window_buf,
+                    &res.desktop_ice_view,
+                    &res.desktop_ice_sampler,
+                    backdrop_sharp_view,
+                    backdrop_blur_view,
+                    &res.garland_bulb_buf,
+                );
+                res.condensation_bg = make_condensation_bg(
+                    device,
+                    &self.condensation_bgl,
+                    &res.condensation_uniform_buf,
+                    &res.condensation_view,
+                    &res.condensation_sampler,
+                    backdrop_sharp_view,
+                    backdrop_blur_view,
+                    &res.window_buf,
+                    &res.garland_bulb_buf,
+                );
+                res.rain_glass_bg = make_rain_glass_bg(
+                    device,
+                    &self.rain_glass_bgl,
+                    &res.glass_uniform_buf,
+                    &res.rain_field_view,
+                    &res.rain_field_sampler,
+                    backdrop_sharp_view,
+                    &res.mask_buf,
+                    &res.garland_bulb_buf,
+                );
+                res.backdrop_view_gen = backdrop_view_gen;
+            }
             return;
         }
 
@@ -1250,18 +1246,6 @@ impl SnowMonitorScene {
             usage: BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let icicle_a_buf = device.create_buffer(&BufferDescriptor {
-            label: Some("snow-icicle-ledge-a"),
-            size: (ledge_cells * std::mem::size_of::<f32>()) as u64,
-            usage: BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let icicle_b_buf = device.create_buffer(&BufferDescriptor {
-            label: Some("snow-icicle-ledge-b"),
-            size: (ledge_cells * std::mem::size_of::<f32>()) as u64,
-            usage: BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
         let spawn_ctrl_buf = device.create_buffer(&BufferDescriptor {
             label: Some("snow-spawn-ctrl"),
             size: std::mem::size_of::<SpawnCtrl>() as u64,
@@ -1277,7 +1261,7 @@ impl SnowMonitorScene {
 
         let rain_uniform_buf = device.create_buffer(&BufferDescriptor {
             label: Some("rain-uniforms"),
-            size: std::mem::size_of::<RainUniforms>() as u64,
+            size: std::mem::size_of::<GpuRainUniforms>() as u64,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1289,7 +1273,7 @@ impl SnowMonitorScene {
         });
         let glass_uniform_buf = device.create_buffer(&BufferDescriptor {
             label: Some("rain-glass-uniforms"),
-            size: std::mem::size_of::<GlassUniforms>() as u64,
+            size: std::mem::size_of::<GpuGlassUniforms>() as u64,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1384,6 +1368,12 @@ impl SnowMonitorScene {
             min_filter: FilterMode::Linear,
             ..Default::default()
         });
+        let desktop_ice_uniform_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("desktop-ice-uniforms"),
+            size: std::mem::size_of::<DesktopIceUniforms>() as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let desktop_ice_tex = device.create_texture(&TextureDescriptor {
             label: Some("desktop-ice-scratch"),
             size: Extent3d {
@@ -1394,13 +1384,42 @@ impl SnowMonitorScene {
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
-            format: TextureFormat::R8Unorm,
+            format: TextureFormat::Rg8Unorm,
             usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let desktop_ice_view = desktop_ice_tex.create_view(&TextureViewDescriptor::default());
         let desktop_ice_sampler = device.create_sampler(&SamplerDescriptor {
             label: Some("desktop-ice-sampler"),
+            address_mode_u: AddressMode::ClampToEdge,
+            address_mode_v: AddressMode::ClampToEdge,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        let condensation_uniform_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("condensation-uniforms"),
+            size: std::mem::size_of::<CondensationUniforms>() as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let condensation_tex = device.create_texture(&TextureDescriptor {
+            label: Some("condensation-fog-map"),
+            size: Extent3d {
+                width: condensation_w,
+                height: condensation_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rg8Unorm,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let condensation_view = condensation_tex.create_view(&TextureViewDescriptor::default());
+        let condensation_sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("condensation-sampler"),
             address_mode_u: AddressMode::ClampToEdge,
             address_mode_v: AddressMode::ClampToEdge,
             mag_filter: FilterMode::Linear,
@@ -1448,8 +1467,8 @@ impl SnowMonitorScene {
         let rain_field_tex = device.create_texture(&TextureDescriptor {
             label: Some("rain-liquid-glass-field"),
             size: Extent3d {
-                width: screen_w,
-                height: screen_h,
+                width: rain_field_w,
+                height: rain_field_h,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -1540,48 +1559,6 @@ impl SnowMonitorScene {
             ),
         ];
 
-        let icicles_compute_bg = [
-            make_icicles_compute_bg(
-                device,
-                &self.icicles_compute_bgl,
-                &uniform_buf,
-                &ledge_meta_buf,
-                &icicle_a_buf,
-                &icicle_b_buf,
-                &spawn_ctrl_buf,
-                &spawn_ring_buf,
-            ),
-            make_icicles_compute_bg(
-                device,
-                &self.icicles_compute_bgl,
-                &uniform_buf,
-                &ledge_meta_buf,
-                &icicle_b_buf,
-                &icicle_a_buf,
-                &spawn_ctrl_buf,
-                &spawn_ring_buf,
-            ),
-        ];
-
-        let icicles_render_bg = [
-            make_icicles_render_bg(
-                device,
-                &self.icicles_render_bgl,
-                &uniform_buf,
-                &mask_buf,
-                &ledge_meta_buf,
-                &icicle_a_buf,
-            ),
-            make_icicles_render_bg(
-                device,
-                &self.icicles_render_bgl,
-                &uniform_buf,
-                &mask_buf,
-                &ledge_meta_buf,
-                &icicle_b_buf,
-            ),
-        ];
-
         let composite_bg = [
             make_composite_bg(
                 device,
@@ -1632,27 +1609,23 @@ impl SnowMonitorScene {
                     binding: 1,
                     resource: glass_blob_buf.as_entire_binding(),
                 },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: mask_buf.as_entire_binding(),
+                },
             ],
         });
 
-        let rain_glass_bg = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("rain-glass-bg"),
-            layout: &self.rain_glass_bgl,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: glass_uniform_buf.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: BindingResource::TextureView(&rain_field_view),
-                },
-                BindGroupEntry {
-                    binding: 3,
-                    resource: BindingResource::Sampler(&rain_field_sampler),
-                },
-            ],
-        });
+        let rain_glass_bg = make_rain_glass_bg(
+            device,
+            &self.rain_glass_bgl,
+            &glass_uniform_buf,
+            &rain_field_view,
+            &rain_field_sampler,
+            backdrop_sharp_view,
+            &mask_buf,
+            &garland_bulb_buf,
+        );
 
         let snowball_bg = device.create_bind_group(&BindGroupDescriptor {
             label: Some("snowball-bg"),
@@ -1730,28 +1703,29 @@ impl SnowMonitorScene {
             ],
         });
 
-        let desktop_ice_bg = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("desktop-ice-bg"),
-            layout: &self.desktop_ice_bgl,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: mask_buf.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: BindingResource::TextureView(&desktop_ice_view),
-                },
-                BindGroupEntry {
-                    binding: 3,
-                    resource: BindingResource::Sampler(&desktop_ice_sampler),
-                },
-            ],
-        });
+        let desktop_ice_bg = make_desktop_ice_bg(
+            device,
+            &self.desktop_ice_bgl,
+            &desktop_ice_uniform_buf,
+            &window_buf,
+            &desktop_ice_view,
+            &desktop_ice_sampler,
+            backdrop_sharp_view,
+            backdrop_blur_view,
+            &garland_bulb_buf,
+        );
+
+        let condensation_bg = make_condensation_bg(
+            device,
+            &self.condensation_bgl,
+            &condensation_uniform_buf,
+            &condensation_view,
+            &condensation_sampler,
+            backdrop_sharp_view,
+            backdrop_blur_view,
+            &window_buf,
+            &garland_bulb_buf,
+        );
 
         let click_bg = device.create_bind_group(&BindGroupDescriptor {
             label: Some("click-particles-bg"),
@@ -1794,17 +1768,19 @@ impl SnowMonitorScene {
             grid_h,
             cell_px,
             particle_cap,
+            rain_field_scale_div,
+            rain_field_w,
+            rain_field_h,
+            backdrop_view_gen,
             uniform_buf,
             window_buf,
             delta_buf,
             ledge_meta_buf,
             particle_buf,
-            _mask_buf: mask_buf,
+            mask_buf,
             _ledge_a_buf: ledge_a_buf,
             _ledge_b_buf: ledge_b_buf,
             _ledge_deposit_buf: ledge_deposit_buf,
-            _icicle_a_buf: icicle_a_buf,
-            _icicle_b_buf: icicle_b_buf,
             _spawn_ctrl_buf: spawn_ctrl_buf,
             _spawn_ring_buf: spawn_ring_buf,
             rain_uniform_buf,
@@ -1826,11 +1802,20 @@ impl SnowMonitorScene {
             corner_frost_uniform_buf,
             corner_frost_bg,
             _corner_frost_tex: corner_frost_tex,
+            desktop_ice_uniform_buf,
             desktop_ice_tex,
-            _desktop_ice_sampler: desktop_ice_sampler,
+            desktop_ice_view,
+            desktop_ice_sampler,
             desktop_ice_bg,
             desktop_ice_w,
             desktop_ice_h,
+            condensation_uniform_buf,
+            condensation_tex,
+            condensation_view,
+            condensation_sampler,
+            condensation_bg,
+            condensation_w,
+            condensation_h,
             click_uniform_buf,
             click_particle_buf,
             click_bg,
@@ -1841,12 +1826,10 @@ impl SnowMonitorScene {
             snowball_impulse_bg,
             _rain_field_tex: rain_field_tex,
             rain_field_view,
-            _rain_field_sampler: rain_field_sampler,
+            rain_field_sampler,
             mask_bg,
             ledge_sim_bg,
             particles_bg,
-            icicles_compute_bg,
-            icicles_render_bg,
             composite_bg,
             rain_streaks_bg,
             rain_field_bg,
@@ -1855,6 +1838,7 @@ impl SnowMonitorScene {
         self.ping_pong = 0;
         self.ledge_tracker.clear();
         self.desktop_ice_sim.mark_dirty();
+        self.condensation_sim.mark_dirty();
     }
 }
 
@@ -1914,13 +1898,49 @@ impl OverlaySceneRenderer for SnowMonitorScene {
         };
 
         self.desktop_ice_sim.ensure_size(ctx.monitor);
-        self.ensure_resources(
-            ctx.device,
-            ctx.monitor.width,
-            ctx.monitor.height,
-            cfg.quality.grid_cell_size_px,
-            max_for_preset,
-        );
+        self.condensation_sim.ensure_size(ctx.monitor);
+
+        // Sync Tier 2/3 Liquid Glass backdrop & Dual-Kawase blur pyramid (0 passes when cached).
+        let backdrop_source = match cfg.liquid_glass.backdrop_mode {
+            LiquidGlassMode::Procedural => None,
+            LiquidGlassMode::Wallpaper => ctx.state.wallpaper_backdrop.as_ref(),
+            LiquidGlassMode::LiveScreen => ctx
+                .state
+                .live_backdrops
+                .get(&ctx.monitor.id)
+                .or(ctx.state.wallpaper_backdrop.as_ref()),
+        };
+        let mut pyramid = self
+            .backdrop_pyramid
+            .take()
+            .unwrap_or_else(|| BackdropPyramid::new(ctx.device, ctx.queue));
+        let (has_backdrop, backdrop_is_live) = {
+            let views = pyramid.sync_and_blur(
+                ctx.device,
+                ctx.queue,
+                ctx.encoder,
+                backdrop_source,
+                cfg.quality.blur_pyramid_levels,
+                cfg.liquid_glass.blur_strength,
+            );
+            let has_bg = views.has_backdrop;
+            let is_live = views.is_live;
+            let (sharp_view, blur_view, _) = pyramid.current_views();
+            let view_gen = pyramid.view_generation();
+            self.ensure_resources(
+                ctx.device,
+                ctx.monitor.width,
+                ctx.monitor.height,
+                cfg.quality.grid_cell_size_px,
+                max_for_preset,
+                cfg.quality.glass_field_scale_div,
+                sharp_view,
+                blur_view,
+                view_gen,
+            );
+            (has_bg, is_live)
+        };
+        self.backdrop_pyramid = Some(pyramid);
 
         let Some(res) = self.resources.as_ref() else {
             return;
@@ -2045,6 +2065,16 @@ impl OverlaySceneRenderer for SnowMonitorScene {
         if ctx.state.regrow_icicles_seq != self.last_regrow_icicles_seq {
             self.last_regrow_icicles_seq = ctx.state.regrow_icicles_seq;
             self.icicles_sim.regrow_all();
+        }
+        if ctx.state.clear_condensation_seq != self.last_clear_condensation_seq {
+            self.last_clear_condensation_seq = ctx.state.clear_condensation_seq;
+            self.condensation_sim.clear();
+            self.lively_hold_secs = self.lively_hold_secs.max(0.25);
+        }
+        if ctx.state.reset_desktop_ice_seq != self.last_reset_desktop_ice_seq {
+            self.last_reset_desktop_ice_seq = ctx.state.reset_desktop_ice_seq;
+            self.desktop_ice_sim.reset();
+            self.lively_hold_secs = self.lively_hold_secs.max(0.5);
         }
 
         // ---- snowball -----------------------------------------------------
@@ -2187,6 +2217,49 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             let _ = ctx.device.poll(wgpu::PollType::Poll);
         }
 
+        // ---- desktop ice (before icicles so ice dust spawns this frame) ---
+        let cursor_in_monitor = ctx.state.cursor.x >= ctx.monitor.x as f32
+            && ctx.state.cursor.y >= ctx.monitor.y as f32
+            && ctx.state.cursor.x <= ctx.monitor.x as f32 + monitor_w_log
+            && ctx.state.cursor.y <= ctx.monitor.y as f32 + monitor_h_log;
+        let desktop_ice_active = cfg.atmosphere.desktop_ice_enabled
+            && (!cfg.atmosphere.desktop_ice_only_winter || has_snow);
+        let desktop_ice_cursor = cursor_in_monitor.then_some(DesktopIceCursor {
+            pos: [cursor_logical.x, cursor_logical.y],
+            prev: Some([swept_prev_logical.x, swept_prev_logical.y]),
+            speed: cursor_vel_logical.length(),
+            left_down: ctx.state.cursor.left_down,
+            valid: true,
+        });
+        let ice_out = self.desktop_ice_sim.step_ice(
+            ctx.monitor,
+            &ctx.state.windows,
+            ctx.dt_secs,
+            desktop_ice_active,
+            cfg.atmosphere.desktop_ice_intensity,
+            cfg.atmosphere.desktop_ice_refreeze_rate,
+            desktop_ice_cursor,
+        );
+        if ice_out.touched {
+            self.interactive_hold_secs = self.interactive_hold_secs.max(0.35);
+        }
+        if ice_out.active_refreeze || ice_out.active_growth {
+            self.lively_hold_secs = self.lively_hold_secs.max(0.25);
+        }
+        let mut ice_scratch_sound: Option<SoundEvent> = None;
+        for ev in &ice_out.scratch_events {
+            self.icicles_sim
+                .spawn_ice_dust(ev.pos_logical, ev.vel_logical, ev.intensity);
+            if self.elapsed_time - self.last_ice_sound_time >= 0.14 {
+                self.last_ice_sound_time = self.elapsed_time;
+                ice_scratch_sound = Some(SoundEvent {
+                    kind: SoundEventKind::SnowBrush,
+                    pitch_scale: 1.18,
+                    intensity: (ev.intensity * 0.42).clamp(0.10, 0.50),
+                });
+            }
+        }
+
         // ---- icicles ------------------------------------------------------
         for hit in self.snowball_sim.hits() {
             if self
@@ -2201,7 +2274,7 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             enabled: icicles_on,
             screen_icicles_enabled: screen_icicles_on,
             window_icicles_enabled: window_icicles_on,
-            drops_enabled: cfg.atmosphere.icicle_drops_enabled && screen_icicles_on,
+            drops_enabled: cfg.atmosphere.icicle_drops_enabled && icicles_on,
             mouse_interaction: true,
             garland_enabled: garland_on,
             opacity: cfg.snow.opacity.clamp(0.0, 1.0),
@@ -2298,10 +2371,6 @@ impl OverlaySceneRenderer for SnowMonitorScene {
         }
 
         // ---- corner frost ------------------------------------------------
-        let cursor_in_monitor = ctx.state.cursor.x >= ctx.monitor.x as f32
-            && ctx.state.cursor.y >= ctx.monitor.y as f32
-            && ctx.state.cursor.x <= ctx.monitor.x as f32 + monitor_w_log
-            && ctx.state.cursor.y <= ctx.monitor.y as f32 + monitor_h_log;
         let frost_cursor = CornerFrostCursor {
             pos: [cursor_logical.x, cursor_logical.y],
             prev: Some([swept_prev_logical.x, swept_prev_logical.y]),
@@ -2346,22 +2415,7 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             );
         }
 
-        // ---- desktop ice --------------------------------------------------
-        let desktop_ice_cursor = cursor_in_monitor.then_some(DesktopIceCursor {
-            pos: [cursor_logical.x, cursor_logical.y],
-            prev: Some([swept_prev_logical.x, swept_prev_logical.y]),
-            speed: cursor_vel_logical.length(),
-            left_down: ctx.state.cursor.left_down,
-            valid: true,
-        });
-        if self.desktop_ice_sim.step(
-            ctx.monitor,
-            ctx.dt_secs,
-            cfg.atmosphere.desktop_ice_enabled,
-            desktop_ice_cursor,
-        ) {
-            self.interactive_hold_secs = self.interactive_hold_secs.max(0.35);
-        }
+        // ---- desktop ice texture upload -----------------------------------
         if self.desktop_ice_sim.take_dirty() {
             let (ice_w, ice_h) = self.desktop_ice_sim.grid_size();
             let (ice_w, ice_h) = (ice_w.min(res.desktop_ice_w), ice_h.min(res.desktop_ice_h));
@@ -2376,7 +2430,7 @@ impl OverlaySceneRenderer for SnowMonitorScene {
                     self.desktop_ice_sim.bytes(),
                     TexelCopyBufferLayout {
                         offset: 0,
-                        bytes_per_row: Some(ice_w),
+                        bytes_per_row: Some(ice_w * 2),
                         rows_per_image: Some(ice_h),
                     },
                     Extent3d {
@@ -2387,6 +2441,33 @@ impl OverlaySceneRenderer for SnowMonitorScene {
                 );
             }
         }
+
+        // ---- condensation -------------------------------------------------
+        let cond_cursor = cursor_in_monitor.then_some(CondensationCursor {
+            pos_logical: cursor_logical,
+            vel_logical: cursor_vel_logical,
+            left_down: ctx.state.cursor.left_down,
+        });
+        let cond_out = self.condensation_sim.step(
+            ctx.dt_secs,
+            &cfg.condensation,
+            has_rain,
+            cond_cursor,
+            &ctx.state.windows,
+            ctx.monitor,
+        );
+        if cond_out.wiped {
+            self.interactive_hold_secs = self.interactive_hold_secs.max(0.35);
+        }
+        if cond_out.active_buildup {
+            self.lively_hold_secs = self.lively_hold_secs.max(0.25);
+        }
+        let cond_drips = if cfg.condensation.enabled && cfg.condensation.drips_enabled {
+            self.condensation_sim.take_spawned_drops()
+        } else {
+            let _ = self.condensation_sim.take_spawned_drops();
+            Vec::new()
+        };
 
         // ---- upload per-effect uniforms/instances -------------------------
         let tod_tint = if cfg.atmosphere.time_of_day_tint && cfg.quality.time_of_day_tint_enabled {
@@ -2465,8 +2546,66 @@ impl OverlaySceneRenderer for SnowMonitorScene {
         ctx.queue.write_buffer(
             &res.icicles_uniform_buf,
             0,
-            bytemuck::bytes_of(&self.icicles_sim.uniforms(ctx.monitor, premultiplied)),
+            bytemuck::bytes_of(&self.icicles_sim.uniforms_with_tod(
+                ctx.monitor,
+                premultiplied,
+                tod_tint,
+                self.cached_hour,
+            )),
         );
+
+        let bulbs_on = self.garland_bulb_count > 0;
+        let garland_flag = u32::from(garland_on && bulbs_on);
+
+        let desktop_ice_uniforms = DesktopIceUniforms {
+            screen_size: [monitor_w_phys, monitor_h_phys],
+            dpi: scale,
+            time: self.elapsed_time,
+            intensity: cfg.atmosphere.desktop_ice_intensity.clamp(0.0, 1.0),
+            growth: self.desktop_ice_sim.growth(),
+            style: desktop_ice_style_id(cfg.atmosphere.desktop_ice_style),
+            refraction_strength: cfg.liquid_glass.refraction_strength,
+            blur_strength: cfg.liquid_glass.blur_strength,
+            has_backdrop: u32::from(has_backdrop),
+            premultiplied: premult_u32,
+            time_of_day_tint: tod_tint,
+            time_of_day_hour: self.cached_hour,
+            monitor_seed,
+            window_count: ledge_out.gpu_windows.len() as u32,
+            garland_enabled: garland_flag,
+            bulb_count: self.garland_bulb_count,
+            _pad: [0; 3],
+        };
+        ctx.queue.write_buffer(
+            &res.desktop_ice_uniform_buf,
+            0,
+            bytemuck::bytes_of(&desktop_ice_uniforms),
+        );
+
+        if cfg.condensation.enabled {
+            let cond_uniforms = CondensationUniforms {
+                screen_size: [monitor_w_phys, monitor_h_phys],
+                dpi: scale,
+                time: self.elapsed_time,
+                density: cfg.condensation.density.clamp(0.0, 1.0),
+                blur_strength: cfg.liquid_glass.blur_strength,
+                zone_mode: zone_mode_u32(cfg.condensation.zone),
+                has_backdrop: u32::from(has_backdrop),
+                premultiplied: premult_u32,
+                time_of_day_tint: tod_tint,
+                time_of_day_hour: self.cached_hour,
+                monitor_seed,
+                window_count: ledge_out.gpu_windows.len() as u32,
+                garland_enabled: garland_flag,
+                bulb_count: self.garland_bulb_count,
+                backdrop_is_live: u32::from(backdrop_is_live),
+            };
+            ctx.queue.write_buffer(
+                &res.condensation_uniform_buf,
+                0,
+                bytemuck::bytes_of(&cond_uniforms),
+            );
+        }
 
         let mut corner_uniforms = GpuCornerFrostUniforms {
             screen_size: [monitor_w_phys, monitor_h_phys],
@@ -2506,8 +2645,16 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             }),
         );
 
-        // ---- snowball GPU impulses ---------------------------------------
+        // ---- snowball GPU impulses (+ falling icicle impact craters) -----
         let mut snow_impulses = self.snowball_sim.take_impulses();
+        for impact in &ic_out.impacts {
+            snow_impulses.push(snowball::SnowballImpulse {
+                window_id: impact.window_id,
+                world_x_phys: impact.x * scale,
+                radius_px: (impact.crater_width * 0.5 * scale).max(2.0),
+                delta_mass: -(impact.crater_width * 0.35 * scale),
+            });
+        }
         for deposit in click_deposits {
             if let Some(impulse) =
                 click_deposit_impulse(ctx.monitor, &ctx.state.windows, deposit, scale)
@@ -2540,8 +2687,11 @@ impl OverlaySceneRenderer for SnowMonitorScene {
         );
 
         // ---- audio -------------------------------------------------------
-        let mut sounds: Vec<de_core::types::SoundEvent> = Vec::new();
+        let mut sounds: Vec<SoundEvent> = Vec::new();
         sounds.extend(ic_out.sounds.iter().cloned());
+        if let Some(sound) = ice_scratch_sound {
+            sounds.push(sound);
+        }
         if let Some(sound) = click_sound {
             sounds.push(sound);
         }
@@ -2553,7 +2703,6 @@ impl OverlaySceneRenderer for SnowMonitorScene {
         }
 
         let click_puff = self.click_effects_sim.puff();
-        let bulbs_on = self.garland_bulb_count > 0;
         let uniforms = SimUniforms {
             screen_size: [monitor_w_phys, monitor_h_phys],
             grid_size: [res.grid_w, res.grid_h],
@@ -2714,24 +2863,70 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             self.presence_copy_queued = true;
         }
 
-        // Step Rain simulation + offscreen wet-glass scalar-field pass
-        if has_rain {
+        // Step Rain / Glass Droplets simulation + offscreen Liquid Glass scalar-field pass
+        let glass_only_for_condensation =
+            !has_rain && cfg.condensation.enabled && cfg.condensation.drips_enabled;
+        if has_rain || glass_only_for_condensation {
             let rain_wind = wind_vector(cfg.rain.wind_direction_deg, cfg.rain.wind_strength);
-            let rain_out = self.rain_sim.step(
+            let mut effective_rain_cfg = cfg.rain.clone();
+            if glass_only_for_condensation {
+                effective_rain_cfg.intensity = 0.0;
+                effective_rain_cfg.glass_density = 0.0;
+                effective_rain_cfg.glass_drops_enabled = true;
+                effective_rain_cfg.splashes_enabled = false;
+                if effective_rain_cfg.drop_surface == de_core::types::RainDropSurface::Windows {
+                    effective_rain_cfg.drop_surface = de_core::types::RainDropSurface::Both;
+                }
+            }
+            let mut external_drops: Vec<ExternalGlassDrop> =
+                Vec::with_capacity(cond_drips.len() + ic_out.drop_hits.len());
+            for drip in cond_drips {
+                external_drops.push(ExternalGlassDrop {
+                    pos_logical: drip.pos_logical,
+                    radius: drip.radius,
+                    window_id: drip.window_id,
+                });
+            }
+            for hit in &ic_out.drop_hits {
+                external_drops.push(ExternalGlassDrop {
+                    pos_logical: Vec2::new(hit.x, hit.y),
+                    radius: hit.radius,
+                    window_id: hit.window_id,
+                });
+            }
+
+            let rain_out = self.rain_sim.step_rain(
                 ctx.monitor,
                 &ctx.state.windows,
                 cursor_logical,
                 cursor_vel_logical,
                 rain_wind,
                 ctx.dt_secs,
-                &cfg.rain,
+                &effective_rain_cfg,
                 cfg.snow.rounded_corners,
                 cfg.snow.corner_radius_px,
                 cfg.snow.window_shake_sensitivity,
                 blow_gust.map(|(gx, gd)| (gx / scale, gd)),
+                weather_gust,
+                self.elapsed_time,
+                &external_drops,
             );
 
-            if rain_out.any_interactive {
+            if cfg.condensation.enabled && !rain_out.wipe_trails.is_empty() {
+                let trails: Vec<CondensationWipeTrail> = rain_out
+                    .wipe_trails
+                    .iter()
+                    .map(|seg| CondensationWipeTrail {
+                        prev_pos_logical: seg.prev_pos_logical,
+                        cur_pos_logical: seg.cur_pos_logical,
+                        radius_logical: seg.radius_logical,
+                        window_id: seg.window_id,
+                    })
+                    .collect();
+                self.condensation_sim.carve_drop_trails(&trails);
+            }
+
+            if rain_out.any_interactive || rain_out.has_active_falling_drops {
                 self.interactive_hold_secs = self.interactive_hold_secs.max(0.35);
             }
             if rain_out.any_lively {
@@ -2740,10 +2935,13 @@ impl OverlaySceneRenderer for SnowMonitorScene {
 
             self.rain_streak_count = rain_out.streaks.len().min(MAX_RAIN_STREAKS) as u32;
             if self.rain_streak_count > 0 {
-                let ru = RainUniforms {
+                let ru = GpuRainUniforms {
                     screen_size: [res.screen_w as f32, res.screen_h as f32],
                     premultiplied: premult_u32,
-                    _pad0: 0,
+                    time_of_day_tint: tod_tint,
+                    time_of_day_hour: self.cached_hour,
+                    scale_factor: scale,
+                    _pad: [0.0; 2],
                 };
                 ctx.queue
                     .write_buffer(&res.rain_uniform_buf, 0, bytemuck::bytes_of(&ru));
@@ -2756,13 +2954,26 @@ impl OverlaySceneRenderer for SnowMonitorScene {
 
             self.glass_blob_count = rain_out.glass_blobs.len().min(MAX_GLASS_BLOBS) as u32;
             if self.glass_blob_count > 0 {
-                let gu = GlassUniforms {
+                let gu = GpuGlassUniforms {
                     screen_size: [res.screen_w as f32, res.screen_h as f32],
-                    texel_size: [1.0 / res.screen_w as f32, 1.0 / res.screen_h as f32],
+                    texel_size: [1.0 / res.rain_field_w as f32, 1.0 / res.rain_field_h as f32],
                     premultiplied: premult_u32,
                     opacity: cfg.rain.opacity.clamp(0.0, 1.0),
-                    _pad0: 0,
-                    _pad1: 0,
+                    refraction_strength: cfg.liquid_glass.refraction_strength,
+                    dispersion: cfg.liquid_glass.dispersion,
+                    caustic_intensity: cfg.liquid_glass.caustic_intensity,
+                    has_backdrop: u32::from(has_backdrop),
+                    backdrop_is_live: u32::from(backdrop_is_live),
+                    time_of_day_tint: tod_tint,
+                    time_of_day_hour: self.cached_hour,
+                    garland_enabled: garland_flag,
+                    bulb_count: self.garland_bulb_count,
+                    grid_size_x: res.grid_w,
+                    grid_size_y: res.grid_h,
+                    cell_px: res.cell_px as f32,
+                    _pad0: [0; 2],
+                    wallpaper_tint: shadow_tint,
+                    _pad1: 0.0,
                 };
                 ctx.queue
                     .write_buffer(&res.glass_uniform_buf, 0, bytemuck::bytes_of(&gu));
@@ -2799,6 +3010,36 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             self.rain_sim.clear();
         }
 
+        // Upload condensation Rg8Unorm texture ONLY when dirty (after both step & drop trail carving).
+        if cfg.condensation.enabled && self.condensation_sim.take_dirty() {
+            let (cond_w, cond_h) = self.condensation_sim.grid_size();
+            let (cond_w, cond_h) = (
+                cond_w.min(res.condensation_w),
+                cond_h.min(res.condensation_h),
+            );
+            if cond_w > 0 && cond_h > 0 {
+                ctx.queue.write_texture(
+                    TexelCopyTextureInfo {
+                        texture: &res.condensation_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    self.condensation_sim.bytes(),
+                    TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(cond_w * 2),
+                        rows_per_image: Some(cond_h),
+                    },
+                    Extent3d {
+                        width: cond_w,
+                        height: cond_h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+
         if has_snow {
             self.ping_pong = read_idx ^ 1;
         }
@@ -2824,15 +3065,21 @@ impl OverlaySceneRenderer for SnowMonitorScene {
         let frost_on = cfg.atmosphere.frost_enabled && cfg.quality.frost_enabled;
         let garland_on = cfg.garland.enabled;
         let click_on = cfg.click_effects.enabled;
-        let desktop_ice_on = cfg.atmosphere.desktop_ice_enabled;
+        let desktop_ice_on = self.desktop_ice_sim.is_ready()
+            && (self.desktop_ice_sim.growth() > 0.002
+                || (cfg.atmosphere.desktop_ice_enabled
+                    && (!cfg.atmosphere.desktop_ice_only_winter || has_snow)));
+        let condensation_on = cfg.condensation.enabled && self.condensation_sim.is_ready();
         let bg = &res.composite_bg[self.ping_pong];
 
-        if desktop_ice_on && self.desktop_ice_sim.is_ready() {
+        // 1. Desktop ice (wallpaper only, AA window cutout + Frosted Backdrop)
+        if desktop_ice_on {
             pass.set_pipeline(&self.desktop_ice_pipeline);
             pass.set_bind_group(0, &res.desktop_ice_bg, &[]);
             pass.draw(0..3, 0..1);
         }
 
+        // 2. Atmosphere (blizzard fog / rain mist)
         let draw_snow_fog = has_snow
             && cfg.quality.fog_blizzard_level > 0
             && cfg.atmosphere.fog_blizzard_intensity > 0.005;
@@ -2843,19 +3090,35 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             pass.draw(0..3, 0..1);
         }
 
+        // 3. Snowdrifts on windows & floor
         if has_snow {
             pass.set_pipeline(&self.drifts_pipeline);
             pass.set_bind_group(0, bg, &[]);
             pass.draw(0..3, 0..1);
         }
 
-        // New debris (ice shards, water splashes, snow mist) after the drifts.
+        // 4. Interactive glass condensation + Frosted Backdrop
+        if condensation_on {
+            pass.set_pipeline(&self.condensation_pipeline);
+            pass.set_bind_group(0, &res.condensation_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        // 5. Liquid Glass droplets, film & caustics over windows & condensation
+        if self.glass_blob_count > 0 {
+            pass.set_pipeline(&self.rain_glass_pipeline);
+            pass.set_bind_group(0, &res.rain_glass_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        // 6. Debris (ice shards, water splashes, desktop ice dust)
         if self.debris_count > 0 {
             pass.set_pipeline(&self.debris_pipeline);
             pass.set_bind_group(0, &res.icicles_new_bg, &[]);
             pass.draw(0..6, 0..self.debris_count);
         }
 
+        // 7. Top frost + corner frost
         if frost_on && self.corner_frost_sim.growth() > 0.002 {
             pass.set_pipeline(&self.top_frost_pipeline);
             pass.set_bind_group(0, &res.corner_frost_bg, &[]);
@@ -2866,6 +3129,7 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             pass.draw(0..24, 0..1);
         }
 
+        // 8. Icicles + melting drops
         if icicles_on {
             if self.icicle_count > 0 {
                 pass.set_pipeline(&self.icicle_pipeline);
@@ -2879,6 +3143,7 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             }
         }
 
+        // 9. Falling snowflakes + snowballs
         if has_snow && self.active_particles > 0 {
             pass.set_pipeline(&self.flakes_pipeline);
             pass.set_bind_group(0, bg, &[]);
@@ -2891,19 +3156,14 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             pass.draw(0..6, 0..self.snowball_count);
         }
 
-        if has_rain {
-            if self.glass_blob_count > 0 {
-                pass.set_pipeline(&self.rain_glass_pipeline);
-                pass.set_bind_group(0, &res.rain_glass_bg, &[]);
-                pass.draw(0..3, 0..1);
-            }
-            if self.rain_streak_count > 0 {
-                pass.set_pipeline(&self.rain_streaks_pipeline);
-                pass.set_bind_group(0, &res.rain_streaks_bg, &[]);
-                pass.draw(0..6, 0..self.rain_streak_count);
-            }
+        // 10. Rain streaks, elongated splashes, impact crowns & heavy FallingDrops
+        if self.rain_streak_count > 0 {
+            pass.set_pipeline(&self.rain_streaks_pipeline);
+            pass.set_bind_group(0, &res.rain_streaks_bg, &[]);
+            pass.draw(0..6, 0..self.rain_streak_count);
         }
 
+        // 11. Garland + click particles
         if garland_on && self.garland_bulb_count > 0 {
             pass.set_pipeline(&self.garland_bulb_glow_pipeline);
             pass.set_bind_group(0, &res.garland_bg, &[]);
@@ -2954,6 +3214,28 @@ fn storage_entry(binding: u32, visibility: ShaderStages, read_only: bool) -> Bin
             has_dynamic_offset: false,
             min_binding_size: None,
         },
+        count: None,
+    }
+}
+
+fn texture_2d_entry(binding: u32, visibility: ShaderStages) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: BindingType::Texture {
+            sample_type: TextureSampleType::Float { filterable: true },
+            view_dimension: TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn sampler_entry(binding: u32, visibility: ShaderStages) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: BindingType::Sampler(SamplerBindingType::Filtering),
         count: None,
     }
 }
@@ -3148,81 +3430,6 @@ fn make_particles_bg(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn make_icicles_compute_bg(
-    device: &Device,
-    bgl: &BindGroupLayout,
-    uniform_buf: &Buffer,
-    ledge_meta_buf: &Buffer,
-    icicle_in: &Buffer,
-    icicle_out: &Buffer,
-    spawn_ctrl_buf: &Buffer,
-    spawn_ring_buf: &Buffer,
-) -> BindGroup {
-    device.create_bind_group(&BindGroupDescriptor {
-        label: Some("snow-icicles-compute-bg"),
-        layout: bgl,
-        entries: &[
-            BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 2,
-                resource: ledge_meta_buf.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 3,
-                resource: icicle_in.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 4,
-                resource: icicle_out.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 5,
-                resource: spawn_ctrl_buf.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 6,
-                resource: spawn_ring_buf.as_entire_binding(),
-            },
-        ],
-    })
-}
-
-fn make_icicles_render_bg(
-    device: &Device,
-    bgl: &BindGroupLayout,
-    uniform_buf: &Buffer,
-    mask_buf: &Buffer,
-    ledge_meta_buf: &Buffer,
-    icicle_buf: &Buffer,
-) -> BindGroup {
-    device.create_bind_group(&BindGroupDescriptor {
-        label: Some("snow-icicles-render-bg"),
-        layout: bgl,
-        entries: &[
-            BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 1,
-                resource: mask_buf.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 2,
-                resource: ledge_meta_buf.as_entire_binding(),
-            },
-            BindGroupEntry {
-                binding: 3,
-                resource: icicle_buf.as_entire_binding(),
-            },
-        ],
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
 fn make_composite_bg(
     device: &Device,
     bgl: &BindGroupLayout,
@@ -3265,9 +3472,152 @@ fn make_composite_bg(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn make_desktop_ice_bg(
+    device: &Device,
+    bgl: &BindGroupLayout,
+    uniform_buf: &Buffer,
+    window_buf: &Buffer,
+    scratch_view: &TextureView,
+    linear_sampler: &Sampler,
+    backdrop_sharp_view: &TextureView,
+    backdrop_blur_view: &TextureView,
+    bulb_buf: &Buffer,
+) -> BindGroup {
+    device.create_bind_group(&BindGroupDescriptor {
+        label: Some("desktop-ice-bg"),
+        layout: bgl,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: window_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 2,
+                resource: BindingResource::TextureView(scratch_view),
+            },
+            BindGroupEntry {
+                binding: 3,
+                resource: BindingResource::Sampler(linear_sampler),
+            },
+            BindGroupEntry {
+                binding: 4,
+                resource: BindingResource::TextureView(backdrop_sharp_view),
+            },
+            BindGroupEntry {
+                binding: 5,
+                resource: BindingResource::TextureView(backdrop_blur_view),
+            },
+            BindGroupEntry {
+                binding: 6,
+                resource: bulb_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_condensation_bg(
+    device: &Device,
+    bgl: &BindGroupLayout,
+    uniform_buf: &Buffer,
+    fog_view: &TextureView,
+    linear_sampler: &Sampler,
+    backdrop_sharp_view: &TextureView,
+    backdrop_blur_view: &TextureView,
+    window_buf: &Buffer,
+    bulb_buf: &Buffer,
+) -> BindGroup {
+    device.create_bind_group(&BindGroupDescriptor {
+        label: Some("condensation-bg"),
+        layout: bgl,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: BindingResource::TextureView(fog_view),
+            },
+            BindGroupEntry {
+                binding: 2,
+                resource: BindingResource::Sampler(linear_sampler),
+            },
+            BindGroupEntry {
+                binding: 3,
+                resource: BindingResource::TextureView(backdrop_sharp_view),
+            },
+            BindGroupEntry {
+                binding: 4,
+                resource: BindingResource::TextureView(backdrop_blur_view),
+            },
+            BindGroupEntry {
+                binding: 5,
+                resource: window_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 6,
+                resource: bulb_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_rain_glass_bg(
+    device: &Device,
+    bgl: &BindGroupLayout,
+    uniform_buf: &Buffer,
+    field_view: &TextureView,
+    field_sampler: &Sampler,
+    backdrop_sharp_view: &TextureView,
+    mask_buf: &Buffer,
+    bulb_buf: &Buffer,
+) -> BindGroup {
+    device.create_bind_group(&BindGroupDescriptor {
+        label: Some("rain-glass-bg"),
+        layout: bgl,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: BindingResource::TextureView(field_view),
+            },
+            BindGroupEntry {
+                binding: 2,
+                resource: BindingResource::Sampler(field_sampler),
+            },
+            BindGroupEntry {
+                binding: 3,
+                resource: BindingResource::TextureView(backdrop_sharp_view),
+            },
+            BindGroupEntry {
+                binding: 4,
+                resource: mask_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 5,
+                resource: bulb_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+#[cfg(test)]
+pub(crate) static HEADLESS_WGPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::liquid_glass::{KAWASE_BLUR_WGSL, KawaseUniforms};
 
     #[test]
     fn gpu_struct_sizes_match_wgsl_layouts() {
@@ -3277,14 +3627,16 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuWindowDelta>(), 32);
         assert_eq!(std::mem::size_of::<MaskCell>(), 16);
         assert_eq!(std::mem::size_of::<LedgeCell>(), 8);
-        assert_eq!(std::mem::size_of::<IcicleCell>(), 16);
         assert_eq!(std::mem::size_of::<Particle>(), 48);
         assert_eq!(std::mem::size_of::<SpawnParticle>(), 32);
         assert_eq!(std::mem::size_of::<SpawnCtrl>(), 8);
-        assert_eq!(std::mem::size_of::<RainUniforms>(), 16);
+        assert_eq!(std::mem::size_of::<RainUniforms>(), 32);
         assert_eq!(std::mem::size_of::<GpuRainStreak>(), 32);
-        assert_eq!(std::mem::size_of::<GlassUniforms>(), 32);
+        assert_eq!(std::mem::size_of::<GlassUniforms>(), 96);
         assert_eq!(std::mem::size_of::<GpuGlassBlob>(), 32);
+        assert_eq!(std::mem::size_of::<KawaseUniforms>(), 16);
+        assert_eq!(std::mem::size_of::<DesktopIceUniforms>(), 80);
+        assert_eq!(std::mem::size_of::<CondensationUniforms>(), 64);
         assert_eq!(std::mem::size_of::<SnowballUniforms>(), 16);
         assert_eq!(std::mem::size_of::<GpuSnowballSprite>(), 32);
         assert_eq!(std::mem::size_of::<SnowballImpulseHeader>(), 16);
@@ -3295,7 +3647,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuIcicleInstance>(), 80);
         assert_eq!(std::mem::size_of::<GpuDropInstance>(), 32);
         assert_eq!(std::mem::size_of::<GpuDebrisInstance>(), 32);
-        assert_eq!(std::mem::size_of::<IciclePassUniforms>(), 32);
+        assert_eq!(std::mem::size_of::<IciclePassUniforms>(), 48);
         assert_eq!(std::mem::size_of::<GpuCornerFrostUniforms>(), 48);
         assert_eq!(std::mem::size_of::<click_effects::GpuClickParticle>(), 64);
         assert_eq!(std::mem::size_of::<click_effects::ClickUniforms>(), 32);
@@ -3330,9 +3682,7 @@ mod tests {
             WINDOW_MASK_WGSL,
             LEDGE_SIM_WGSL,
             PARTICLES_WGSL,
-            ICICLES_FROST_WGSL,
             COMPOSITE_WGSL,
-            DESKTOP_ICE_WGSL,
         ] {
             let module = naga::front::wgsl::parse_str(src).unwrap();
             let (_, ty) = module
@@ -3360,7 +3710,6 @@ mod tests {
             ("window_mask.wgsl", WINDOW_MASK_WGSL),
             ("ledge_sim.wgsl", LEDGE_SIM_WGSL),
             ("particles.wgsl", PARTICLES_WGSL),
-            ("icicles_frost.wgsl", ICICLES_FROST_WGSL),
             ("composite.wgsl", COMPOSITE_WGSL),
             ("rain_streaks.wgsl", RAIN_STREAKS_WGSL),
             ("rain_glass.wgsl", RAIN_GLASS_WGSL),
@@ -3370,6 +3719,8 @@ mod tests {
             ("corner_frost.wgsl", CORNER_FROST_WGSL),
             ("click_particles.wgsl", CLICK_PARTICLES_WGSL),
             ("desktop_ice.wgsl", DESKTOP_ICE_WGSL),
+            ("condensation.wgsl", CONDENSATION_WGSL),
+            ("kawase_blur.wgsl", KAWASE_BLUR_WGSL),
         ] {
             let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| {
                 panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src))
@@ -3488,6 +3839,9 @@ mod tests {
 
     #[test]
     fn headless_wgpu_renders_snow_rain_and_mix_without_validation_errors() {
+        let _gpu_guard = crate::HEADLESS_WGPU_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
@@ -3503,6 +3857,7 @@ mod tests {
         else {
             return;
         };
+        let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
 
         let format = TextureFormat::Bgra8Unorm;
         let target_tex = device.create_texture(&TextureDescriptor {
@@ -3561,30 +3916,105 @@ mod tests {
         state.config.quality.frost_detail_level = 2;
         state.config.snow.snowballs_enabled = true;
 
-        use de_core::types::SceneMode;
-        let modes = [
-            (SceneMode::Snow, false),
-            (SceneMode::Rain, false),
-            (SceneMode::Snow, true),
-            (SceneMode::Snow, false),
+        use de_core::types::{
+            BackdropImage, CondensationZone, DesktopIceStyle, LiquidGlassMode, RainDropSurface,
+            SceneMode,
+        };
+        let synth_w = 128u32;
+        let synth_h = 72u32;
+        let mut rgba = Vec::with_capacity((synth_w * synth_h * 4) as usize);
+        for y in 0..synth_h {
+            for x in 0..synth_w {
+                rgba.push(((x * 2) % 256) as u8);
+                rgba.push(((y * 3) % 256) as u8);
+                rgba.push(160);
+                rgba.push(255);
+            }
+        }
+        let synth_backdrop = BackdropImage {
+            width: synth_w,
+            height: synth_h,
+            rgba8: Arc::from(rgba.into_boxed_slice()),
+            revision: 1,
+            is_live: false,
+        };
+
+        let scenarios = [
+            (
+                SceneMode::Snow,
+                false,
+                CondensationZone::Edges,
+                DesktopIceStyle::Crystalline,
+                LiquidGlassMode::Procedural,
+                RainDropSurface::Windows,
+                false,
+            ),
+            (
+                SceneMode::Rain,
+                false,
+                CondensationZone::Windows,
+                DesktopIceStyle::Frosted,
+                LiquidGlassMode::Wallpaper,
+                RainDropSurface::Screen,
+                true,
+            ),
+            (
+                SceneMode::Snow,
+                true,
+                CondensationZone::WallpaperOnly,
+                DesktopIceStyle::Cracked,
+                LiquidGlassMode::Wallpaper,
+                RainDropSurface::Both,
+                true,
+            ),
+            (
+                SceneMode::Snow,
+                false,
+                CondensationZone::Fullscreen,
+                DesktopIceStyle::Crystalline,
+                LiquidGlassMode::Procedural,
+                RainDropSurface::Windows,
+                false,
+            ),
         ];
 
-        for (primary, mix) in modes {
+        for (primary, mix, cond_zone, ice_style, lg_mode, drop_surface, with_backdrop) in scenarios
+        {
             state.config.scene.primary = primary;
             state.config.scene.mix_enabled = mix;
             state.config.scene.secondary = primary.other();
+            state.config.condensation.enabled = true;
+            state.config.condensation.zone = cond_zone;
+            state.config.condensation.drips_enabled = true;
+            state.config.atmosphere.desktop_ice_enabled = true;
+            state.config.atmosphere.desktop_ice_only_winter = false;
+            state.config.atmosphere.desktop_ice_style = ice_style;
+            state.config.liquid_glass.backdrop_mode = lg_mode;
+            state.config.rain.drop_surface = drop_surface;
+            state.wallpaper_backdrop = if with_backdrop {
+                Some(synth_backdrop.clone())
+            } else {
+                None
+            };
             state.revision += 1;
 
-            for frame in 0..25 {
-                if frame % 7 == 0 {
+            for frame in 0..10 {
+                if frame % 4 == 0 {
                     state.record_click(120.0 + frame as f32 * 4.0, 70.0);
+                }
+                if frame == 2 {
+                    state.cursor.x = 30.0;
+                    state.cursor.y = 30.0;
+                    state.cursor.vx = 400.0;
+                    state.cursor.left_down = true;
                 }
                 if frame == 3 {
                     state.cursor.x = 300.0;
                     state.cursor.y = 118.0;
+                    state.cursor.left_down = false;
                     state.snowball_pickup_seq = state.snowball_pickup_seq.wrapping_add(1);
                 }
-                if frame == 8 {
+                if frame == 6 {
                     state.cursor.vx = 900.0;
                     state.snowball_release_seq = state.snowball_release_seq.wrapping_add(1);
                 }
@@ -3628,5 +4058,10 @@ mod tests {
             }
         }
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let validation_err = pollster::block_on(error_scope.pop());
+        assert!(
+            validation_err.is_none(),
+            "unexpected wgpu validation error: {validation_err:?}"
+        );
     }
 }

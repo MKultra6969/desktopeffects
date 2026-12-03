@@ -18,6 +18,9 @@ struct IciclePassUniforms {
     garland_enabled: u32,
     premultiplied: u32,
     pad0: u32,
+    time_of_day_tint: f32,
+    time_of_day_hour: f32,
+    pad1: vec2<f32>,
 };
 
 struct IcicleInstance {
@@ -163,6 +166,27 @@ fn soft_sparkle(
         }
     }
     return acc;
+}
+
+// Subtle time-of-day atmospheric tint (aligned with composite.wgsl).
+fn time_of_day_color() -> vec3<f32> {
+    if (pc.time_of_day_tint <= 0.01) {
+        return vec3<f32>(1.0, 1.0, 1.0);
+    }
+    let h = pc.time_of_day_hour;
+    var tint = vec3<f32>(1.0, 1.0, 1.0);
+    if (h < 5.5 || h >= 21.0) {
+        tint = vec3<f32>(0.76, 0.87, 1.0);
+    } else if (h < 8.5) {
+        let t = smoothstep(5.5, 8.5, h);
+        tint = mix(vec3<f32>(1.0, 0.86, 0.78), vec3<f32>(1.0, 1.0, 1.0), t);
+    } else if (h >= 17.0 && h < 21.0) {
+        let t = smoothstep(17.0, 21.0, h);
+        let dusk = vec3<f32>(1.0, 0.85, 0.74);
+        let night = vec3<f32>(0.76, 0.87, 1.0);
+        tint = mix(dusk, night, t);
+    }
+    return mix(vec3<f32>(1.0, 1.0, 1.0), tint, clamp(pc.time_of_day_tint, 0.0, 1.0));
 }
 
 // Straight-alpha source color -> premultiplied or straight output.
@@ -394,7 +418,8 @@ fn fs_icicle(i: IcicleVSOut) -> @location(0) vec4<f32> {
         }
     }
 
-    col = saturate3(col);
+    let tod = mix(vec3<f32>(1.0), time_of_day_color(), 0.72);
+    col = saturate3(col * tod);
     let optical_density = saturate(
         frost_top * 0.78
             + fresnel * 0.72
@@ -443,24 +468,72 @@ fn fs_drop(i: DropVSOut) -> @location(0) vec4<f32> {
     let q = vec2<f32>(p.x * pinch, p.y);
     let r = length(q);
 
+    let edge_r = 0.88;
     let aa = max(fwidth(r), 1.0 / max(i.radius, 2.0));
-    let mask = 1.0 - smoothstep(0.88 - aa, 0.88 + aa, r);
+    let mask = 1.0 - smoothstep(edge_r - aa, edge_r + aa, r);
     if (mask <= 0.002) {
         discard;
     }
 
-    let nz = sqrt(saturate(1.0 - r * r));
-    let fresnel = pow(1.0 - nz, 2.0);
-    let spec_dot = exp(-dot(p - vec2<f32>(-0.22, 0.18), p - vec2<f32>(-0.22, 0.18)) * 20.0);
-    let bottom_caustic = exp(-dot(p - vec2<f32>(0.08, 0.52), p - vec2<f32>(0.08, 0.52)) * 9.0) * 0.52;
+    // Spherical/teardrop surface normal for Liquid Glass refraction optics.
+    let rn = saturate(r / edge_r);
+    let nz = sqrt(saturate(1.0 - rn * rn));
+    let n = normalize(vec3<f32>(q.x / edge_r, q.y / edge_r, max(nz, 0.08)));
+    let fresnel = pow(1.0 - nz, 2.2);
 
-    var col = mix(vec3<f32>(0.64, 0.86, 1.0), vec3<f32>(0.95, 0.99, 1.0),
-        saturate(fresnel * 0.68 + bottom_caustic));
-    col += i.tint * (0.35 + bottom_caustic * 0.45) + vec3<f32>(1.0) * spec_dot * 0.98;
+    // Inverted lens shading: slightly deeper upper interior + thin dark TIR outline
+    // so melting drops stay crisply legible even over pure white windows.
+    let dark_outline = smoothstep(0.68, 0.94, rn) * (1.0 - smoothstep(0.95, 1.02, rn));
+    let upper_lens_shade = smoothstep(0.32, -0.68, n.y) * smoothstep(0.14, 0.86, rn) * 0.44;
+
+    // Expressive inverted lower caustic crescent (light focused at droplet belly).
+    let crescent_arc = smoothstep(0.08, 0.62, n.y)
+        * smoothstep(0.28, 0.74, rn)
+        * (1.0 - smoothstep(0.84, 0.99, rn));
+    let crescent_focus = exp(-dot(p - vec2<f32>(0.06, 0.46), p - vec2<f32>(0.06, 0.46)) * 7.5);
+    let bottom_caustic = saturate(crescent_arc * 0.92 + crescent_focus * 0.58);
+
+    // Dual specular highlights: crisp upper-left primary + softer lower-right internal bounce.
+    let light_primary = normalize(vec3<f32>(-0.48, -0.58, 0.66));
+    let half_primary = normalize(light_primary + vec3<f32>(0.0, 0.0, 1.0));
+    let spec_pinpoint = exp(-dot(q - vec2<f32>(-0.24, -0.06), q - vec2<f32>(-0.24, -0.06)) * 30.0);
+    let spec_primary = saturate(pow(saturate(dot(n, half_primary)), 72.0) * 1.10 + spec_pinpoint * 0.88);
+
+    let light_secondary = normalize(vec3<f32>(0.42, 0.56, 0.71));
+    let half_secondary = normalize(light_secondary + vec3<f32>(0.0, 0.0, 1.0));
+    let spec_secondary = pow(saturate(dot(n, half_secondary)), 30.0)
+        * 0.52
+        * smoothstep(0.16, 0.68, rn);
+
+    // Subtle prismatic chromatic fringe along grazing refractive rim & caustic.
+    let prism_axis = n.x * 0.85 + n.y * 0.35;
+    let prism_w = smoothstep(0.48, 0.92, rn) * (0.32 + 0.68 * saturate(bottom_caustic + spec_primary));
+    let prism_fringe = vec3<f32>(
+        saturate(prism_axis),
+        0.14 * (1.0 - abs(prism_axis)),
+        saturate(-prism_axis),
+    ) * prism_w * 0.24;
+
+    let tod = mix(vec3<f32>(1.0), time_of_day_color(), 0.78);
+    let rim_dark = vec3<f32>(0.05, 0.11, 0.19) * tod;
+    let glass_core = mix(
+        vec3<f32>(0.68, 0.86, 1.0),
+        vec3<f32>(0.42, 0.66, 0.88),
+        upper_lens_shade,
+    ) * tod;
+    let caustic_col = vec3<f32>(0.94, 0.99, 1.0) * mix(vec3<f32>(1.0), tod, 0.55);
+
+    var col = mix(glass_core, caustic_col, saturate(bottom_caustic * 0.88 + fresnel * 0.36));
+    let outline_strength = dark_outline * (0.74 - bottom_caustic * 0.38);
+    col = mix(col, rim_dark, saturate(outline_strength));
+    col += i.tint * (0.32 + bottom_caustic * 0.52 + fresnel * 0.22);
+    col += prism_fringe;
+    col += vec3<f32>(1.0) * (spec_primary * 0.98 + spec_secondary * 0.65);
     col = saturate3(col);
 
-    let alpha = mask * mix(0.46, 0.94, saturate(fresnel + spec_dot + bottom_caustic * 0.5))
-        * i.alpha * pc.opacity;
+    let body_alpha = 0.26 + dark_outline * 0.48 + upper_lens_shade * 0.18 + fresnel * 0.22;
+    let light_alpha = bottom_caustic * 0.44 + spec_primary * 0.62 + spec_secondary * 0.24;
+    let alpha = mask * saturate(body_alpha + light_alpha) * i.alpha * pc.opacity;
     return format_output_layered(col * alpha, alpha, pc.premultiplied);
 }
 
@@ -504,6 +577,7 @@ fn vs_debris(
 fn fs_debris(i: DebrisVSOut) -> @location(0) vec4<f32> {
     let p = i.uv;
     let aa = max(fwidth(p.x), 1.15 / max(i.radius, 2.0));
+    let tod = mix(vec3<f32>(1.0), time_of_day_color(), 0.65);
 
     if (i.kind > 1.5) {
         let r = length(p);
@@ -513,8 +587,8 @@ fn fs_debris(i: DebrisVSOut) -> @location(0) vec4<f32> {
         let mask = 1.0 - smoothstep(0.75 - aa, 0.92, r);
         let nz = sqrt(saturate(1.0 - r * r));
         let spec = exp(-dot(p - vec2<f32>(-0.26, -0.26), p - vec2<f32>(-0.26, -0.26)) * 16.0);
-        let col = mix(vec3<f32>(0.72, 0.90, 1.0), vec3<f32>(1.0),
-            saturate(pow(1.0 - nz, 1.8) * 0.65 + spec));
+        let col = saturate3(mix(vec3<f32>(0.72, 0.90, 1.0), vec3<f32>(1.0),
+            saturate(pow(1.0 - nz, 1.8) * 0.65 + spec)) * tod);
         let a = saturate(mask * (0.58 + 0.36 * spec) * i.alpha * pc.opacity);
         return format_output_layered(col * a, a, pc.premultiplied);
     }
@@ -535,8 +609,8 @@ fn fs_debris(i: DebrisVSOut) -> @location(0) vec4<f32> {
                 discard;
             }
             let a_mist = saturate(mist * mix(0.56, 0.38, mistiness) * i.alpha * pc.opacity);
-            let mist_col = mix(vec3<f32>(0.98, 0.995, 1.0), vec3<f32>(0.76, 0.89, 1.0),
-                r0 * 0.65);
+            let mist_col = saturate3(mix(vec3<f32>(0.98, 0.995, 1.0), vec3<f32>(0.76, 0.89, 1.0),
+                r0 * 0.65) * tod);
             return format_output_layered(mist_col * a_mist, a_mist, pc.premultiplied);
         }
 
@@ -553,12 +627,12 @@ fn fs_debris(i: DebrisVSOut) -> @location(0) vec4<f32> {
         }
 
         let shade = saturate((p.y + 0.6) * 0.55);
-        let col = mix(vec3<f32>(1.0), vec3<f32>(0.80, 0.90, 0.99), shade * 0.65);
+        let col = saturate3(mix(vec3<f32>(1.0), vec3<f32>(0.80, 0.90, 0.99), shade * 0.65) * tod);
         let density = mix(0.84, 0.54, mistiness);
         let main_a = saturate(mask * density * i.alpha * pc.opacity);
         let rim_a = saturate(halo * i.alpha * pc.opacity);
 
-        let rim_col = vec3<f32>(0.48, 0.66, 0.84);
+        let rim_col = vec3<f32>(0.48, 0.66, 0.84) * tod;
         let out_rgb = col * main_a + rim_col * rim_a * (1.0 - main_a);
         let out_a = main_a + rim_a * (1.0 - main_a);
         return format_output_layered(out_rgb, out_a, pc.premultiplied);
@@ -586,6 +660,7 @@ fn fs_debris(i: DebrisVSOut) -> @location(0) vec4<f32> {
     var col = saturate3(base_ice + vec3<f32>(1.0) * (glint * 0.98 + i.tint * 0.22));
     col = mix(col, vec3<f32>(0.38, 0.64, 0.88),
         smoothstep(0.68, 1.0, 1.0 - edge_dist) * 0.38);
+    col = saturate3(col * tod);
 
     let alpha = saturate(mask * mix(0.48, 0.96, saturate(fresnel + glint))
         * i.alpha * pc.opacity);

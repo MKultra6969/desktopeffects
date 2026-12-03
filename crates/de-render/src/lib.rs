@@ -1,5 +1,6 @@
 //! GPU context, transparent swapchain configuration, and independent per-monitor render loops.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
@@ -7,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use de_core::config::Config;
 use de_core::math::clamp_dt;
-use de_core::types::{CursorState, MonitorInfo, PaceMode, SoundEvent, WindowRect};
+use de_core::types::{
+    BackdropImage, CursorState, MonitorInfo, PaceMode, SoundEvent, WindowRect,
+};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use thiserror::Error;
 use wgpu::{
@@ -263,6 +266,8 @@ pub struct SharedSceneState {
     pub monitor_layout: Arc<Vec<MonitorInfo>>,
     pub cursor: CursorState,
     pub wallpaper_tint: [f32; 3],
+    pub wallpaper_backdrop: Option<BackdropImage>,
+    pub live_backdrops: Arc<BTreeMap<u64, BackdropImage>>,
     pub blow_away_seq: u64,
     pub snowball_pickup_seq: u64,
     pub snowball_release_seq: u64,
@@ -271,6 +276,8 @@ pub struct SharedSceneState {
     pub last_click_pos: [f32; 2],
     pub drop_icicles_seq: u64,
     pub regrow_icicles_seq: u64,
+    pub clear_condensation_seq: u64,
+    pub reset_desktop_ice_seq: u64,
     pub sound_tx: Option<mpsc::Sender<SoundEvent>>,
     pub debug_visual: bool,
     pub revision: u64,
@@ -284,6 +291,8 @@ impl Default for SharedSceneState {
             monitor_layout: Arc::new(Vec::new()),
             cursor: CursorState::default(),
             wallpaper_tint: [0.76, 0.87, 0.98],
+            wallpaper_backdrop: None,
+            live_backdrops: Arc::new(BTreeMap::new()),
             blow_away_seq: 0,
             snowball_pickup_seq: 0,
             snowball_release_seq: 0,
@@ -291,6 +300,8 @@ impl Default for SharedSceneState {
             last_click_pos: [0.0; 2],
             drop_icicles_seq: 0,
             regrow_icicles_seq: 0,
+            clear_condensation_seq: 0,
+            reset_desktop_ice_seq: 0,
             sound_tx: None,
             debug_visual: false,
             revision: 0,
@@ -310,6 +321,14 @@ impl SharedSceneState {
 
     pub fn regrow_all_icicles(&mut self) {
         self.regrow_icicles_seq = self.regrow_icicles_seq.wrapping_add(1);
+    }
+
+    pub fn clear_condensation(&mut self) {
+        self.clear_condensation_seq = self.clear_condensation_seq.wrapping_add(1);
+    }
+
+    pub fn reset_desktop_ice(&mut self) {
+        self.reset_desktop_ice_seq = self.reset_desktop_ice_seq.wrapping_add(1);
     }
 }
 

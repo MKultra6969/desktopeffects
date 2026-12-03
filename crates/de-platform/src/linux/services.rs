@@ -1,29 +1,42 @@
 //! Shared async service runtime for Linux backends (system tray, UPower battery watcher,
-//! ScreenSaver lock-state monitor, and periodic wallpaper shadow tint sampling).
+//! ScreenSaver lock-state monitor, and periodic wallpaper decoding + shadow-tint sampling).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use de_core::config::SceneConfig;
 use de_core::presets::PresetKind;
-use de_core::types::Language;
+use de_core::types::{BackdropImage, Language};
 use futures_util::StreamExt;
 use tokio::runtime::Runtime;
 use zbus::Connection;
 
 use super::power::spawn_power_monitor;
 use super::tray::{TrayHandle, spawn_tray_with_backoff};
-use super::wallpaper::sample_wallpaper_shadow_tint;
+use super::wallpaper::WallpaperWatcher;
 use crate::{OverlayEvent, PlatformError, TrayCommand};
 
-/// Hosts the background single-threaded Tokio runtime for D-Bus services (tray, UPower, bridges).
+const WALLPAPER_POLL_INTERVAL: Duration = Duration::from_secs(15);
+
+enum WallpaperMsg {
+    Tint([f32; 3]),
+    Image(BackdropImage),
+    Availability(bool),
+}
+
+/// Hosts the background single-threaded Tokio runtime for D-Bus services (tray, UPower, bridges)
+/// and the periodic mtime-cached desktop wallpaper watcher.
 pub struct LinuxServices {
     runtime: Arc<Runtime>,
     tray_handle: Arc<Mutex<TrayHandle>>,
     tray_rx: mpsc::Receiver<TrayCommand>,
     power_rx: mpsc::Receiver<bool>,
     lock_rx: mpsc::Receiver<bool>,
-    wallpaper_rx: mpsc::Receiver<[f32; 3]>,
+    wallpaper_rx: mpsc::Receiver<WallpaperMsg>,
+    wallpaper_stop: Arc<AtomicBool>,
+    wallpaper_initialized: bool,
+    has_wallpaper: bool,
 }
 
 impl LinuxServices {
@@ -41,12 +54,13 @@ impl LinuxServices {
         let (power_tx, power_rx) = mpsc::channel();
         let (lock_tx, lock_rx) = mpsc::channel();
         let (wallpaper_tx, wallpaper_rx) = mpsc::channel();
+        let wallpaper_stop = Arc::new(AtomicBool::new(false));
 
         let tray_handle =
             spawn_tray_with_backoff(&runtime, false, initial_preset, language, tray_tx);
         spawn_power_monitor(&runtime, power_tx);
         spawn_screensaver_monitor(&runtime, lock_tx);
-        spawn_wallpaper_sampler(wallpaper_tx);
+        spawn_wallpaper_watcher(Arc::clone(&wallpaper_stop), wallpaper_tx);
 
         Ok(Self {
             runtime,
@@ -55,11 +69,19 @@ impl LinuxServices {
             power_rx,
             lock_rx,
             wallpaper_rx,
+            wallpaper_stop,
+            wallpaper_initialized: false,
+            has_wallpaper: false,
         })
     }
 
     pub fn runtime(&self) -> &Arc<Runtime> {
         &self.runtime
+    }
+
+    /// Returns `(initialized, has_wallpaper)` reflecting the latest completed wallpaper poll.
+    pub fn wallpaper_state(&self) -> (bool, bool) {
+        (self.wallpaper_initialized, self.has_wallpaper)
     }
 
     pub fn sync_tray(&self, paused: bool, preset: PresetKind) {
@@ -96,9 +118,28 @@ impl LinuxServices {
         while let Ok(locked) = self.lock_rx.try_recv() {
             events.push(OverlayEvent::ScreenLockedChanged(locked));
         }
-        while let Ok(tint) = self.wallpaper_rx.try_recv() {
-            events.push(OverlayEvent::WallpaperTintUpdated(tint));
+        while let Ok(msg) = self.wallpaper_rx.try_recv() {
+            match msg {
+                WallpaperMsg::Tint(tint) => {
+                    events.push(OverlayEvent::WallpaperTintUpdated(tint));
+                }
+                WallpaperMsg::Image(image) => {
+                    self.wallpaper_initialized = true;
+                    self.has_wallpaper = true;
+                    events.push(OverlayEvent::WallpaperImageUpdated(image));
+                }
+                WallpaperMsg::Availability(available) => {
+                    self.wallpaper_initialized = true;
+                    self.has_wallpaper = available;
+                }
+            }
         }
+    }
+}
+
+impl Drop for LinuxServices {
+    fn drop(&mut self) {
+        self.wallpaper_stop.store(true, Ordering::SeqCst);
     }
 }
 
@@ -136,25 +177,38 @@ fn spawn_screensaver_monitor(runtime: &Runtime, tx: mpsc::Sender<bool>) {
     });
 }
 
-fn spawn_wallpaper_sampler(tx: mpsc::Sender<[f32; 3]>) {
+fn spawn_wallpaper_watcher(stop: Arc<AtomicBool>, tx: mpsc::Sender<WallpaperMsg>) {
     let _ = std::thread::Builder::new()
-        .name("de-wallpaper-tint".to_string())
+        .name("de-wallpaper-watcher".to_string())
         .spawn(move || {
-            let mut last_tint: Option<[f32; 3]> = None;
-            loop {
-                let tint = sample_wallpaper_shadow_tint();
-                let changed = last_tint.is_none_or(|prev| {
-                    (prev[0] - tint[0]).abs() > 0.01
-                        || (prev[1] - tint[1]).abs() > 0.01
-                        || (prev[2] - tint[2]).abs() > 0.01
-                });
-                if changed {
-                    last_tint = Some(tint);
-                    if tx.send(tint).is_err() {
+            let mut watcher = WallpaperWatcher::new();
+            let mut last_availability: Option<bool> = None;
+
+            while !stop.load(Ordering::Relaxed) {
+                let res = watcher.poll_wallpaper();
+                if let Some(tint) = res.shadow_tint
+                    && tx.send(WallpaperMsg::Tint(tint)).is_err()
+                {
+                    break;
+                }
+                if let Some(image) = res.backdrop
+                    && tx.send(WallpaperMsg::Image(image)).is_err()
+                {
+                    break;
+                }
+                if last_availability != Some(res.has_wallpaper) {
+                    last_availability = Some(res.has_wallpaper);
+                    if tx.send(WallpaperMsg::Availability(res.has_wallpaper)).is_err() {
                         break;
                     }
                 }
-                std::thread::sleep(Duration::from_secs(15));
+
+                let mut slept = Duration::ZERO;
+                while slept < WALLPAPER_POLL_INTERVAL && !stop.load(Ordering::Relaxed) {
+                    let step = (WALLPAPER_POLL_INTERVAL - slept).min(Duration::from_millis(250));
+                    std::thread::sleep(step);
+                    slept += step;
+                }
             }
         });
 }

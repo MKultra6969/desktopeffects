@@ -4,10 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+pipewire-capture = []
+
 [dependencies]
 anyhow.workspace = true
 de-core.workspace = true
 directories.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 notify-rust.workspace = true
 raw-window-handle.workspace = true
 serde.workspace = true
@@ -18,7 +23,6 @@ tracing.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 futures-util.workspace = true
 ksni.workspace = true
-png = "0.18"
 smithay-client-toolkit.workspace = true
 tokio.workspace = true
 wayland-client.workspace = true

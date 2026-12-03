@@ -1,34 +1,197 @@
-//! Lightweight desktop wallpaper shadow-tint sampler (every ~15 seconds).
-//!
-//! Reads the active KDE Plasma or GNOME wallpaper path/color and averages the bottom quarter
-//! of PNG images (or solid color configs) to produce a subtle `[r, g, b]` shadow tint for
-//! snowdrifts so they harmonize with the user's desktop background.
+//! Desktop wallpaper discovery, mtime-cached RGBA8 decoding (Tier 2 Liquid Glass),
+//! and lower-quarter shadow-tint sampling for Linux (KDE Plasma, GNOME, `~/.fehbg`, solid color).
 
-use std::fs::{self, File};
-use std::io::BufReader;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
-pub const DEFAULT_SHADOW_TINT: [f32; 3] = [0.76, 0.87, 0.98];
+use de_core::types::BackdropImage;
+
+pub use crate::windows::backdrop::{
+    DEFAULT_SHADOW_TINT, DecodedWallpaper, compute_bottom_quarter_rgb, decode_wallpaper_bytes,
+    decode_wallpaper_file, harmonize_shadow_tint, tint_changed,
+};
+
+/// Discovered desktop wallpaper source on Linux.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WallpaperSource {
+    ImageFile(PathBuf),
+    SolidColor([f32; 3]),
+    None,
+}
+
+/// Output of a single `WallpaperWatcher::poll_wallpaper` tick.
+#[derive(Debug, Clone)]
+pub struct WallpaperPollResult {
+    /// Emitted when the harmonized lower-quarter shadow tint changed (or on initial sample).
+    pub shadow_tint: Option<[f32; 3]>,
+    /// Emitted when a wallpaper image was newly discovered or its file mtime changed.
+    pub backdrop: Option<BackdropImage>,
+    /// Whether a valid decoded wallpaper image is currently active.
+    pub has_wallpaper: bool,
+}
+
+/// Stateful wallpaper poller with `(PathBuf, Option<SystemTime>)` mtime caching so unchanged
+/// wallpaper files are never re-read or re-decoded.
+#[derive(Debug, Default)]
+pub struct WallpaperWatcher {
+    cached_key: Option<(PathBuf, Option<SystemTime>)>,
+    last_tint: Option<[f32; 3]>,
+    has_wallpaper: bool,
+    revision: u64,
+}
+
+impl WallpaperWatcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Discovers the active desktop wallpaper and decodes it only if the path or mtime changed.
+    pub fn poll_wallpaper(&mut self) -> WallpaperPollResult {
+        let source = discover_wallpaper_source();
+        self.poll_source(source)
+    }
+
+    /// Processes a pre-discovered `WallpaperSource` (separated for deterministic unit testing).
+    pub fn poll_source(&mut self, source: WallpaperSource) -> WallpaperPollResult {
+        match source {
+            WallpaperSource::ImageFile(path) => {
+                let mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+                let key = (path.clone(), mtime);
+                if self.cached_key.as_ref() == Some(&key) && self.has_wallpaper {
+                    return WallpaperPollResult {
+                        shadow_tint: None,
+                        backdrop: None,
+                        has_wallpaper: true,
+                    };
+                }
+
+                self.revision = self.revision.saturating_add(1);
+                if let Some(decoded) = decode_wallpaper_file(&path, self.revision) {
+                    self.cached_key = Some(key);
+                    self.has_wallpaper = true;
+                    let shadow_tint = if tint_changed(self.last_tint, decoded.shadow_tint) {
+                        self.last_tint = Some(decoded.shadow_tint);
+                        Some(decoded.shadow_tint)
+                    } else {
+                        None
+                    };
+                    return WallpaperPollResult {
+                        shadow_tint,
+                        backdrop: Some(decoded.image),
+                        has_wallpaper: true,
+                    };
+                }
+
+                // Decode failed: fall back cleanly without crashing.
+                self.cached_key = None;
+                self.has_wallpaper = false;
+                let shadow_tint = if self.last_tint.is_none() {
+                    self.last_tint = Some(DEFAULT_SHADOW_TINT);
+                    Some(DEFAULT_SHADOW_TINT)
+                } else {
+                    None
+                };
+                WallpaperPollResult {
+                    shadow_tint,
+                    backdrop: None,
+                    has_wallpaper: false,
+                }
+            }
+            WallpaperSource::SolidColor(rgb) => {
+                self.cached_key = None;
+                self.has_wallpaper = false;
+                let tint = harmonize_shadow_tint(rgb);
+                let shadow_tint = if tint_changed(self.last_tint, tint) {
+                    self.last_tint = Some(tint);
+                    Some(tint)
+                } else {
+                    None
+                };
+                WallpaperPollResult {
+                    shadow_tint,
+                    backdrop: None,
+                    has_wallpaper: false,
+                }
+            }
+            WallpaperSource::None => {
+                self.cached_key = None;
+                self.has_wallpaper = false;
+                let shadow_tint = if self.last_tint.is_none() {
+                    self.last_tint = Some(DEFAULT_SHADOW_TINT);
+                    Some(DEFAULT_SHADOW_TINT)
+                } else {
+                    None
+                };
+                WallpaperPollResult {
+                    shadow_tint,
+                    backdrop: None,
+                    has_wallpaper: false,
+                }
+            }
+        }
+    }
+}
 
 /// Attempts to sample the lower-quarter tint of the current desktop wallpaper.
 /// Falls back to `DEFAULT_SHADOW_TINT` if unavailable or unsupported format.
 pub fn sample_wallpaper_shadow_tint() -> [f32; 3] {
-    if let Some(tint) = sample_kde_wallpaper_tint() {
-        return tint;
+    match discover_wallpaper_source() {
+        WallpaperSource::ImageFile(path) => decode_wallpaper_file(&path, 1)
+            .map(|d| d.shadow_tint)
+            .unwrap_or(DEFAULT_SHADOW_TINT),
+        WallpaperSource::SolidColor(rgb) => harmonize_shadow_tint(rgb),
+        WallpaperSource::None => DEFAULT_SHADOW_TINT,
     }
-    if let Some(tint) = sample_gnome_wallpaper_tint() {
-        return tint;
-    }
-    DEFAULT_SHADOW_TINT
 }
 
-fn sample_kde_wallpaper_tint() -> Option<[f32; 3]> {
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+/// Backwards-compatible alias for `sample_wallpaper_shadow_tint`.
+pub fn detect_wallpaper_tint() -> [f32; 3] {
+    sample_wallpaper_shadow_tint()
+}
+
+/// Discovers the current Linux desktop wallpaper file or solid color across KDE, GNOME, and `~/.fehbg`.
+pub fn discover_wallpaper_source() -> WallpaperSource {
+    let mut fallback_color: Option<[f32; 3]> = None;
+
+    match discover_kde_wallpaper() {
+        WallpaperSource::ImageFile(p) => return WallpaperSource::ImageFile(p),
+        WallpaperSource::SolidColor(c) => fallback_color = Some(c),
+        WallpaperSource::None => {}
+    }
+
+    match discover_gnome_wallpaper() {
+        WallpaperSource::ImageFile(p) => return WallpaperSource::ImageFile(p),
+        WallpaperSource::SolidColor(c) => {
+            if fallback_color.is_none() {
+                fallback_color = Some(c);
+            }
+        }
+        WallpaperSource::None => {}
+    }
+
+    if let Some(p) = discover_fehbg_wallpaper() {
+        return WallpaperSource::ImageFile(p);
+    }
+
+    match fallback_color {
+        Some(c) => WallpaperSource::SolidColor(c),
+        None => WallpaperSource::None,
+    }
+}
+
+fn discover_kde_wallpaper() -> WallpaperSource {
+    let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    else {
+        return WallpaperSource::None;
+    };
     let appletsrc = config_home.join("plasma-org.kde.plasma.desktop-appletsrc");
-    let text = fs::read_to_string(appletsrc).ok()?;
+    let Ok(text) = fs::read_to_string(appletsrc) else {
+        return WallpaperSource::None;
+    };
 
     let mut image_candidate: Option<String> = None;
     let mut color_candidate: Option<String> = None;
@@ -44,7 +207,7 @@ fn sample_kde_wallpaper_tint() -> Option<[f32; 3]> {
             continue;
         }
         if let Some(val) = line.strip_prefix("Image=") {
-            let trimmed = val.trim().trim_start_matches("file://");
+            let trimmed = val.trim();
             if !trimmed.is_empty() {
                 image_candidate = Some(trimmed.to_string());
             }
@@ -56,22 +219,49 @@ fn sample_kde_wallpaper_tint() -> Option<[f32; 3]> {
         }
     }
 
-    if let Some(path_str) = image_candidate {
-        let path = resolve_kde_image_path(Path::new(&path_str));
-        if let Some(p) = path
-            && let Some(rgb) = sample_png_bottom_quarter(&p)
-        {
-            return Some(harmonize_shadow_tint(rgb));
-        }
+    if let Some(raw_path) = image_candidate
+        && let Some(decoded_path) = decode_file_uri(&raw_path)
+        && let Some(resolved) = resolve_kde_image_path(&decoded_path)
+    {
+        return WallpaperSource::ImageFile(resolved);
     }
 
     if let Some(col_str) = color_candidate
         && let Some(rgb) = parse_rgb_string(&col_str)
     {
-        return Some(harmonize_shadow_tint(rgb));
+        return WallpaperSource::SolidColor(rgb);
     }
 
-    None
+    WallpaperSource::None
+}
+
+fn is_supported_wallpaper_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("png")
+                || ext.eq_ignore_ascii_case("jpg")
+                || ext.eq_ignore_ascii_case("jpeg")
+                || ext.eq_ignore_ascii_case("webp")
+        })
+}
+
+fn pick_largest_image_in_dir(dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut best: Option<(u64, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if is_supported_wallpaper_ext(&p)
+            && let Ok(meta) = p.metadata()
+            && meta.is_file()
+        {
+            let len = meta.len();
+            if best.as_ref().is_none_or(|(b, _)| len > *b) {
+                best = Some((len, p));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 fn resolve_kde_image_path(path: &Path) -> Option<PathBuf> {
@@ -79,35 +269,32 @@ fn resolve_kde_image_path(path: &Path) -> Option<PathBuf> {
         return Some(path.to_path_buf());
     }
     if path.is_dir() {
-        // KDE wallpaper packages place images inside `contents/images/`.
-        let images_dir = path.join("contents/images");
-        if let Ok(entries) = fs::read_dir(&images_dir) {
-            let mut best: Option<(u64, PathBuf)> = None;
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
-                    && let Ok(meta) = p.metadata()
-                {
-                    let len = meta.len();
-                    if best.as_ref().is_none_or(|(b, _)| len > *b) {
-                        best = Some((len, p));
-                    }
-                }
-            }
-            if let Some((_, p)) = best {
-                return Some(p);
-            }
+        // KDE wallpaper packages store PNG/JPEG/WebP variants inside `contents/images/`.
+        if let Some(p) = pick_largest_image_in_dir(&path.join("contents/images")) {
+            return Some(p);
+        }
+        if let Some(p) = pick_largest_image_in_dir(&path.join("contents/images_dark")) {
+            return Some(p);
         }
     }
     None
 }
 
-fn sample_gnome_wallpaper_tint() -> Option<[f32; 3]> {
+fn query_gsettings_background(key: &str) -> Option<String> {
+    let out = Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.background", key])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+fn discover_gnome_wallpaper() -> WallpaperSource {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     if !desktop.to_ascii_lowercase().contains("gnome") {
-        return None;
+        return WallpaperSource::None;
     }
 
     let scheme = Command::new("gsettings")
@@ -116,116 +303,141 @@ fn sample_gnome_wallpaper_tint() -> Option<[f32; 3]> {
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .unwrap_or_default();
-    let key = if scheme.contains("prefer-dark") {
-        "picture-uri-dark"
+
+    let keys: &[&str] = if scheme.contains("prefer-dark") {
+        &["picture-uri-dark", "picture-uri"]
     } else {
-        "picture-uri"
+        &["picture-uri", "picture-uri-dark"]
     };
 
-    if let Ok(out) = Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.background", key])
-        .output()
-        && out.status.success()
-        && let Ok(raw) = String::from_utf8(out.stdout)
-    {
-        let trimmed = raw.trim().trim_matches('\'').trim_start_matches("file://");
-        if !trimmed.is_empty()
-            && let Some(rgb) = sample_png_bottom_quarter(Path::new(trimmed))
+    for key in keys {
+        if let Some(raw) = query_gsettings_background(key)
+            && let Some(path) = decode_file_uri(&raw)
+            && path.is_file()
         {
-            return Some(harmonize_shadow_tint(rgb));
+            return WallpaperSource::ImageFile(path);
         }
     }
 
-    if let Ok(out) = Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.background", "primary-color"])
-        .output()
-        && out.status.success()
-        && let Ok(raw) = String::from_utf8(out.stdout)
+    if let Some(raw) = query_gsettings_background("primary-color")
         && let Some(rgb) = parse_rgb_string(raw.trim().trim_matches('\''))
     {
-        return Some(harmonize_shadow_tint(rgb));
+        return WallpaperSource::SolidColor(rgb);
     }
 
+    WallpaperSource::None
+}
+
+fn discover_fehbg_wallpaper() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let fehbg = home.join(".fehbg");
+    let text = fs::read_to_string(fehbg).ok()?;
+    let path = parse_fehbg_path(&text)?;
+    path.is_file().then_some(path)
+}
+
+/// Extracts the wallpaper file path from a `~/.fehbg` shell script generated by `feh`.
+pub fn parse_fehbg_path(contents: &str) -> Option<PathBuf> {
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let tokens = split_shell_tokens(line);
+        if tokens.first().is_none_or(|t| !t.ends_with("feh")) {
+            continue;
+        }
+        for tok in tokens.iter().skip(1).rev() {
+            if !tok.starts_with('-') && !tok.is_empty() {
+                return Some(PathBuf::from(tok));
+            }
+        }
+    }
     None
 }
 
-/// Decodes a PNG and averages its lower quarter into `[r, g, b]` in `0.0..=1.0`.
-pub fn sample_png_bottom_quarter(path: &Path) -> Option<[f32; 3]> {
-    let ext = path.extension()?.to_str()?;
-    if !ext.eq_ignore_ascii_case("png") {
-        return None;
-    }
-    let file = File::open(path).ok()?;
-    let mut decoder = png::Decoder::new(BufReader::new(file));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().ok()?;
-    let info = reader.info().clone();
-    let buf_size = reader.output_buffer_size()?;
-    // Guard against absurdly huge files in memory.
-    if buf_size > 64 * 1024 * 1024 {
-        return None;
-    }
-    let mut buf = vec![0u8; buf_size];
-    let frame = reader.next_frame(&mut buf).ok()?;
-    let bytes = &buf[..frame.buffer_size()];
-    let w = frame.width as usize;
-    let h = frame.height as usize;
-    if w == 0 || h == 0 {
-        return None;
-    }
+fn split_shell_tokens(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
 
-    let channels = match info.color_type {
-        png::ColorType::Rgb => 3,
-        png::ColorType::Rgba => 4,
-        png::ColorType::Grayscale => 1,
-        png::ColorType::GrayscaleAlpha => 2,
-        png::ColorType::Indexed => return None,
-    };
-
-    let y_start = (h * 3) / 4;
-    let step_x = (w / 64).max(1);
-    let step_y = ((h - y_start) / 16).max(1);
-    let stride = w * channels;
-
-    let mut sum = [0.0f64; 3];
-    let mut count = 0u64;
-
-    for y in (y_start..h).step_by(step_y) {
-        let row = &bytes[y * stride..(y + 1) * stride];
-        for x in (0..w).step_by(step_x) {
-            let idx = x * channels;
-            let (r, g, b) = match channels {
-                1 => {
-                    let v = row[idx] as f64 / 255.0;
-                    (v, v, v)
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '\\' if !in_single => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
                 }
-                2 => {
-                    let v = row[idx] as f64 / 255.0;
-                    (v, v, v)
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
                 }
-                3 | 4 => (
-                    row[idx] as f64 / 255.0,
-                    row[idx + 1] as f64 / 255.0,
-                    row[idx + 2] as f64 / 255.0,
-                ),
-                _ => continue,
-            };
-            sum[0] += r;
-            sum[1] += g;
-            sum[2] += b;
-            count += 1;
+            }
+            _ => cur.push(c),
         }
     }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
 
-    if count == 0 {
+/// Decodes a `file://` URI (with `%XX` percent-encoding) or a plain filesystem path into `PathBuf`.
+pub fn decode_file_uri(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_matches(|c| c == '\'' || c == '"').trim();
+    if trimmed.is_empty() {
         return None;
     }
 
-    Some([
-        (sum[0] / count as f64) as f32,
-        (sum[1] / count as f64) as f32,
-        (sum[2] / count as f64) as f32,
-    ])
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+        let decoded = percent_decode(path_part);
+        if decoded.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(decoded))
+        }
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes a PNG/JPEG/WebP image and averages its lower quarter into `[r, g, b]` in `0.0..=1.0`.
+pub fn sample_png_bottom_quarter(path: &Path) -> Option<[f32; 3]> {
+    let decoded = decode_wallpaper_file(path, 1)?;
+    compute_bottom_quarter_rgb(decoded.image.width, decoded.image.height, &decoded.image.rgba8)
 }
 
 /// Parses `#RRGGBB` or `R,G,B` (0..255) into `[r, g, b]` in `0.0..=1.0`.
@@ -249,27 +461,94 @@ pub fn parse_rgb_string(raw: &str) -> Option<[f32; 3]> {
     None
 }
 
-/// Blends the raw wallpaper sample with snow's natural cool ice shadow so drifts stay bright
-/// and crisp while subtly harmonizing with the wallpaper hue.
-pub fn harmonize_shadow_tint(sample: [f32; 3]) -> [f32; 3] {
-    let lum = 0.2126 * sample[0] + 0.7152 * sample[1] + 0.0722 * sample[2];
-    let lift = if lum < 0.45 { 0.45 - lum } else { 0.0 };
-    [
-        (DEFAULT_SHADOW_TINT[0] * 0.62 + (sample[0] + lift * 0.55) * 0.38).clamp(0.52, 0.96),
-        (DEFAULT_SHADOW_TINT[1] * 0.62 + (sample[1] + lift * 0.60) * 0.38).clamp(0.58, 0.98),
-        (DEFAULT_SHADOW_TINT[2] * 0.62 + (sample[2] + lift * 0.65) * 0.38).clamp(0.68, 1.00),
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{ImageFormat, Rgba, RgbaImage};
 
     #[test]
     fn parses_hex_and_csv_colors_and_harmonizes() {
-        assert_eq!(parse_rgb_string("#ff0080").map(|c| (c[0] * 255.0).round() as u8), Some(255));
-        assert_eq!(parse_rgb_string("30, 60, 120").map(|c| (c[2] * 255.0).round() as u8), Some(120));
+        assert_eq!(
+            parse_rgb_string("#ff0080").map(|c| (c[0] * 255.0).round() as u8),
+            Some(255)
+        );
+        assert_eq!(
+            parse_rgb_string("30, 60, 120").map(|c| (c[2] * 255.0).round() as u8),
+            Some(120)
+        );
         let tint = harmonize_shadow_tint([0.1, 0.1, 0.2]);
         assert!(tint[0] >= 0.52 && tint[2] >= 0.68);
+    }
+
+    #[test]
+    fn percent_decodes_file_uris_with_spaces_and_unicode() {
+        assert_eq!(
+            decode_file_uri("'file:///home/user/My%20Wallpapers/snow%201.jpg'"),
+            Some(PathBuf::from("/home/user/My Wallpapers/snow 1.jpg"))
+        );
+        assert_eq!(
+            decode_file_uri("file://localhost/tmp/%D1%81%D0%BD%D0%B5%D0%B3.webp"),
+            Some(PathBuf::from("/tmp/снег.webp"))
+        );
+        // Plain filesystem path without file:// keeps literal percent characters intact.
+        assert_eq!(
+            decode_file_uri("/home/user/100%snow.png"),
+            Some(PathBuf::from("/home/user/100%snow.png"))
+        );
+        assert_eq!(decode_file_uri("   "), None);
+    }
+
+    #[test]
+    fn parses_fehbg_wallpaper_paths() {
+        let fehbg = "#!/bin/sh\nfeh --no-fehbg --bg-fill '/home/user/My Wallpapers/winter 01.jpg'\n";
+        assert_eq!(
+            parse_fehbg_path(fehbg),
+            Some(PathBuf::from("/home/user/My Wallpapers/winter 01.jpg"))
+        );
+    }
+
+    #[test]
+    fn watcher_caches_unchanged_file_by_mtime_and_reloads_on_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "de_wp_watcher_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let file_a = dir.join("wall_a.png");
+        let file_b = dir.join("wall_b.jpg");
+
+        let img_a = RgbaImage::from_pixel(64, 64, Rgba([40, 80, 200, 255]));
+        img_a.save_with_format(&file_a, ImageFormat::Png).unwrap();
+
+        let img_b = RgbaImage::from_pixel(64, 64, Rgba([220, 120, 40, 255]));
+        image::DynamicImage::ImageRgba8(img_b)
+            .to_rgb8()
+            .save_with_format(&file_b, ImageFormat::Jpeg)
+            .unwrap();
+
+        let mut watcher = WallpaperWatcher::new();
+
+        // First poll decodes and returns revision 1.
+        let r1 = watcher.poll_source(WallpaperSource::ImageFile(file_a.clone()));
+        assert!(r1.has_wallpaper);
+        assert!(r1.shadow_tint.is_some());
+        let b1 = r1.backdrop.expect("first poll should decode wallpaper");
+        assert_eq!(b1.revision, 1);
+        assert_eq!((b1.width, b1.height), (64, 64));
+
+        // Second poll of same file with unchanged mtime hits cache (0 decodes).
+        let r2 = watcher.poll_source(WallpaperSource::ImageFile(file_a.clone()));
+        assert!(r2.has_wallpaper);
+        assert!(r2.backdrop.is_none());
+        assert!(r2.shadow_tint.is_none());
+
+        // Switching to a new wallpaper file decodes and increments revision monotonically.
+        let r3 = watcher.poll_source(WallpaperSource::ImageFile(file_b.clone()));
+        assert!(r3.has_wallpaper);
+        let b3 = r3.backdrop.expect("new wallpaper should decode");
+        assert_eq!(b3.revision, 2);
+        assert!(r3.shadow_tint.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

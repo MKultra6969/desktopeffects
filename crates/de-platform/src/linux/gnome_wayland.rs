@@ -35,6 +35,7 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1:
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
+use super::backdrop_capture::{LinuxBackdropCapture, LinuxCaptureCapability};
 use super::gnome_bridge::{GnomeBridgeHandle, GnomeBridgeUpdate};
 use super::services::LinuxServices;
 use super::wayland_common::{
@@ -192,6 +193,7 @@ pub struct GnomeWaylandOverlayBackend {
     services: LinuxServices,
     gnome_rx: mpsc::Receiver<GnomeBridgeUpdate>,
     gnome_bridge: Option<GnomeBridgeHandle>,
+    backdrop_capture: LinuxBackdropCapture,
 }
 
 impl GnomeWaylandOverlayBackend {
@@ -252,6 +254,10 @@ impl GnomeWaylandOverlayBackend {
         );
 
         let services = LinuxServices::start(initial_preset, language)?;
+        let backdrop_capture = LinuxBackdropCapture::new(
+            LinuxCaptureCapability::GnomeWayland,
+            Some(services.runtime().clone()),
+        );
         let (gnome_tx, gnome_rx) = mpsc::channel();
         let gnome_bridge = match GnomeBridgeHandle::start(services.runtime(), gnome_tx, language) {
             Ok(bridge) => Some(bridge),
@@ -272,6 +278,7 @@ impl GnomeWaylandOverlayBackend {
             services,
             gnome_rx,
             gnome_bridge,
+            backdrop_capture,
         })
     }
 }
@@ -318,6 +325,9 @@ impl OverlayBackend for GnomeWaylandOverlayBackend {
             }
         }
         self.services.drain_events(&mut events);
+        let (wp_init, has_wp) = self.services.wallpaper_state();
+        self.backdrop_capture.set_wallpaper_state(wp_init, has_wp);
+        self.backdrop_capture.drain_events(&mut events);
         Ok(events)
     }
 
@@ -338,6 +348,15 @@ impl OverlayBackend for GnomeWaylandOverlayBackend {
         if let Some(bridge) = &self.gnome_bridge {
             bridge.set_language(language);
         }
+    }
+
+    fn set_show_in_screenshots(&mut self, show: bool) {
+        self.backdrop_capture.set_show_in_screenshots(show);
+    }
+
+    fn set_live_capture(&mut self, enabled: bool, fps: u32, show_in_screenshots: bool) {
+        self.backdrop_capture
+            .set_live_capture(enabled, fps, show_in_screenshots);
     }
 
     fn ack_surface_destroyed(&mut self, monitor_id: u64) {

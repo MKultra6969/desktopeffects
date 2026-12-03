@@ -40,6 +40,7 @@ struct KWinBridgeState {
 struct KWinBridgeIface {
     state: Arc<Mutex<KWinBridgeState>>,
     show_in_screenshots: Arc<AtomicBool>,
+    exclude_from_capture_supported: Arc<AtomicBool>,
 }
 
 #[interface(name = "org.desktopeffects.KWinBridge")]
@@ -56,6 +57,9 @@ impl KWinBridgeIface {
                 return show;
             }
         };
+
+        self.exclude_from_capture_supported
+            .store(payload.exclude_from_capture_supported, Ordering::Relaxed);
 
         let mut guard = self.state.lock().expect("KWinBridgeState mutex poisoned");
         let now = Instant::now();
@@ -95,6 +99,7 @@ pub struct KWinBridgeHandle {
     script_id: Option<i32>,
     script_path: PathBuf,
     show_in_screenshots: Arc<AtomicBool>,
+    exclude_from_capture_supported: Arc<AtomicBool>,
 }
 
 impl KWinBridgeHandle {
@@ -109,6 +114,8 @@ impl KWinBridgeHandle {
 
         let show_in_screenshots = Arc::new(AtomicBool::new(false));
         let show_clone = Arc::clone(&show_in_screenshots);
+        let exclude_from_capture_supported = Arc::new(AtomicBool::new(false));
+        let exclude_clone = Arc::clone(&exclude_from_capture_supported);
         let state = Arc::new(Mutex::new(KWinBridgeState {
             prev_cursor: CursorState::default(),
             last_update: Instant::now(),
@@ -124,6 +131,7 @@ impl KWinBridgeHandle {
                     KWinBridgeIface {
                         state,
                         show_in_screenshots: show_clone,
+                        exclude_from_capture_supported: exclude_clone,
                     },
                 )
                 .build()
@@ -149,11 +157,18 @@ impl KWinBridgeHandle {
             script_id: Some(script_id),
             script_path,
             show_in_screenshots,
+            exclude_from_capture_supported,
         })
     }
 
     pub fn set_show_in_screenshots(&self, show: bool) {
         self.show_in_screenshots.store(show, Ordering::Relaxed);
+    }
+
+    /// Returns `true` once `kwin_script.js` confirmed that `window.excludeFromCapture`
+    /// is exposed by the running KWin compositor for our overlay windows.
+    pub fn exclude_from_capture_supported(&self) -> bool {
+        self.exclude_from_capture_supported.load(Ordering::Relaxed)
     }
 
     /// Explicitly stops and unloads the KWin script.

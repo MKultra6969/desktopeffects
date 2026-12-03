@@ -17,6 +17,7 @@ use glam::Vec2;
 
 const MAX_WINDOW_ICICLES: usize = 48;
 const MAX_DROPS: usize = 8;
+const MAX_WINDOW_DROPS: usize = 6;
 const MAX_DEBRIS: usize = 256;
 const TOP_GRAVITY: f32 = 980.0;
 const WINDOW_GRAVITY: f32 = 940.0;
@@ -120,7 +121,7 @@ pub struct GpuDebrisInstance {
     pub tint: f32,
 }
 
-/// Per-pass uniforms. 32 bytes.
+/// Per-pass uniforms. 48 bytes (16-byte aligned).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct IciclePassUniforms {
@@ -131,6 +132,9 @@ pub struct IciclePassUniforms {
     pub garland_enabled: u32,
     pub premultiplied: u32,
     pub _pad: u32,
+    pub time_of_day_tint: f32,
+    pub time_of_day_hour: f32,
+    pub _pad1: [f32; 2],
 }
 
 /// A shattered icicle hitting a window top edge or the monitor floor.
@@ -144,11 +148,24 @@ pub struct IcicleImpact {
     pub crater_width: f32,
 }
 
-/// Stereo-relevant sound requests produced during a step.
+/// A falling icicle drop hitting a visible window top edge or the monitor floor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IcicleDropHit {
+    /// Monitor-local logical pixels.
+    pub x: f32,
+    pub y: f32,
+    /// Hit window ID, or `None` when hitting the monitor floor.
+    pub window_id: Option<u64>,
+    /// Drop radius in logical pixels.
+    pub radius: f32,
+}
+
+/// Stereo-relevant sound requests and surface impact events produced during a step.
 #[derive(Debug, Clone, Default)]
 pub struct IciclesOutput {
     pub sounds: Vec<SoundEvent>,
     pub impacts: Vec<IcicleImpact>,
+    pub drop_hits: Vec<IcicleDropHit>,
 }
 
 /// Feature flags for one monitor.
@@ -222,6 +239,7 @@ pub struct TopIcicle {
 
 #[derive(Clone, Copy, Debug)]
 pub struct WindowIcicle {
+    pub id: u64,
     pub window_id: u64,
     pub offset_x: f32,
     pub anchor_x: f32,
@@ -234,6 +252,7 @@ pub struct WindowIcicle {
     pub wobble_angle: f32,
     pub wobble_vel: f32,
     pub crack: f32,
+    pub water_run: f32,
     pub z_order: u32,
     pub falling: bool,
     pub fall_x: f32,
@@ -246,9 +265,18 @@ pub struct WindowIcicle {
     pub fall_length: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropSource {
+    Top(usize),
+    /// `(window_id, window_icicle_id)` — stable across `swap_remove` on `window_icicles`.
+    Window(u64, u64),
+}
+
 #[derive(Clone, Copy, Debug)]
 struct DropSim {
-    icicle: usize,
+    source: DropSource,
+    /// Source window Z-order (`u32::MAX` for top-of-screen icicles).
+    source_z_order: u32,
     x: f32,
     y: f32,
     vx: f32,
@@ -331,7 +359,9 @@ pub struct IciclesSim {
     debris_instances: Vec<GpuDebrisInstance>,
     sounds: Vec<SoundEvent>,
     impacts: Vec<IcicleImpact>,
+    drop_hits: Vec<IcicleDropHit>,
     window_motion: HashMap<u64, WindowMotion>,
+    next_window_icicle_id: u64,
     rng: Rng,
     time: f32,
     initialized: bool,
@@ -365,7 +395,9 @@ impl IciclesSim {
             debris_instances: Vec::new(),
             sounds: Vec::new(),
             impacts: Vec::new(),
+            drop_hits: Vec::new(),
             window_motion: HashMap::new(),
+            next_window_icicle_id: 1,
             rng: Rng::new(seed),
             time: 0.0,
             initialized: false,
@@ -388,6 +420,7 @@ impl IciclesSim {
         self.debris_instances.clear();
         self.sounds.clear();
         self.impacts.clear();
+        self.drop_hits.clear();
         self.window_motion.clear();
         self.initialized = false;
         self.window_spawn_timer = 0.0;
@@ -422,6 +455,10 @@ impl IciclesSim {
         &self.impacts
     }
 
+    pub fn drop_hits(&self) -> &[IcicleDropHit] {
+        &self.drop_hits
+    }
+
     pub fn top_icicles(&self) -> &[TopIcicle] {
         &self.top_icicles
     }
@@ -434,8 +471,19 @@ impl IciclesSim {
         self.time
     }
 
-    /// Uniform data for binding 0, using physical monitor dimensions.
-    pub fn uniforms(&self, monitor: &MonitorInfo, premultiplied: bool) -> IciclePassUniforms {
+    /// Uniform data for binding 0, using physical monitor dimensions and time-of-day tinting.
+    pub fn uniforms_with_tod(
+        &self,
+        monitor: &MonitorInfo,
+        premultiplied: bool,
+        time_of_day_tint: f32,
+        time_of_day_hour: f32,
+    ) -> IciclePassUniforms {
+        let hour = if time_of_day_hour.is_finite() {
+            time_of_day_hour.rem_euclid(24.0)
+        } else {
+            12.0
+        };
         IciclePassUniforms {
             screen_size: [monitor.width as f32, monitor.height as f32],
             dpi_scale: monitor.scale_factor.max(0.25),
@@ -444,6 +492,58 @@ impl IciclesSim {
             garland_enabled: u32::from(self.garland_enabled),
             premultiplied: u32::from(premultiplied),
             _pad: 0,
+            time_of_day_tint: time_of_day_tint.clamp(0.0, 1.0),
+            time_of_day_hour: hour,
+            _pad1: [0.0; 2],
+        }
+    }
+
+    /// Uniform data for binding 0, using physical monitor dimensions (neutral noon lighting).
+    pub fn uniforms(&self, monitor: &MonitorInfo, premultiplied: bool) -> IciclePassUniforms {
+        self.uniforms_with_tod(monitor, premultiplied, 0.0, 12.0)
+    }
+
+    /// Spawns fine ice shavings and frosty dust into the debris pool (e.g. when
+    /// scratching desktop ice). Strictly respects `MAX_DEBRIS`.
+    pub fn spawn_ice_dust(&mut self, pos_logical: Vec2, vel_logical: Vec2, intensity: f32) {
+        let intensity = intensity.clamp(0.0, 2.0);
+        if intensity <= 0.01 {
+            return;
+        }
+        let count = ((2.0 + intensity * 4.0).round() as usize).clamp(1, 8);
+        let base_vel = vel_logical.clamp_length_max(420.0) * 0.22;
+        let size_boost = 0.75 + 0.35 * intensity.min(1.0);
+        for i in 0..count {
+            let jitter_x = self.rng.range(-5.0, 5.0);
+            let jitter_y = self.rng.range(-5.0, 5.0);
+            let vx = base_vel.x + self.rng.range(-65.0, 65.0);
+            let vy = base_vel.y - self.rng.range(18.0, 75.0);
+            let is_shard = i % 3 != 0;
+            let (kind, radius, max_age, tint) = if is_shard {
+                (
+                    DebrisKind::IceShard,
+                    self.rng.range(1.2, 2.6) * size_boost,
+                    self.rng.range(0.28, 0.62),
+                    self.rng.range(0.65, 1.0),
+                )
+            } else {
+                (
+                    DebrisKind::SnowMist,
+                    self.rng.range(2.2, 4.4) * size_boost,
+                    self.rng.range(0.24, 0.52),
+                    self.rng.range(0.70, 0.94),
+                )
+            };
+            self.spawn_debris(
+                pos_logical.x + jitter_x,
+                pos_logical.y + jitter_y,
+                vx,
+                vy,
+                radius,
+                max_age,
+                kind,
+                tint,
+            );
         }
     }
 
@@ -509,43 +609,68 @@ impl IciclesSim {
     ) -> IciclesOutput {
         self.sounds.clear();
         self.impacts.clear();
+        self.drop_hits.clear();
         self.opacity = cfg.opacity;
         self.garland_enabled = cfg.garland_enabled;
 
         let dt = dt.clamp(0.0, 0.1);
-        if !cfg.enabled || monitor.width == 0 || monitor.height == 0 {
+        if monitor.width == 0 || monitor.height == 0 {
             self.clear();
+            return IciclesOutput::default();
+        }
+
+        let screen_on = cfg.enabled && cfg.screen_icicles_enabled;
+        let window_on = cfg.window_icicles_enabled && (cfg.enabled || !cfg.screen_icicles_enabled);
+
+        if !screen_on && !window_on {
+            self.top_icicles.clear();
+            self.window_icicles.clear();
+            self.drops.clear();
+            self.icicle_instances.clear();
+            self.drop_instances.clear();
+            self.window_motion.clear();
+            self.initialized = false;
+            self.window_spawn_timer = 0.0;
+            self.max_len_hint = 0.0;
+            self.screen_enabled_hint = false;
+            if !self.debris.is_empty() {
+                self.time += dt;
+                self.update_debris(monitor, windows, dt);
+            } else {
+                self.debris_instances.clear();
+            }
             return IciclesOutput::default();
         }
 
         self.time += dt;
         let w = monitor.logical_width().max(1.0);
         let max_len = cfg.max_length_px.clamp(6.0, 200.0);
-        if self.screen_enabled_hint != cfg.screen_icicles_enabled {
-            self.screen_enabled_hint = cfg.screen_icicles_enabled;
-            if cfg.screen_icicles_enabled {
+        if self.screen_enabled_hint != screen_on {
+            self.screen_enabled_hint = screen_on;
+            if screen_on {
                 self.max_len_hint = max_len;
                 self.rebuild_top_icicles(monitor, max_len);
                 self.initialized = true;
             } else {
                 self.top_icicles.clear();
-                self.drops.clear();
+                self.drops
+                    .retain(|d| matches!(d.source, DropSource::Window(_, _)));
             }
         }
-        if cfg.screen_icicles_enabled
-            && (!self.initialized || (self.width_hint - w).abs() > w * 0.02)
-        {
+        if screen_on && (!self.initialized || (self.width_hint - w).abs() > w * 0.02) {
             self.max_len_hint = max_len;
             self.rebuild_top_icicles(monitor, max_len);
             self.initialized = true;
-        } else if cfg.screen_icicles_enabled && (self.max_len_hint - max_len).abs() > 0.5 {
+        } else if (self.max_len_hint - max_len).abs() > 0.5 {
             let scale = if self.max_len_hint > 0.0 {
                 max_len / self.max_len_hint
             } else {
                 1.0
             };
             self.max_len_hint = max_len;
-            self.rebuild_top_icicles(monitor, max_len);
+            if screen_on {
+                self.rebuild_top_icicles(monitor, max_len);
+            }
             for wi in &mut self.window_icicles {
                 wi.base_length = (wi.base_length * scale).clamp(4.0, max_len);
                 if wi.falling {
@@ -556,26 +681,22 @@ impl IciclesSim {
         self.width_hint = w;
 
         self.update_window_motion(windows, dt);
-        self.update_window_spawns(monitor, windows, dt, cfg);
+        self.update_window_spawns(monitor, windows, dt, cfg, window_on);
         if cfg.mouse_interaction {
             self.handle_cursor(monitor, windows, cursor, cursor_vel, left_clicked, dt);
         }
-        if cfg.screen_icicles_enabled {
+        if screen_on {
             self.update_top_icicles(monitor, windows, dt, cfg);
         }
         self.update_window_icicles(monitor, windows, dt, cfg);
-        if cfg.screen_icicles_enabled {
-            self.update_drops(monitor, windows, dt, cfg, light);
-        } else {
-            self.drops.clear();
-            self.drop_instances.clear();
-        }
+        self.update_drops(monitor, windows, dt, cfg, screen_on, window_on, light);
         self.update_debris(monitor, windows, dt);
-        self.emit_instances(monitor, windows, cfg, light);
+        self.emit_instances(monitor, windows, cfg, screen_on, light);
 
         IciclesOutput {
             sounds: self.sounds.clone(),
             impacts: self.impacts.clone(),
+            drop_hits: self.drop_hits.clone(),
         }
     }
 
@@ -614,6 +735,8 @@ impl IciclesSim {
         }
         self.window_icicles.clear();
         self.window_spawn_timer = 0.0;
+        self.drops
+            .retain(|d| matches!(d.source, DropSource::Top(_)));
         for i in 0..self.drops.len() {
             let cooldown = self.rng.range(2.0, 6.0);
             let d = &mut self.drops[i];
@@ -678,7 +801,8 @@ impl IciclesSim {
     fn rebuild_top_icicles(&mut self, monitor: &MonitorInfo, max_len: f32) {
         self.top_icicles.clear();
         self.icicle_instances.clear();
-        self.drops.clear();
+        self.drops
+            .retain(|d| matches!(d.source, DropSource::Window(_, _)));
         self.window_spawn_timer = 0.0;
 
         let max_len = max_len.clamp(6.0, 200.0);
@@ -762,7 +886,7 @@ impl IciclesSim {
             cluster_x = right_cursor + gap;
         }
 
-        self.build_drops();
+        self.build_top_drops();
     }
 
     fn add_top_icicle(&mut self, x: f32, width: f32, length: f32, lean: f32, screen_w: f32) {
@@ -801,8 +925,9 @@ impl IciclesSim {
         });
     }
 
-    fn build_drops(&mut self) {
-        self.drops.clear();
+    fn build_top_drops(&mut self) {
+        self.drops
+            .retain(|d| matches!(d.source, DropSource::Window(_, _)));
         let long: Vec<usize> = self
             .top_icicles
             .iter()
@@ -820,7 +945,76 @@ impl IciclesSim {
             let run_duration = self.rng.range(0.65, 1.25);
             let grow_duration = self.rng.range(1.4, 2.6);
             self.drops.push(DropSim {
-                icicle,
+                source: DropSource::Top(icicle),
+                source_z_order: u32::MAX,
+                x: 0.0,
+                y: 0.0,
+                vx: 0.0,
+                vy: 0.0,
+                radius: 0.0,
+                run_progress: 0.0,
+                run_duration,
+                grow_progress: 0.0,
+                grow_duration,
+                cooldown,
+                phase: DropPhase::Cooldown,
+                tint: [0.0; 3],
+            });
+        }
+    }
+
+    fn maintain_window_drops(
+        &mut self,
+        monitor: &MonitorInfo,
+        windows: &[WindowRect],
+        cfg: &IciclesConfig,
+    ) {
+        let active_window_drops = self
+            .drops
+            .iter()
+            .filter(|d| matches!(d.source, DropSource::Window(_, _)))
+            .count();
+        let remaining = MAX_WINDOW_DROPS.saturating_sub(active_window_drops);
+        if remaining == 0 {
+            return;
+        }
+
+        let max_len = cfg.max_length_px.clamp(6.0, 200.0);
+        let min_len = (max_len * 0.52).max(12.0).min(max_len * 0.85);
+        let mut candidates: Vec<(u64, u64, u32, f32)> = self
+            .window_icicles
+            .iter()
+            .filter(|wi| {
+                !wi.falling
+                    && wi.growth >= 0.65
+                    && wi.base_length >= min_len
+                    && !self
+                        .drops
+                        .iter()
+                        .any(|d| d.source == DropSource::Window(wi.window_id, wi.id))
+                    && !Self::is_window_occluded(
+                        windows,
+                        wi.anchor_x + monitor.x as f32,
+                        wi.anchor_y + monitor.y as f32,
+                        wi.z_order,
+                    )
+            })
+            .map(|wi| (wi.window_id, wi.id, wi.z_order, wi.base_length))
+            .collect();
+
+        if candidates.is_empty() {
+            return;
+        }
+        // Prefer longer window icicles so drops hang from prominent icicles.
+        candidates.sort_by(|a, b| b.3.total_cmp(&a.3));
+
+        for (win_id, wi_id, z_order, _) in candidates.into_iter().take(remaining) {
+            let cooldown = self.rng.range(0.6, 5.5);
+            let run_duration = self.rng.range(0.60, 1.15);
+            let grow_duration = self.rng.range(1.2, 2.3);
+            self.drops.push(DropSim {
+                source: DropSource::Window(win_id, wi_id),
+                source_z_order: z_order,
                 x: 0.0,
                 y: 0.0,
                 vx: 0.0,
@@ -870,8 +1064,9 @@ impl IciclesSim {
         windows: &[WindowRect],
         dt: f32,
         cfg: &IciclesConfig,
+        window_on: bool,
     ) {
-        if !cfg.window_icicles_enabled {
+        if !window_on {
             self.window_icicles.clear();
             return;
         }
@@ -960,7 +1155,10 @@ impl IciclesSim {
                 let base_length = (max_len * self.rng.range(0.45, 1.0)).clamp(4.0, max_len);
                 let base_angle = self.rng.range(-0.04, 0.04);
                 let seed = self.rng.range(0.0, 10.0);
+                let id = self.next_window_icicle_id;
+                self.next_window_icicle_id = self.next_window_icicle_id.wrapping_add(1).max(1);
                 self.window_icicles.push(WindowIcicle {
+                    id,
                     window_id: owner.id,
                     offset_x,
                     anchor_x: gx - monitor.x as f32,
@@ -973,6 +1171,7 @@ impl IciclesSim {
                     wobble_angle: 0.0,
                     wobble_vel: 0.0,
                     crack: 0.0,
+                    water_run: 0.0,
                     z_order: owner.z_order,
                     falling: false,
                     fall_x: 0.0,
@@ -1186,7 +1385,7 @@ impl IciclesSim {
         }
 
         for d in &mut self.drops {
-            if d.icicle == idx {
+            if d.source == DropSource::Top(idx) {
                 if d.phase == DropPhase::GrowingAtTip && d.grow_progress > 0.05 {
                     d.phase = DropPhase::Falling;
                     d.vx = fall_vx * 0.4;
@@ -1224,6 +1423,7 @@ impl IciclesSim {
         {
             let wi = &mut self.window_icicles[idx];
             wi.falling = true;
+            wi.water_run = 0.0;
             wi.fall_x = wi.anchor_x + sn * (cur_len * pivot_frac);
             wi.fall_y = wi.anchor_y + cs * (cur_len * pivot_frac);
             wi.fall_length = cur_len;
@@ -1270,6 +1470,19 @@ impl IciclesSim {
                 let bump = push * self.rng.range(1.4, 3.0);
                 let target = &mut self.window_icicles[j];
                 target.wobble_vel += bump;
+            }
+        }
+
+        for d in &mut self.drops {
+            if d.source == DropSource::Window(wi.window_id, wi.id) {
+                if d.phase == DropPhase::GrowingAtTip && d.grow_progress > 0.05 {
+                    d.phase = DropPhase::Falling;
+                    d.vx = fall_vx * 0.4;
+                    d.vy = d.vy.max(45.0);
+                } else if d.phase == DropPhase::RunningDown {
+                    d.phase = DropPhase::Cooldown;
+                    d.cooldown = self.rng.range(2.0, 6.0);
+                }
             }
         }
     }
@@ -1325,10 +1538,12 @@ impl IciclesSim {
                         prev_low,
                         low,
                         ic.fall_width * 0.5,
+                        None,
                     );
                     let mut shattered = false;
                     if let Some(hit) = hit {
                         self.shatter_icicle(
+                            monitor,
                             Vec2::new(ic.fall_x, hit.local_y),
                             ic.fall_vx,
                             ic.fall_width,
@@ -1338,6 +1553,7 @@ impl IciclesSim {
                         shattered = true;
                     } else if low >= h - 4.0 {
                         self.shatter_icicle(
+                            monitor,
                             Vec2::new(ic.fall_x, h - 4.0),
                             ic.fall_vx,
                             ic.fall_width,
@@ -1479,10 +1695,12 @@ impl IciclesSim {
                 prev_low,
                 low,
                 wi.fall_width * 0.5,
+                Some(wi.window_id),
             );
             let mut shattered = false;
             if let Some(hit) = hit {
                 self.shatter_icicle(
+                    monitor,
                     Vec2::new(wi.fall_x, hit.local_y),
                     wi.fall_vx,
                     wi.fall_width,
@@ -1492,6 +1710,7 @@ impl IciclesSim {
                 shattered = true;
             } else if low >= h - 4.0 {
                 self.shatter_icicle(
+                    monitor,
                     Vec2::new(wi.fall_x, h - 4.0),
                     wi.fall_vx,
                     wi.fall_width,
@@ -1515,61 +1734,207 @@ impl IciclesSim {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_drops(
         &mut self,
         monitor: &MonitorInfo,
         windows: &[WindowRect],
         dt: f32,
         cfg: &IciclesConfig,
+        screen_on: bool,
+        window_on: bool,
         light: Option<&dyn Fn(f32, f32) -> LightSample>,
     ) {
         self.drop_instances.clear();
         for ic in &mut self.top_icicles {
             ic.water_run = 0.0;
         }
+        for wi in &mut self.window_icicles {
+            wi.water_run = 0.0;
+        }
         if !cfg.drops_enabled {
             self.drops.clear();
             return;
         }
-        if self.drops.is_empty() {
-            self.build_drops();
+
+        if !screen_on {
+            self.drops
+                .retain(|d| matches!(d.source, DropSource::Window(_, _)));
+        } else if !self
+            .drops
+            .iter()
+            .any(|d| matches!(d.source, DropSource::Top(_)))
+        {
+            self.build_top_drops();
         }
+
+        if !window_on {
+            self.drops
+                .retain(|d| matches!(d.source, DropSource::Top(_)));
+        } else {
+            self.maintain_window_drops(monitor, windows, cfg);
+        }
+
         if self.drops.is_empty() {
             return;
         }
 
+        let local_w = monitor.logical_width().max(1.0);
         let h = monitor.logical_height().max(1.0);
         let scale = monitor.scale_factor.max(0.25);
         let mut splashes = Vec::new();
+        let mut di = 0;
 
-        for di in 0..self.drops.len() {
-            let ic_idx = self.drops[di].icicle;
-            if ic_idx >= self.top_icicles.len() {
-                continue;
+        while di < self.drops.len() {
+            let mut d = self.drops[di];
+
+            enum SourceInfo {
+                Top {
+                    idx: usize,
+                    is_hanging: bool,
+                    tip_x: f32,
+                    tip_y: f32,
+                    light_x: f32,
+                    light_y: f32,
+                },
+                Window {
+                    win_id: u64,
+                    wi_idx: Option<usize>,
+                    is_hanging: bool,
+                    tip_x: f32,
+                    tip_y: f32,
+                    light_x: f32,
+                    light_y: f32,
+                    tip_occluded: bool,
+                },
             }
-            let ic = self.top_icicles[ic_idx];
-            let cur_len = ic.base_length * ic.growth;
-            let total_ang = ic.base_angle + ic.wobble_angle;
-            let tip_x = ic.anchor_x + total_ang.sin() * (cur_len - 1.5);
-            let tip_y = ic.anchor_top_y + total_ang.cos() * (cur_len - 1.5);
 
-            let sample = light
-                .map(|f| f(ic.anchor_x, ic.anchor_top_y + cur_len * 0.5))
-                .unwrap_or_default();
+            let info = match d.source {
+                DropSource::Top(ic_idx) => {
+                    if ic_idx >= self.top_icicles.len() {
+                        if d.phase != DropPhase::Falling {
+                            self.drops.swap_remove(di);
+                            continue;
+                        }
+                        SourceInfo::Top {
+                            idx: ic_idx,
+                            is_hanging: false,
+                            tip_x: d.x,
+                            tip_y: d.y,
+                            light_x: d.x,
+                            light_y: d.y,
+                        }
+                    } else {
+                        let ic = self.top_icicles[ic_idx];
+                        let cur_len = ic.base_length * ic.growth;
+                        let total_ang = ic.base_angle + ic.wobble_angle;
+                        let tip_x = ic.anchor_x + total_ang.sin() * (cur_len - 1.5);
+                        let tip_y = ic.anchor_top_y + total_ang.cos() * (cur_len - 1.5);
+                        d.source_z_order = u32::MAX;
+                        SourceInfo::Top {
+                            idx: ic_idx,
+                            is_hanging: ic.state == IcicleState::Hanging && ic.growth >= 0.78,
+                            tip_x,
+                            tip_y,
+                            light_x: ic.anchor_x,
+                            light_y: ic.anchor_top_y + cur_len * 0.5,
+                        }
+                    }
+                }
+                DropSource::Window(win_id, wi_id) => {
+                    let wi_idx = self.window_icicles.iter().position(|w| w.id == wi_id);
+                    match wi_idx {
+                        Some(idx) => {
+                            let wi = self.window_icicles[idx];
+                            if wi.falling && d.phase != DropPhase::Falling {
+                                self.drops.swap_remove(di);
+                                continue;
+                            }
+                            let cur_len = wi.base_length * wi.growth;
+                            let total_ang = wi.base_angle + wi.wobble_angle;
+                            let tip_x = wi.anchor_x + total_ang.sin() * (cur_len - 1.5);
+                            let tip_y = wi.anchor_y + total_ang.cos() * (cur_len - 1.5);
+                            d.source_z_order = wi.z_order;
+                            let gx = (tip_x + monitor.x as f32) as i32;
+                            let gy = (tip_y + monitor.y as f32) as i32;
+                            let tip_occluded = topmost_window_at(windows, gx, gy)
+                                .is_some_and(|top| top.id != win_id && top.z_order > wi.z_order);
+                            SourceInfo::Window {
+                                win_id,
+                                wi_idx: Some(idx),
+                                is_hanging: !wi.falling && wi.growth >= 0.78,
+                                tip_x,
+                                tip_y,
+                                light_x: wi.anchor_x,
+                                light_y: wi.anchor_y + cur_len * 0.5,
+                                tip_occluded,
+                            }
+                        }
+                        None => {
+                            if d.phase != DropPhase::Falling {
+                                self.drops.swap_remove(di);
+                                continue;
+                            }
+                            SourceInfo::Window {
+                                win_id,
+                                wi_idx: None,
+                                is_hanging: false,
+                                tip_x: d.x,
+                                tip_y: d.y,
+                                light_x: d.x,
+                                light_y: d.y,
+                                tip_occluded: false,
+                            }
+                        }
+                    }
+                }
+            };
+
+            let (is_hanging, tip_x, tip_y, light_x, light_y, tip_occluded, ignore_win_id) =
+                match info {
+                    SourceInfo::Top {
+                        is_hanging,
+                        tip_x,
+                        tip_y,
+                        light_x,
+                        light_y,
+                        ..
+                    } => (is_hanging, tip_x, tip_y, light_x, light_y, false, None),
+                    SourceInfo::Window {
+                        win_id,
+                        is_hanging,
+                        tip_x,
+                        tip_y,
+                        light_x,
+                        light_y,
+                        tip_occluded,
+                        ..
+                    } => (
+                        is_hanging,
+                        tip_x,
+                        tip_y,
+                        light_x,
+                        light_y,
+                        tip_occluded,
+                        Some(win_id),
+                    ),
+                };
+
+            let sample = light.map(|f| f(light_x, light_y)).unwrap_or_default();
             let warmth = 1.0 + sample.intensity * 0.65;
             let tint = [
                 sample.color[0] * sample.intensity * 0.6,
                 sample.color[1] * sample.intensity * 0.6,
                 sample.color[2] * sample.intensity * 0.6,
             ];
-            let mut d = self.drops[di];
             let mut show = false;
             let mut water = 0.0f32;
+            let mut remove_drop = false;
             d.tint = tint;
 
             match d.phase {
                 DropPhase::Cooldown => {
-                    if ic.state == IcicleState::Hanging && ic.growth >= 0.78 {
+                    if is_hanging && !tip_occluded {
                         d.cooldown -= dt * warmth;
                         if d.cooldown <= 0.0 {
                             d.phase = DropPhase::RunningDown;
@@ -1579,12 +1944,14 @@ impl IciclesSim {
                     }
                 }
                 DropPhase::RunningDown => {
-                    if ic.state != IcicleState::Hanging || ic.growth < 0.78 {
+                    if !is_hanging {
                         d.phase = DropPhase::Cooldown;
                         d.cooldown = self.rng.range(2.0, 6.0);
                     } else {
                         d.run_progress += dt / d.run_duration.max(0.25);
-                        water = d.run_progress.clamp(0.0, 1.0);
+                        if !tip_occluded {
+                            water = d.run_progress.clamp(0.0, 1.0);
+                        }
                         if d.run_progress >= 1.0 {
                             d.phase = DropPhase::GrowingAtTip;
                             d.grow_progress = 0.0;
@@ -1593,7 +1960,7 @@ impl IciclesSim {
                     }
                 }
                 DropPhase::GrowingAtTip => {
-                    if ic.state != IcicleState::Hanging || ic.growth < 0.78 {
+                    if !is_hanging {
                         d.phase = DropPhase::Cooldown;
                         d.grow_progress = 0.0;
                     } else {
@@ -1602,8 +1969,10 @@ impl IciclesSim {
                         d.x = tip_x;
                         d.y = tip_y + g * 3.0;
                         d.radius = 1.3 + 2.2 * g;
-                        water = 0.96;
-                        show = true;
+                        if !tip_occluded {
+                            water = 0.96;
+                            show = true;
+                        }
                         if d.grow_progress >= 1.0 {
                             d.phase = DropPhase::Falling;
                             d.vx = 0.0;
@@ -1617,33 +1986,85 @@ impl IciclesSim {
                     d.x += d.vx * dt;
                     d.y += d.vy * dt;
 
-                    let hit = window_top_hit(windows, monitor, d.x, prev_y, d.y, d.radius.max(1.0));
+                    let hit = window_top_hit(
+                        windows,
+                        monitor,
+                        d.x,
+                        prev_y,
+                        d.y,
+                        d.radius.max(1.0),
+                        ignore_win_id,
+                    );
                     if let Some(hit) = hit {
-                        splashes.push((Vec2::new(d.x, hit.local_y), d.vx));
+                        let hit_x = d.x.clamp(0.0, local_w);
+                        let hit_y = hit.local_y.clamp(0.0, h);
+                        splashes.push((Vec2::new(hit_x, hit_y), d.vx));
+                        self.drop_hits.push(IcicleDropHit {
+                            x: hit_x,
+                            y: hit_y,
+                            window_id: Some(hit.id),
+                            radius: d.radius.max(1.5),
+                        });
+                        if matches!(info, SourceInfo::Window { wi_idx: None, .. }) || !is_hanging {
+                            remove_drop = matches!(d.source, DropSource::Window(_, _));
+                        }
                         d.phase = DropPhase::Cooldown;
                         d.grow_progress = 0.0;
                         d.run_progress = 0.0;
                         d.cooldown = self.rng.range(3.5, 11.5);
                     } else if d.y >= h - 3.0 {
-                        splashes.push((Vec2::new(d.x, h - 3.0), d.vx));
+                        let hit_x = d.x.clamp(0.0, local_w);
+                        let hit_y = (h - 3.0).clamp(0.0, h);
+                        splashes.push((Vec2::new(hit_x, hit_y), d.vx));
+                        self.drop_hits.push(IcicleDropHit {
+                            x: hit_x,
+                            y: hit_y,
+                            window_id: None,
+                            radius: d.radius.max(1.5),
+                        });
+                        if matches!(info, SourceInfo::Window { wi_idx: None, .. }) || !is_hanging {
+                            remove_drop = matches!(d.source, DropSource::Window(_, _));
+                        }
                         d.phase = DropPhase::Cooldown;
                         d.grow_progress = 0.0;
                         d.run_progress = 0.0;
                         d.cooldown = self.rng.range(3.5, 11.5);
-                    } else if d.x < -40.0 || d.x > monitor.logical_width() + 40.0 {
+                    } else if d.x < -40.0 || d.x > local_w + 40.0 {
+                        if matches!(info, SourceInfo::Window { wi_idx: None, .. }) || !is_hanging {
+                            remove_drop = matches!(d.source, DropSource::Window(_, _));
+                        }
                         d.phase = DropPhase::Cooldown;
                         d.grow_progress = 0.0;
                         d.run_progress = 0.0;
                         d.cooldown = self.rng.range(3.5, 11.5);
                     } else {
-                        show = true;
+                        let falling_occluded = match d.source {
+                            DropSource::Top(_) => false,
+                            DropSource::Window(win_id, _) => {
+                                let gx = (d.x + monitor.x as f32) as i32;
+                                let gy = (d.y + monitor.y as f32) as i32;
+                                topmost_window_at(windows, gx, gy).is_some_and(|top| {
+                                    top.id != win_id && top.z_order > d.source_z_order
+                                })
+                            }
+                        };
+                        show = !falling_occluded;
                     }
                 }
             }
 
-            if ic_idx < self.top_icicles.len() {
-                self.top_icicles[ic_idx].water_run = water;
+            match info {
+                SourceInfo::Top { idx, .. } if idx < self.top_icicles.len() => {
+                    self.top_icicles[idx].water_run = water;
+                }
+                SourceInfo::Window {
+                    wi_idx: Some(idx), ..
+                } if idx < self.window_icicles.len() => {
+                    self.window_icicles[idx].water_run = water;
+                }
+                _ => {}
             }
+
             if show && d.phase != DropPhase::Cooldown {
                 self.drop_instances.push(GpuDropInstance {
                     x: d.x * scale,
@@ -1676,7 +2097,13 @@ impl IciclesSim {
                     },
                 });
             }
-            self.drops[di] = d;
+
+            if remove_drop {
+                self.drops.swap_remove(di);
+            } else {
+                self.drops[di] = d;
+                di += 1;
+            }
         }
 
         for (pos, vx) in splashes {
@@ -1699,6 +2126,7 @@ impl IciclesSim {
 
     fn shatter_icicle(
         &mut self,
+        monitor: &MonitorInfo,
         impact: Vec2,
         fall_vx: f32,
         fall_width: f32,
@@ -1755,11 +2183,13 @@ impl IciclesSim {
             self.spawn_debris(x, y, vx, vy, radius, max_age, DebrisKind::SnowMist, tint);
         }
 
+        let local_w = monitor.logical_width().max(1.0);
+        let local_h = monitor.logical_height().max(1.0);
         self.impacts.push(IcicleImpact {
-            x: impact.x,
-            y: impact.y,
+            x: impact.x.clamp(0.0, local_w),
+            y: impact.y.clamp(0.0, local_h),
             window_id,
-            crater_width: 18.0 * size_scale,
+            crater_width: (18.0 * size_scale).max(6.0),
         });
     }
 
@@ -1853,7 +2283,8 @@ impl IciclesSim {
                 && d.vy > 0.0
                 && !d.bounced
                 && d.age > 0.10
-                && let Some(hit) = window_top_hit(windows, monitor, d.x, prev_y, d.y, d.radius)
+                && let Some(hit) =
+                    window_top_hit(windows, monitor, d.x, prev_y, d.y, d.radius, None)
             {
                 d.y = hit.local_y - d.radius;
                 d.vy = -d.vy * 0.36;
@@ -1913,13 +2344,14 @@ impl IciclesSim {
         monitor: &MonitorInfo,
         windows: &[WindowRect],
         cfg: &IciclesConfig,
+        screen_on: bool,
         light: Option<&dyn Fn(f32, f32) -> LightSample>,
     ) {
         self.icicle_instances.clear();
         let scale = monitor.scale_factor.max(0.25);
 
         for ic in &self.top_icicles {
-            if !cfg.screen_icicles_enabled {
+            if !screen_on {
                 break;
             }
             let cur_len = ic.base_length * ic.growth;
@@ -2060,7 +2492,7 @@ impl IciclesSim {
                     0.0,
                     wi.crack,
                     smoothstep(0.0, 0.25, wi.growth) * 0.94,
-                    0.0,
+                    wi.water_run,
                     l1,
                     l2,
                     scale,
@@ -2164,12 +2596,14 @@ fn window_top_hit(
     prev_y: f32,
     new_y: f32,
     radius: f32,
+    ignore_window_id: Option<u64>,
 ) -> Option<WindowHit> {
     let gx = x + monitor.x as f32;
     let mut best: Option<WindowHit> = None;
 
     for w in windows {
-        if w.is_minimized
+        if ignore_window_id == Some(w.id)
+            || w.is_minimized
             || w.is_on_other_desktop
             || w.is_desktop_or_panel
             || w.width == 0
@@ -2258,7 +2692,27 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuIcicleInstance>(), 80);
         assert_eq!(std::mem::size_of::<GpuDropInstance>(), 32);
         assert_eq!(std::mem::size_of::<GpuDebrisInstance>(), 32);
-        assert_eq!(std::mem::size_of::<IciclePassUniforms>(), 32);
+        assert_eq!(std::mem::size_of::<IciclePassUniforms>(), 48);
+
+        assert_eq!(std::mem::offset_of!(IciclePassUniforms, screen_size), 0);
+        assert_eq!(std::mem::offset_of!(IciclePassUniforms, dpi_scale), 8);
+        assert_eq!(std::mem::offset_of!(IciclePassUniforms, time), 12);
+        assert_eq!(std::mem::offset_of!(IciclePassUniforms, opacity), 16);
+        assert_eq!(
+            std::mem::offset_of!(IciclePassUniforms, garland_enabled),
+            20
+        );
+        assert_eq!(std::mem::offset_of!(IciclePassUniforms, premultiplied), 24);
+        assert_eq!(std::mem::offset_of!(IciclePassUniforms, _pad), 28);
+        assert_eq!(
+            std::mem::offset_of!(IciclePassUniforms, time_of_day_tint),
+            32
+        );
+        assert_eq!(
+            std::mem::offset_of!(IciclePassUniforms, time_of_day_hour),
+            36
+        );
+        assert_eq!(std::mem::offset_of!(IciclePassUniforms, _pad1), 40);
     }
 
     #[test]
@@ -2525,6 +2979,218 @@ mod tests {
         assert_eq!(u.screen_size, [1920.0, 1080.0]);
         assert_eq!(u.dpi_scale, 2.0);
         assert_eq!(u.premultiplied, 1);
+        assert_eq!(u.time_of_day_tint, 0.0);
+        assert_eq!(u.time_of_day_hour, 12.0);
+
+        let u_tod = sim.uniforms_with_tod(&monitor(), false, 0.75, 22.5);
+        assert_eq!(u_tod.premultiplied, 0);
+        assert!((u_tod.time_of_day_tint - 0.75).abs() < 1e-6);
+        assert!((u_tod.time_of_day_hour - 22.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn window_icicles_drip_when_top_icicles_disabled() {
+        for enabled_flag in [false, true] {
+            let mut sim = IciclesSim::with_seed(83);
+            let mon = monitor();
+            let win = window(42, 80, 120, 700, 300, 2);
+            let config = IciclesConfig {
+                enabled: enabled_flag,
+                screen_icicles_enabled: false,
+                window_icicles_enabled: true,
+                drops_enabled: true,
+                ..IciclesConfig::default()
+            };
+
+            let mut saw_window_drop_instance = false;
+            let mut saw_window_drop_falling = false;
+            for _ in 0..1600 {
+                sim.step(
+                    &mon,
+                    std::slice::from_ref(&win),
+                    Vec2::new(-100.0, -100.0),
+                    Vec2::ZERO,
+                    false,
+                    0.016,
+                    &config,
+                );
+                assert!(
+                    sim.top_icicles.is_empty(),
+                    "top screen icicles must stay disabled"
+                );
+                if !sim.drop_instances.is_empty() {
+                    saw_window_drop_instance = true;
+                }
+                if sim.drops.iter().any(|d| {
+                    matches!(d.source, DropSource::Window(42, _)) && d.phase == DropPhase::Falling
+                }) {
+                    saw_window_drop_falling = true;
+                    break;
+                }
+            }
+
+            assert!(
+                !sim.window_icicles.is_empty(),
+                "window icicles must spawn when enabled_flag={enabled_flag}"
+            );
+            assert!(
+                saw_window_drop_instance,
+                "window icicle drop must emit visible GPU instance when enabled_flag={enabled_flag}"
+            );
+            assert!(
+                saw_window_drop_falling,
+                "window icicle drop must reach Falling phase when enabled_flag={enabled_flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn falling_drop_hitting_lower_window_emits_drop_hit() {
+        let mut sim = IciclesSim::with_seed(97);
+        let mon = monitor();
+        let upper = window(10, 100, 100, 500, 160, 2);
+        let lower = window(20, 50, 340, 700, 180, 1);
+        let windows = [upper, lower];
+        let config = IciclesConfig {
+            enabled: true,
+            screen_icicles_enabled: false,
+            window_icicles_enabled: true,
+            drops_enabled: true,
+            ..IciclesConfig::default()
+        };
+
+        let mut hit_lower: Option<IcicleDropHit> = None;
+        for _ in 0..2400 {
+            let out = sim.step(
+                &mon,
+                &windows,
+                Vec2::new(-100.0, -100.0),
+                Vec2::ZERO,
+                false,
+                0.016,
+                &config,
+            );
+            if let Some(hit) = out.drop_hits.iter().copied().find(|h| h.window_id == Some(20)) {
+                hit_lower = Some(hit);
+                break;
+            }
+        }
+
+        let hit = hit_lower.expect("falling drop from upper window must hit lower window 20");
+        assert_eq!(hit.window_id, Some(20));
+        assert!(hit.x >= 50.0 && hit.x <= 750.0);
+        assert!((hit.y - 340.0).abs() < 1.0);
+        assert!(hit.radius >= 1.5);
+    }
+
+    #[test]
+    fn window_drop_hidden_when_occluded_by_higher_window() {
+        let mut sim = IciclesSim::with_seed(101);
+        let mon = monitor();
+        let owner = window(10, 100, 100, 500, 300, 1);
+        let cover = window(30, 80, 110, 600, 320, 5);
+        let config = IciclesConfig {
+            enabled: true,
+            screen_icicles_enabled: false,
+            window_icicles_enabled: true,
+            drops_enabled: true,
+            ..IciclesConfig::default()
+        };
+
+        // Spawn and grow window icicles while unoccluded.
+        for _ in 0..400 {
+            sim.step(
+                &mon,
+                std::slice::from_ref(&owner),
+                Vec2::new(-100.0, -100.0),
+                Vec2::ZERO,
+                false,
+                0.016,
+                &config,
+            );
+        }
+        assert!(!sim.window_icicles.is_empty());
+        let wi = sim.window_icicles[0];
+        sim.drops.clear();
+        sim.drops.push(DropSim {
+            source: DropSource::Window(owner.id, wi.id),
+            source_z_order: owner.z_order,
+            x: wi.anchor_x,
+            y: wi.anchor_y + 30.0,
+            vx: 0.0,
+            vy: 60.0,
+            radius: 3.0,
+            run_progress: 1.0,
+            run_duration: 1.0,
+            grow_progress: 1.0,
+            grow_duration: 1.0,
+            cooldown: 0.0,
+            phase: DropPhase::Falling,
+            tint: [0.0; 3],
+        });
+
+        // Step with a higher-Z cover window directly over the falling drop.
+        sim.step(
+            &mon,
+            &[owner, cover],
+            Vec2::new(-100.0, -100.0),
+            Vec2::ZERO,
+            false,
+            0.016,
+            &config,
+        );
+        assert!(
+            sim.drop_instances.is_empty(),
+            "falling window drop behind a higher-Z window must be occluded"
+        );
+    }
+
+    #[test]
+    fn spawn_ice_dust_adds_debris_and_respects_cap() {
+        let mut sim = IciclesSim::with_seed(113);
+        let mon = monitor();
+        assert!(sim.debris.is_empty());
+
+        sim.spawn_ice_dust(Vec2::new(320.0, 240.0), Vec2::new(150.0, -20.0), 1.0);
+        assert!(
+            !sim.debris.is_empty(),
+            "spawn_ice_dust must add debris particles"
+        );
+
+        for k in 0..200 {
+            sim.spawn_ice_dust(
+                Vec2::new(100.0 + k as f32, 200.0),
+                Vec2::new(220.0, 40.0),
+                2.0,
+            );
+            assert!(
+                sim.debris.len() <= MAX_DEBRIS,
+                "debris pool must never exceed MAX_DEBRIS"
+            );
+        }
+        assert_eq!(sim.debris.len(), MAX_DEBRIS);
+
+        // Even with all icicles disabled, ice dust still steps and emits GPU instances.
+        let disabled = IciclesConfig {
+            enabled: false,
+            screen_icicles_enabled: false,
+            window_icicles_enabled: false,
+            drops_enabled: false,
+            ..IciclesConfig::default()
+        };
+        sim.step(
+            &mon,
+            &[],
+            Vec2::new(-100.0, -100.0),
+            Vec2::ZERO,
+            false,
+            0.016,
+            &disabled,
+        );
+        assert!(
+            !sim.debris_instances.is_empty(),
+            "ice dust must emit GPU debris instances even when icicles are off"
+        );
     }
 
     #[test]
@@ -2539,5 +3205,66 @@ mod tests {
         validator
             .validate(&module)
             .unwrap_or_else(|e| panic!("WGSL validation failed: {e:?}"));
+
+        // Verify WGSL IciclePassUniforms span & member offsets match Rust ABI.
+        let uniform_ty = module
+            .types
+            .iter()
+            .find(|(_, ty)| ty.name.as_deref() == Some("IciclePassUniforms"))
+            .expect("IciclePassUniforms struct must exist in icicles_new.wgsl")
+            .1;
+        match &uniform_ty.inner {
+            naga::TypeInner::Struct { members, span } => {
+                assert_eq!(*span as usize, std::mem::size_of::<IciclePassUniforms>());
+                let offset_of = |name: &str| {
+                    members
+                        .iter()
+                        .find(|m| m.name.as_deref() == Some(name))
+                        .unwrap_or_else(|| panic!("missing WGSL field {name}"))
+                        .offset as usize
+                };
+                assert_eq!(
+                    offset_of("screen_size"),
+                    std::mem::offset_of!(IciclePassUniforms, screen_size)
+                );
+                assert_eq!(
+                    offset_of("dpi_scale"),
+                    std::mem::offset_of!(IciclePassUniforms, dpi_scale)
+                );
+                assert_eq!(
+                    offset_of("time"),
+                    std::mem::offset_of!(IciclePassUniforms, time)
+                );
+                assert_eq!(
+                    offset_of("opacity"),
+                    std::mem::offset_of!(IciclePassUniforms, opacity)
+                );
+                assert_eq!(
+                    offset_of("garland_enabled"),
+                    std::mem::offset_of!(IciclePassUniforms, garland_enabled)
+                );
+                assert_eq!(
+                    offset_of("premultiplied"),
+                    std::mem::offset_of!(IciclePassUniforms, premultiplied)
+                );
+                assert_eq!(
+                    offset_of("pad0"),
+                    std::mem::offset_of!(IciclePassUniforms, _pad)
+                );
+                assert_eq!(
+                    offset_of("time_of_day_tint"),
+                    std::mem::offset_of!(IciclePassUniforms, time_of_day_tint)
+                );
+                assert_eq!(
+                    offset_of("time_of_day_hour"),
+                    std::mem::offset_of!(IciclePassUniforms, time_of_day_hour)
+                );
+                assert_eq!(
+                    offset_of("pad1"),
+                    std::mem::offset_of!(IciclePassUniforms, _pad1)
+                );
+            }
+            other => panic!("expected struct IciclePassUniforms, got {other:?}"),
+        }
     }
 }

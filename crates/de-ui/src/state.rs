@@ -5,14 +5,15 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime};
 
 use de_core::config::{
-    AtmosphereConfig, AudioConfig, ClickEffectsConfig, Config, FullscreenAction, GarlandConfig,
-    RainConfig, SnowConfig,
+    AtmosphereConfig, AudioConfig, ClickEffectsConfig, CondensationConfig, Config,
+    FullscreenAction, GarlandConfig, LiquidGlassConfig, RainConfig, SnowConfig,
 };
 use de_core::ipc::{IpcRequest, IpcResponse};
 use de_core::presets::PresetKind;
 use de_core::types::{
-    ClickEffectStyle, GarlandMode, GarlandPalette, Language, MonitorInfo, PaceMode, RuntimeStatus,
-    SceneMode, SnowShape, SnowStyle,
+    BackdropStatus, ClickEffectStyle, CondensationZone, DesktopIceStyle, GarlandMode,
+    GarlandPalette, Language, LiquidGlassMode, MonitorInfo, PaceMode, RainDropSurface,
+    RuntimeStatus, SceneMode, SnowShape, SnowStyle,
 };
 use iced::animation::Easing;
 use iced::keyboard::{self, key};
@@ -47,11 +48,14 @@ pub enum SwitchId {
     RainGlassDrops,
     RainSplashes,
     RainCursorWiper,
+    Condensation,
+    CondensationDrips,
     Icicles,
     WindowIcicles,
     IcicleDrops,
     Frost,
     DesktopIce,
+    DesktopIceOnlyWinter,
     DeepFrost,
     FrostMelt,
     TimeOfDay,
@@ -136,11 +140,29 @@ pub enum Message {
     RainOpacityChanged(f32),
     RainWindStrengthChanged(f32),
     RainWindDirectionChanged(f32),
+    RainGustinessChanged(f32),
+    RainDropSurfaceChanged(RainDropSurface),
     RainGlassDensityChanged(f32),
     RainGlassDropsToggled(bool),
     RainSplashesToggled(bool),
     RainCursorWiperToggled(bool),
     RainMistChanged(f32),
+    // Condensation
+    CondensationToggled(bool),
+    CondensationZoneChanged(CondensationZone),
+    CondensationDensityChanged(f32),
+    CondensationBuildupChanged(f32),
+    CondensationRefogChanged(f32),
+    CondensationWipeRadiusChanged(f32),
+    CondensationDripsToggled(bool),
+    ClearCondensation,
+    // Liquid glass
+    LiquidGlassModeChanged(LiquidGlassMode),
+    LiquidGlassRefractionChanged(f32),
+    LiquidGlassBlurChanged(f32),
+    LiquidGlassDispersionChanged(f32),
+    LiquidGlassCausticsChanged(f32),
+    LiquidGlassCaptureFpsChanged(u32),
     // Atmosphere
     IciclesToggled(bool),
     WindowIciclesToggled(bool),
@@ -150,6 +172,11 @@ pub enum Message {
     RegrowAllIcicles,
     FrostToggled(bool),
     DesktopIceToggled(bool),
+    DesktopIceStyleChanged(DesktopIceStyle),
+    DesktopIceIntensityChanged(f32),
+    DesktopIceRefreezeChanged(f32),
+    DesktopIceOnlyWinterToggled(bool),
+    ResetDesktopIce,
     DeepFrostToggled(bool),
     FrostMeltToggled(bool),
     FrostDensityChanged(f32),
@@ -896,6 +923,14 @@ impl SettingsApp {
                 self.config.rain.wind_direction_deg = v;
                 self.push_live_config();
             }
+            Message::RainGustinessChanged(v) => {
+                self.config.rain.gustiness = v;
+                self.push_live_config();
+            }
+            Message::RainDropSurfaceChanged(surface) => {
+                self.config.rain.drop_surface = surface;
+                self.push_live_config();
+            }
             Message::RainGlassDensityChanged(v) => {
                 self.config.rain.glass_density = v;
                 self.push_live_config();
@@ -914,6 +949,63 @@ impl SettingsApp {
             }
             Message::RainMistChanged(v) => {
                 self.config.rain.mist_intensity = v;
+                self.push_live_config();
+            }
+            Message::CondensationToggled(v) => {
+                self.config.condensation.enabled = v;
+                self.push_live_config();
+            }
+            Message::CondensationZoneChanged(zone) => {
+                self.config.condensation.zone = zone;
+                self.push_live_config();
+            }
+            Message::CondensationDensityChanged(v) => {
+                self.config.condensation.density = v;
+                self.push_live_config();
+            }
+            Message::CondensationBuildupChanged(v) => {
+                self.config.condensation.buildup_rate = v;
+                self.push_live_config();
+            }
+            Message::CondensationRefogChanged(v) => {
+                self.config.condensation.refog_rate = v;
+                self.push_live_config();
+            }
+            Message::CondensationWipeRadiusChanged(v) => {
+                self.config.condensation.wipe_radius_px = v;
+                self.push_live_config();
+            }
+            Message::CondensationDripsToggled(v) => {
+                self.config.condensation.drips_enabled = v;
+                self.push_live_config();
+            }
+            Message::ClearCondensation => {
+                return Task::perform(ipc::request(IpcRequest::ClearCondensation), |r| {
+                    Message::IpcReply(IpcOp::EffectAction, r)
+                });
+            }
+            Message::LiquidGlassModeChanged(mode) => {
+                self.config.liquid_glass.backdrop_mode = mode;
+                self.push_live_config();
+            }
+            Message::LiquidGlassRefractionChanged(v) => {
+                self.config.liquid_glass.refraction_strength = v;
+                self.push_live_config();
+            }
+            Message::LiquidGlassBlurChanged(v) => {
+                self.config.liquid_glass.blur_strength = v;
+                self.push_live_config();
+            }
+            Message::LiquidGlassDispersionChanged(v) => {
+                self.config.liquid_glass.dispersion = v;
+                self.push_live_config();
+            }
+            Message::LiquidGlassCausticsChanged(v) => {
+                self.config.liquid_glass.caustic_intensity = v;
+                self.push_live_config();
+            }
+            Message::LiquidGlassCaptureFpsChanged(fps) => {
+                self.config.liquid_glass.live_capture_fps = fps;
                 self.push_live_config();
             }
             Message::IciclesToggled(v) => {
@@ -971,6 +1063,27 @@ impl SettingsApp {
             Message::DesktopIceToggled(v) => {
                 self.config.atmosphere.desktop_ice_enabled = v;
                 self.push_live_config();
+            }
+            Message::DesktopIceStyleChanged(style) => {
+                self.config.atmosphere.desktop_ice_style = style;
+                self.push_live_config();
+            }
+            Message::DesktopIceIntensityChanged(v) => {
+                self.config.atmosphere.desktop_ice_intensity = v;
+                self.push_live_config();
+            }
+            Message::DesktopIceRefreezeChanged(v) => {
+                self.config.atmosphere.desktop_ice_refreeze_rate = v;
+                self.push_live_config();
+            }
+            Message::DesktopIceOnlyWinterToggled(v) => {
+                self.config.atmosphere.desktop_ice_only_winter = v;
+                self.push_live_config();
+            }
+            Message::ResetDesktopIce => {
+                return Task::perform(ipc::request(IpcRequest::ResetDesktopIce), |r| {
+                    Message::IpcReply(IpcOp::EffectAction, r)
+                });
             }
             Message::DeepFrostToggled(v) => {
                 self.config.atmosphere.deep_corner_frost = v;
@@ -1219,11 +1332,121 @@ impl SettingsApp {
         control_row(label, hint, switch(pos, enabled, msg), enabled)
     }
 
+    /// Short localized Liquid Glass status for the Overview status card.
+    pub(crate) fn liquid_glass_status_short(&self) -> String {
+        match &self.status.backdrop_status {
+            BackdropStatus::ProceduralOnly => self.t("Procedural", "Процедурный").to_string(),
+            BackdropStatus::WallpaperActive => self.t("Wallpaper", "Обои").to_string(),
+            BackdropStatus::LiveCaptureActive => self.t("Live screen", "Живой экран").to_string(),
+            BackdropStatus::FallbackToWallpaper(_) => {
+                self.t("Wallpaper (fallback)", "Обои (откат)").to_string()
+            }
+            BackdropStatus::FallbackToProcedural(_) => {
+                self.t("Procedural (fallback)", "Процедурный (откат)").to_string()
+            }
+        }
+    }
+
+    /// Calm localized status hint for the Liquid Glass card on the Rain tab.
+    pub(crate) fn liquid_glass_status_hint(&self) -> String {
+        let mode = self.config.liquid_glass.backdrop_mode;
+        if !self.daemon_connected {
+            if mode == LiquidGlassMode::LiveScreen && self.config.performance.show_in_screenshots {
+                return self
+                    .t(
+                        "Live screen capture is unavailable while \"Show in screenshots\" is enabled; wallpaper fallback will be used.",
+                        "Захват живого экрана недоступен при включённом «Показывать на скриншотах»; будет использован откат на обои.",
+                    )
+                    .to_string();
+            }
+            return match mode {
+                LiquidGlassMode::Procedural => self.t(
+                    "Procedural optical simulation — works everywhere with minimal overhead.",
+                    "Процедурная оптика — работает везде с минимальной нагрузкой.",
+                ),
+                LiquidGlassMode::Wallpaper => self.t(
+                    "Refracts and blurs the desktop wallpaper when the daemon is running.",
+                    "Преломляет и размывает обои рабочего стола, когда демон запущен.",
+                ),
+                LiquidGlassMode::LiveScreen => self.t(
+                    "Captures live windows when supported; falls back to wallpaper if unavailable.",
+                    "Захватывает живые окна при поддержке системой; иначе откатывается на обои.",
+                ),
+            }
+            .to_string();
+        }
+
+        match &self.status.backdrop_status {
+            BackdropStatus::ProceduralOnly => self
+                .t(
+                    "Active: Procedural optics (no screen capture).",
+                    "Активно: процедурная оптика (без захвата экрана).",
+                )
+                .to_string(),
+            BackdropStatus::WallpaperActive => self
+                .t(
+                    "Active: Wallpaper backdrop (real refraction and frosted blur on desktop).",
+                    "Активно: подложка обоев (реальное преломление и матовое размытие на рабочем столе).",
+                )
+                .to_string(),
+            BackdropStatus::LiveCaptureActive => self
+                .t(
+                    "Active: Live screen capture (real refraction over open windows).",
+                    "Активно: захват живого экрана (реальное преломление поверх открытых окон).",
+                )
+                .to_string(),
+            BackdropStatus::FallbackToWallpaper(reason) => {
+                let detail = self.format_backdrop_fallback_reason(reason);
+                format!(
+                    "{}: {detail}",
+                    self.t("Fallback to wallpaper", "Откат на обои")
+                )
+            }
+            BackdropStatus::FallbackToProcedural(reason) => {
+                let detail = self.format_backdrop_fallback_reason(reason);
+                format!(
+                    "{}: {detail}",
+                    self.t("Fallback to procedural", "Откат на процедурный режим")
+                )
+            }
+        }
+    }
+
+    fn format_backdrop_fallback_reason(&self, reason: &str) -> String {
+        let trimmed = reason.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("excluded") || lower.contains("screenshot") {
+            self.t(
+                "disable \"Show in screenshots\" to allow live screen capture.",
+                "отключите «Показывать на скриншотах», чтобы разрешить захват живого экрана.",
+            )
+            .to_string()
+        } else if lower.contains("wayland") || lower.contains("pipewire") || lower.contains("portal") {
+            format!(
+                "{} ({trimmed}).",
+                self.t(
+                    "live screen capture is unavailable on Wayland",
+                    "захват живого экрана недоступен в Wayland",
+                )
+            )
+        } else if trimmed.is_empty() {
+            self.t(
+                "selected backdrop tier is currently unavailable.",
+                "выбранный режим подложки сейчас недоступен.",
+            )
+            .to_string()
+        } else {
+            format!("{trimmed}.")
+        }
+    }
+
     /// Config as the active preset would set it, with default effect parameters.
     pub(crate) fn preset_reference(&self) -> Config {
         let mut reference = self.config.clone();
         reference.snow = Default::default();
         reference.rain = Default::default();
+        reference.condensation = Default::default();
+        reference.liquid_glass = Default::default();
         reference.atmosphere = Default::default();
         reference.garland = Default::default();
         reference.click_effects = Default::default();
@@ -1245,6 +1468,8 @@ impl SettingsApp {
     fn preset_modified_from(&self, reference: &Config) -> bool {
         reference.snow != self.config.snow
             || reference.rain != self.config.rain
+            || reference.condensation != self.config.condensation
+            || reference.liquid_glass != self.config.liquid_glass
             || reference.atmosphere != self.config.atmosphere
             || reference.quality != self.config.quality
     }
@@ -1353,7 +1578,11 @@ pub(crate) fn copy_section(tab: Tab, from: &Config, to: &mut Config) {
             t.drift_sparkles = f.drift_sparkles;
             t.wallpaper_shadow_tint = f.wallpaper_shadow_tint;
         }
-        Tab::Rain => to.rain = from.rain.clone(),
+        Tab::Rain => {
+            to.rain = from.rain.clone();
+            to.condensation = from.condensation.clone();
+            to.liquid_glass = from.liquid_glass.clone();
+        }
         Tab::Atmosphere => {
             to.atmosphere = from.atmosphere.clone();
             // Only the atmosphere toggles/levels; particle budget, grid, layers and fps stay as they are.
@@ -1399,6 +1628,7 @@ pub(crate) fn sanitize(config: &mut Config) {
         RainConfig::default(),
         AtmosphereConfig::default(),
     );
+    let (cd, lg) = (CondensationConfig::default(), LiquidGlassConfig::default());
     let (g, e, au) = (
         GarlandConfig::default(),
         ClickEffectsConfig::default(),
@@ -1426,10 +1656,23 @@ pub(crate) fn sanitize(config: &mut Config) {
     fix(&mut c.opacity, r.opacity);
     fix(&mut c.wind_strength, r.wind_strength);
     fix(&mut c.wind_direction_deg, r.wind_direction_deg);
+    fix(&mut c.gustiness, r.gustiness);
     fix(&mut c.glass_density, r.glass_density);
     fix(&mut c.mist_intensity, r.mist_intensity);
+    let c = &mut config.condensation;
+    fix(&mut c.density, cd.density);
+    fix(&mut c.buildup_rate, cd.buildup_rate);
+    fix(&mut c.refog_rate, cd.refog_rate);
+    fix(&mut c.wipe_radius_px, cd.wipe_radius_px);
+    let c = &mut config.liquid_glass;
+    fix(&mut c.refraction_strength, lg.refraction_strength);
+    fix(&mut c.blur_strength, lg.blur_strength);
+    fix(&mut c.dispersion, lg.dispersion);
+    fix(&mut c.caustic_intensity, lg.caustic_intensity);
     let c = &mut config.atmosphere;
     fix(&mut c.icicle_max_length_px, a.icicle_max_length_px);
+    fix(&mut c.desktop_ice_intensity, a.desktop_ice_intensity);
+    fix(&mut c.desktop_ice_refreeze_rate, a.desktop_ice_refreeze_rate);
     fix(&mut c.frost_density, a.frost_density);
     fix(&mut c.fog_blizzard_intensity, a.fog_blizzard_intensity);
     fix(&mut config.garland.opacity, g.opacity);

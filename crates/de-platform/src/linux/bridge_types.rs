@@ -27,6 +27,8 @@ pub struct BridgePayload {
     pub windows: Vec<BridgeWindow>,
     pub cursor_x: f32,
     pub cursor_y: f32,
+    #[serde(default)]
+    pub exclude_from_capture_supported: bool,
 }
 
 /// Stable 64-bit FNV-1a hash used to turn string window IDs (e.g. KWin UUIDs) into `u64`.
