@@ -24,50 +24,50 @@ impl SettingsApp {
             Tab::General => (
                 self.t("Overview", "Обзор"),
                 self.t(
-                    "Effect mode, graphics quality and status.",
-                    "Режим эффекта, качество графики и состояние.",
+                    "Weather mode, graphics quality, startup, and updates.",
+                    "Погода на экране, качество графики, запуск и обновления.",
                 ),
             ),
             Tab::SnowPhysics => (
                 self.t("Snowfall", "Снегопад"),
                 self.t(
-                    "Density, flake shape and wind.",
-                    "Плотность, форма снежинок и ветер.",
+                    "Snowflake look, density, and wind direction.",
+                    "Вид снежинок, плотность и направление ветра.",
                 ),
             ),
             Tab::DriftsAndInput => (
                 self.t("Drifts & cursor", "Сугробы и курсор"),
                 self.t(
-                    "How snow builds up on windows and reacts to the pointer.",
-                    "Как снег копится на окнах и реагирует на мышь.",
+                    "Snow buildup on windows, snowballs, and pointer interaction.",
+                    "Накопление снега на окнах, снежки и реакция на мышь.",
                 ),
             ),
             Tab::Rain => (
-                self.t("Rain", "Дождь"),
+                self.t("Rain & glass", "Дождь и стекло"),
                 self.t(
-                    "Streaks, window droplets and splashes.",
-                    "Струи, капли на окнах и брызги.",
+                    "Rain streaks, window droplets, glass fogging, and optics.",
+                    "Струи дождя, капли, запотевание и оптика стекла.",
                 ),
             ),
             Tab::Atmosphere => (
                 self.t("Atmosphere", "Атмосфера"),
                 self.t(
-                    "Icicles, frost, blizzard and lighting.",
-                    "Сосульки, иней, вьюга и освещение.",
+                    "Icicles, frost, desktop ice, blizzard haze, and lighting.",
+                    "Сосульки, иней, лёд на обоях, вьюга и освещение.",
                 ),
             ),
             Tab::Effects => (
                 self.t("Effects", "Эффекты"),
                 self.t(
-                    "Garland, click bursts and sound.",
-                    "Гирлянда, вспышки по клику и звук.",
+                    "Festive garland, click bursts, and sound effects.",
+                    "Праздничная гирлянда, вспышки по клику и звуки.",
                 ),
             ),
             Tab::Performance => (
                 self.t("Performance", "Производительность"),
                 self.t(
-                    "Frame rate, app rules, battery and monitors.",
-                    "Частота кадров, правила для приложений, батарея и мониторы.",
+                    "Frame rate, fullscreen app rules, battery saver, and monitors.",
+                    "Плавность, пауза в играх и приложениях, батарея и мониторы.",
                 ),
             ),
         };
@@ -266,7 +266,7 @@ impl SettingsApp {
         let online = self.daemon_connected;
         let (status_label, dot) = if !online {
             (
-                self.t("Daemon not running", "Демон не запущен").to_string(),
+                self.t("Not running", "Не запущено").to_string(),
                 TEXT_MUTED,
             )
         } else if self.status.paused {
@@ -292,43 +292,56 @@ impl SettingsApp {
         )
         .padding([4, 10]);
 
+        let update_badge = self.has_available_update() && self.tab != Tab::General;
         let nav = column![
             nav_item(
                 Icon::Overview,
                 self.t("Overview", "Обзор"),
                 Tab::General,
-                self.tab
+                self.tab,
+                update_badge,
             ),
             nav_item(
                 Icon::Snow,
                 self.t("Snowfall", "Снегопад"),
                 Tab::SnowPhysics,
-                self.tab
+                self.tab,
+                false,
             ),
             nav_item(
                 Icon::Cursor,
                 self.t("Drifts & cursor", "Сугробы и курсор"),
                 Tab::DriftsAndInput,
                 self.tab,
+                false,
             ),
-            nav_item(Icon::Rain, self.t("Rain", "Дождь"), Tab::Rain, self.tab),
+            nav_item(
+                Icon::Rain,
+                self.t("Rain & glass", "Дождь и стекло"),
+                Tab::Rain,
+                self.tab,
+                false,
+            ),
             nav_item(
                 Icon::Atmosphere,
                 self.t("Atmosphere", "Атмосфера"),
                 Tab::Atmosphere,
                 self.tab,
+                false,
             ),
             nav_item(
                 Icon::Effects,
                 self.t("Effects", "Эффекты"),
                 Tab::Effects,
-                self.tab
+                self.tab,
+                false,
             ),
             nav_item(
                 Icon::Performance,
                 self.t("Performance", "Производительность"),
                 Tab::Performance,
                 self.tab,
+                false,
             ),
         ]
         .spacing(2);
@@ -386,29 +399,30 @@ impl SettingsApp {
 impl SettingsApp {
     /// Banner shown on tabs whose effect is not part of the current scene.
     pub(crate) fn scene_off_banner(&self, snow: bool) -> Element<'_, Message> {
-        let (title, enable, together) = if snow {
+        let (title, hint_text, enable, together) = if snow {
             (
-                self.t("Snow is off", "Снег выключен"),
+                self.t("Snow is currently off", "Снег сейчас выключен"),
+                self.t(
+                    "Turn on snow or mix mode to see these settings in action.",
+                    "Включите снег или смешанный режим, чтобы увидеть эти настройки.",
+                ),
                 Message::SceneSelected(SceneMode::Snow),
                 self.t("Mix with rain", "Вместе с дождём"),
             )
         } else {
             (
-                self.t("Rain is off", "Дождь выключен"),
+                self.t("Rain is currently off", "Дождь сейчас выключен"),
+                self.t(
+                    "Rain settings below apply once enabled. Condensation and glass optics always work.",
+                    "Настройки дождя ниже заработают после включения. Запотевание и оптика стекла работают всегда.",
+                ),
                 Message::SceneSelected(SceneMode::Rain),
                 self.t("Mix with snow", "Вместе со снегом"),
             )
         };
         container(
             row![
-                label_block(
-                    title,
-                    self.t(
-                        "The settings below apply once you enable it.",
-                        "Настройки ниже применятся, когда вы его включите.",
-                    ),
-                    true,
-                ),
+                label_block(title, hint_text, true),
                 btn(self.t("Enable", "Включить"), Kind::Primary, Some(enable)),
                 btn(together, Kind::Secondary, Some(Message::MixToggled(true))),
             ]

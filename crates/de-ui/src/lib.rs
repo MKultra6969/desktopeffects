@@ -51,7 +51,7 @@ pub fn run_settings_ui() -> anyhow::Result<()> {
         SettingsApp::update,
         SettingsApp::view,
     )
-    .title("DesktopEffects — Settings")
+    .title(SettingsApp::title)
     .theme(SettingsApp::theme)
     .subscription(SettingsApp::subscription)
     .window(window::Settings {

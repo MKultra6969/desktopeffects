@@ -6,8 +6,9 @@ use de_core::ipc::IpcResponse;
 use de_core::presets::PresetKind;
 use de_core::types::{
     BackdropStatus, ClickEffectStyle, CondensationZone, DesktopIceStyle, Language,
-    LiquidGlassMode, RainDropSurface, RuntimeStatus, SceneMode,
+    LiquidGlassMode, RainDropSurface, RuntimeStatus, SceneMode, SnowShape, SnowStyle, UpdateStatus,
 };
+use de_core::update::{ReleaseAsset, UpdateInfo};
 use iced::time::Instant;
 use iced::{Animation, window};
 
@@ -25,6 +26,8 @@ fn settings_app_updates_sliders_and_blacklist_cleanly() {
         daemon_connected: false,
         autostart: false,
         autostart_error: None,
+        local_update_status: UpdateStatus::Idle,
+        local_update_info: None,
         status_banner: String::new(),
         blacklist_input: "  mpv  ".to_string(),
         whitelist_input: "  steam_app_1  ".to_string(),
@@ -98,6 +101,8 @@ fn offline_app() -> SettingsApp {
         daemon_connected: false,
         autostart: false,
         autostart_error: None,
+        local_update_status: UpdateStatus::Idle,
+        local_update_info: None,
         status_banner: String::new(),
         blacklist_input: String::new(),
         whitelist_input: String::new(),
@@ -664,7 +669,7 @@ fn liquid_glass_status_strings_and_views_cover_all_states_in_en_and_ru() {
     assert!(app.liquid_glass_status_hint().contains("Show in screenshots"));
 
     let _ = app.update(Message::LanguageSelected(Language::Rus));
-    assert!(app.liquid_glass_status_short().contains("откат"));
+    assert!(app.liquid_glass_status_short().contains("резерв"));
     assert!(
         app.liquid_glass_status_hint()
             .contains("Показывать на скриншотах")
@@ -692,5 +697,127 @@ fn rain_and_atmosphere_tabs_render_with_dependent_controls_enabled_and_disabled(
             app.tab = Tab::Atmosphere;
             let _ = app.view();
         }
+    }
+}
+
+#[test]
+fn auto_update_toggle_and_all_update_states_render_cleanly() {
+    let mut app = offline_app();
+    assert!(app.config.updates.auto_update);
+
+    let _ = app.update(Message::Switch {
+        id: SwitchId::AutoUpdate,
+        on: false,
+        then: Box::new(Message::AutoUpdateToggled(false)),
+    });
+    assert!(!app.config.updates.auto_update);
+    assert!(app.dirty_unsaved);
+
+    // Presets must not override the user's auto-update preference.
+    let _ = app.update(Message::ApplyPreset(PresetKind::High));
+    assert!(!app.config.updates.auto_update);
+
+    // Local check & install transitions in offline mode.
+    let _ = app.update(Message::CheckForUpdates);
+    assert_eq!(app.effective_update_status(), UpdateStatus::Checking);
+
+    let info = UpdateInfo {
+        current_version: "0.2.0".into(),
+        latest_version: "0.3.0".into(),
+        tag: "v0.3.0".into(),
+        url: "https://github.com/MKUltra6969/desktopeffects/releases/tag/v0.3.0".into(),
+        update_available: true,
+        asset: Some(ReleaseAsset {
+            name: "desktopeffects-0.3.0-linux-x86_64.tar.gz".into(),
+            download_url: "https://example.test/archive.tar.gz".into(),
+            size: 1024,
+        }),
+        sha256_url: None,
+    };
+    let _ = app.update(Message::LocalUpdateCheckDone(Ok(info)));
+    assert!(app.has_available_update());
+
+    let _ = app.update(Message::LocalUpdateInstallDone(Ok("0.3.0".into())));
+    assert_eq!(
+        app.effective_update_status(),
+        UpdateStatus::InstalledNeedsRestart {
+            version: "0.3.0".into()
+        }
+    );
+
+    let states = [
+        UpdateStatus::Idle,
+        UpdateStatus::Checking,
+        UpdateStatus::UpToDate,
+        UpdateStatus::Available {
+            version: "0.3.0".into(),
+            url: "https://example.test/release".into(),
+            can_auto_install: true,
+        },
+        UpdateStatus::Available {
+            version: "0.3.0".into(),
+            url: "https://example.test/release".into(),
+            can_auto_install: false,
+        },
+        UpdateStatus::Downloading {
+            version: "0.3.0".into(),
+        },
+        UpdateStatus::Installing {
+            version: "0.3.0".into(),
+        },
+        UpdateStatus::Restarting {
+            version: "0.3.0".into(),
+        },
+        UpdateStatus::InstalledNeedsRestart {
+            version: "0.3.0".into(),
+        },
+        UpdateStatus::Failed("network timeout".into()),
+    ];
+
+    app.daemon_connected = true;
+    app.tab = Tab::General;
+    for language in [Language::Eng, Language::Rus] {
+        let _ = app.update(Message::LanguageSelected(language));
+        for state in &states {
+            app.status.update_status = state.clone();
+            let _ = app.view();
+        }
+    }
+}
+
+#[test]
+fn reset_section_restores_snow_style_shape_live_weather_and_snowballs() {
+    let mut app = offline_app();
+    app.tab = Tab::SnowPhysics;
+    let _ = app.update(Message::SnowStyleChanged(SnowStyle::Snowstorm));
+    let _ = app.update(Message::SnowShapeChanged(SnowShape::Geometric));
+    let _ = app.update(Message::LiveWeatherToggled(false));
+    assert!(app.section_differs(Tab::SnowPhysics));
+
+    let _ = app.update(Message::ResetSection);
+    assert_eq!(app.config.snow.snow_style, SnowStyle::Classic);
+    assert_eq!(app.config.snow.snow_shape, SnowShape::Classic);
+    assert!(app.config.snow.live_weather);
+    assert!(!app.section_differs(Tab::SnowPhysics));
+
+    app.tab = Tab::DriftsAndInput;
+    let _ = app.update(Message::SnowballsToggled(false));
+    assert!(app.section_differs(Tab::DriftsAndInput));
+    let _ = app.update(Message::ResetSection);
+    assert!(app.config.snow.snowballs_enabled);
+    assert!(!app.section_differs(Tab::DriftsAndInput));
+}
+
+#[test]
+fn performance_open_windows_picker_renders_existing_entries() {
+    let mut app = offline_app();
+    app.daemon_connected = true;
+    app.tab = Tab::Performance;
+    app.open_window_classes = vec!["mpv".into(), "steam_app_1".into(), "firefox".into()];
+    app.config.performance.fullscreen_blacklist = vec!["mpv".into()];
+    app.config.performance.fullscreen_whitelist = vec!["steam_app_1".into()];
+    for language in [Language::Eng, Language::Rus] {
+        let _ = app.update(Message::LanguageSelected(language));
+        let _ = app.view();
     }
 }

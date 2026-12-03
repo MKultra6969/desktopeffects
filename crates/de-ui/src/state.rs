@@ -13,8 +13,9 @@ use de_core::presets::PresetKind;
 use de_core::types::{
     BackdropStatus, ClickEffectStyle, CondensationZone, DesktopIceStyle, GarlandMode,
     GarlandPalette, Language, LiquidGlassMode, MonitorInfo, PaceMode, RainDropSurface,
-    RuntimeStatus, SceneMode, SnowShape, SnowStyle,
+    RuntimeStatus, SceneMode, SnowShape, SnowStyle, UpdateStatus,
 };
+use de_core::update::UpdateInfo;
 use iced::animation::Easing;
 use iced::keyboard::{self, key};
 use iced::time::Instant;
@@ -68,6 +69,7 @@ pub enum SwitchId {
     ShowInScreenshots,
     PauseOnScreenLock,
     Autostart,
+    AutoUpdate,
     BatterySaver,
     BatteryNotify,
     Monitor(String),
@@ -220,6 +222,12 @@ pub enum Message {
     IpcReply(IpcOp, Result<IpcResponse, String>),
     /// Live-update rate limit elapsed; `drive_live` decides whether to send.
     FlushLive,
+    // Updates
+    AutoUpdateToggled(bool),
+    CheckForUpdates,
+    InstallUpdate,
+    LocalUpdateCheckDone(Result<UpdateInfo, String>),
+    LocalUpdateInstallDone(Result<String, String>),
     OpenReleasePage(String),
 }
 
@@ -288,6 +296,8 @@ pub(crate) struct SettingsApp {
     pub(crate) daemon_connected: bool,
     pub(crate) autostart: bool,
     pub(crate) autostart_error: Option<String>,
+    pub(crate) local_update_status: UpdateStatus,
+    pub(crate) local_update_info: Option<UpdateInfo>,
     pub(crate) status_banner: String,
     pub(crate) blacklist_input: String,
     pub(crate) whitelist_input: String,
@@ -347,6 +357,8 @@ impl SettingsApp {
             #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             autostart: false,
             autostart_error: None,
+            local_update_status: UpdateStatus::Idle,
+            local_update_info: None,
             status_banner: String::new(),
             blacklist_input: String::new(),
             whitelist_input: String::new(),
@@ -379,6 +391,11 @@ impl SettingsApp {
 
     pub(crate) fn theme(&self) -> Theme {
         build_theme()
+    }
+
+    pub(crate) fn title(&self) -> String {
+        self.t("DesktopEffects — Settings", "DesktopEffects — Настройки")
+            .to_string()
     }
 
     /// Active UI language (English unless the user saved another one).
@@ -1154,6 +1171,90 @@ impl SettingsApp {
                 self.push_live_config();
             }
             Message::OpenReleasePage(url) => de_platform::open_url(&url),
+            Message::AutoUpdateToggled(enabled) => {
+                self.config.updates.auto_update = enabled;
+                self.push_live_config();
+            }
+            Message::CheckForUpdates => {
+                if self.daemon_connected {
+                    self.status.update_status = UpdateStatus::Checking;
+                    return Task::perform(ipc::request(IpcRequest::CheckForUpdates), |r| {
+                        Message::IpcReply(IpcOp::EffectAction, r)
+                    });
+                }
+                self.local_update_status = UpdateStatus::Checking;
+                #[cfg(not(test))]
+                return Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(|| {
+                            de_core::update::check_latest_release().map_err(|err| err.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|err| Err(err.to_string()))
+                    },
+                    Message::LocalUpdateCheckDone,
+                );
+            }
+            Message::InstallUpdate => {
+                if self.daemon_connected {
+                    let version = match &self.status.update_status {
+                        UpdateStatus::Available { version, .. } => version.clone(),
+                        _ => self
+                            .status
+                            .latest_version
+                            .clone()
+                            .unwrap_or_else(|| "latest".to_string()),
+                    };
+                    self.status.update_status = UpdateStatus::Downloading { version };
+                    return Task::perform(ipc::request(IpcRequest::InstallUpdate), |r| {
+                        Message::IpcReply(IpcOp::EffectAction, r)
+                    });
+                }
+                if let Some(info) = self.local_update_info.clone() {
+                    let version = info.latest_version.clone();
+                    self.local_update_status = UpdateStatus::Downloading {
+                        version: version.clone(),
+                    };
+                    #[cfg(not(test))]
+                    return Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                de_core::update::download_and_install_update(&info, |_| {})
+                                    .map(|_| version)
+                                    .map_err(|err| err.to_string())
+                            })
+                            .await
+                            .unwrap_or_else(|err| Err(err.to_string()))
+                        },
+                        Message::LocalUpdateInstallDone,
+                    );
+                }
+            }
+            Message::LocalUpdateCheckDone(result) => match result {
+                Ok(info) => {
+                    self.local_update_status = if info.update_available {
+                        UpdateStatus::Available {
+                            version: info.latest_version.clone(),
+                            url: info.url.clone(),
+                            can_auto_install: info.can_auto_install(),
+                        }
+                    } else {
+                        UpdateStatus::UpToDate
+                    };
+                    self.local_update_info = Some(info);
+                }
+                Err(err) => {
+                    self.local_update_status = UpdateStatus::Failed(err);
+                }
+            },
+            Message::LocalUpdateInstallDone(result) => match result {
+                Ok(version) => {
+                    self.local_update_status = UpdateStatus::InstalledNeedsRestart { version };
+                }
+                Err(err) => {
+                    self.local_update_status = UpdateStatus::Failed(err);
+                }
+            },
             Message::PaceModeSelected(mode) => {
                 self.config.performance.pace_mode = mode;
                 self.push_live_config();
@@ -1332,17 +1433,48 @@ impl SettingsApp {
         control_row(label, hint, switch(pos, enabled, msg), enabled)
     }
 
+    /// Effective update status from the live daemon, or from local offline checks.
+    pub(crate) fn effective_update_status(&self) -> UpdateStatus {
+        if self.daemon_connected {
+            if !matches!(self.status.update_status, UpdateStatus::Idle) {
+                return self.status.update_status.clone();
+            }
+            if self.status.update_available
+                && let Some(version) = &self.status.latest_version
+            {
+                return UpdateStatus::Available {
+                    version: version.clone(),
+                    url: self.status.update_url.clone().unwrap_or_else(|| {
+                        "https://github.com/MKUltra6969/desktopeffects/releases/latest".to_string()
+                    }),
+                    can_auto_install: de_core::update::can_self_update().is_ok(),
+                };
+            }
+            UpdateStatus::Idle
+        } else {
+            self.local_update_status.clone()
+        }
+    }
+
+    /// True when a newer release is available and awaits installation or user action.
+    pub(crate) fn has_available_update(&self) -> bool {
+        matches!(
+            self.effective_update_status(),
+            UpdateStatus::Available { .. } | UpdateStatus::InstalledNeedsRestart { .. }
+        )
+    }
+
     /// Short localized Liquid Glass status for the Overview status card.
     pub(crate) fn liquid_glass_status_short(&self) -> String {
         match &self.status.backdrop_status {
-            BackdropStatus::ProceduralOnly => self.t("Procedural", "Процедурный").to_string(),
+            BackdropStatus::ProceduralOnly => self.t("Simple", "Упрощённый").to_string(),
             BackdropStatus::WallpaperActive => self.t("Wallpaper", "Обои").to_string(),
             BackdropStatus::LiveCaptureActive => self.t("Live screen", "Живой экран").to_string(),
             BackdropStatus::FallbackToWallpaper(_) => {
-                self.t("Wallpaper (fallback)", "Обои (откат)").to_string()
+                self.t("Wallpaper (fallback)", "Обои (резерв)").to_string()
             }
             BackdropStatus::FallbackToProcedural(_) => {
-                self.t("Procedural (fallback)", "Процедурный (откат)").to_string()
+                self.t("Simple (fallback)", "Упрощённый (резерв)").to_string()
             }
         }
     }
@@ -1355,22 +1487,22 @@ impl SettingsApp {
                 return self
                     .t(
                         "Live screen capture is unavailable while \"Show in screenshots\" is enabled; wallpaper fallback will be used.",
-                        "Захват живого экрана недоступен при включённом «Показывать на скриншотах»; будет использован откат на обои.",
+                        "Захват живого экрана недоступен, пока включён показ на скриншотах — вместо него будут использоваться обои.",
                     )
                     .to_string();
             }
             return match mode {
                 LiquidGlassMode::Procedural => self.t(
-                    "Procedural optical simulation — works everywhere with minimal overhead.",
-                    "Процедурная оптика — работает везде с минимальной нагрузкой.",
+                    "Fast built-in glass simulation — works everywhere with minimal load.",
+                    "Лёгкий встроенный эффект стекла — работает везде с минимальной нагрузкой.",
                 ),
                 LiquidGlassMode::Wallpaper => self.t(
-                    "Refracts and blurs the desktop wallpaper when the daemon is running.",
-                    "Преломляет и размывает обои рабочего стола, когда демон запущен.",
+                    "Refracts and blurs your desktop wallpaper while effects are running.",
+                    "Преломляет и размывает обои рабочего стола, когда эффекты запущены.",
                 ),
                 LiquidGlassMode::LiveScreen => self.t(
-                    "Captures live windows when supported; falls back to wallpaper if unavailable.",
-                    "Захватывает живые окна при поддержке системой; иначе откатывается на обои.",
+                    "Refracts open windows behind droplets when supported; falls back to wallpaper otherwise.",
+                    "Преломляет открытые окна за каплями, если это поддерживается системой; иначе использует обои.",
                 ),
             }
             .to_string();
@@ -1379,34 +1511,34 @@ impl SettingsApp {
         match &self.status.backdrop_status {
             BackdropStatus::ProceduralOnly => self
                 .t(
-                    "Active: Procedural optics (no screen capture).",
-                    "Активно: процедурная оптика (без захвата экрана).",
+                    "Active: Simple glass effect (no screen capture).",
+                    "Сейчас активно: упрощённый эффект стекла (без захвата экрана).",
                 )
                 .to_string(),
             BackdropStatus::WallpaperActive => self
                 .t(
-                    "Active: Wallpaper backdrop (real refraction and frosted blur on desktop).",
-                    "Активно: подложка обоев (реальное преломление и матовое размытие на рабочем столе).",
+                    "Active: Wallpaper mode (real refraction and frosted blur from your wallpaper).",
+                    "Сейчас активно: режим обоев (реальное преломление и размытие ваших обоев).",
                 )
                 .to_string(),
             BackdropStatus::LiveCaptureActive => self
                 .t(
                     "Active: Live screen capture (real refraction over open windows).",
-                    "Активно: захват живого экрана (реальное преломление поверх открытых окон).",
+                    "Сейчас активно: живой экран (реальное преломление поверх открытых окон).",
                 )
                 .to_string(),
             BackdropStatus::FallbackToWallpaper(reason) => {
                 let detail = self.format_backdrop_fallback_reason(reason);
                 format!(
                     "{}: {detail}",
-                    self.t("Fallback to wallpaper", "Откат на обои")
+                    self.t("Fallback to wallpaper", "Используются обои (резерв)")
                 )
             }
             BackdropStatus::FallbackToProcedural(reason) => {
                 let detail = self.format_backdrop_fallback_reason(reason);
                 format!(
                     "{}: {detail}",
-                    self.t("Fallback to procedural", "Откат на процедурный режим")
+                    self.t("Fallback to simple mode", "Упрощённый режим (резерв)")
                 )
             }
         }
@@ -1417,8 +1549,8 @@ impl SettingsApp {
         let lower = trimmed.to_ascii_lowercase();
         if lower.contains("excluded") || lower.contains("screenshot") {
             self.t(
-                "disable \"Show in screenshots\" to allow live screen capture.",
-                "отключите «Показывать на скриншотах», чтобы разрешить захват живого экрана.",
+                "turn off \"Show in screenshots\" on the Performance tab to use Live screen.",
+                "выключите «Показывать на скриншотах» на вкладке «Производительность», чтобы работал живой экран.",
             )
             .to_string()
         } else if lower.contains("wayland") || lower.contains("pipewire") || lower.contains("portal") {
@@ -1431,8 +1563,8 @@ impl SettingsApp {
             )
         } else if trimmed.is_empty() {
             self.t(
-                "selected backdrop tier is currently unavailable.",
-                "выбранный режим подложки сейчас недоступен.",
+                "selected mode is not supported on this desktop.",
+                "выбранный режим сейчас недоступен в этом окружении.",
             )
             .to_string()
         } else {
@@ -1557,6 +1689,9 @@ pub(crate) fn copy_section(tab: Tab, from: &Config, to: &mut Config) {
     let (f, t) = (&from.snow, &mut to.snow);
     match tab {
         Tab::SnowPhysics => {
+            t.snow_style = f.snow_style;
+            t.snow_shape = f.snow_shape;
+            t.live_weather = f.live_weather;
             t.intensity = f.intensity;
             t.flake_size_px = f.flake_size_px;
             t.style_mix = f.style_mix;
@@ -1573,6 +1708,7 @@ pub(crate) fn copy_section(tab: Tab, from: &Config, to: &mut Config) {
             t.cursor_radius_px = f.cursor_radius_px;
             t.cursor_force = f.cursor_force;
             t.window_shake_sensitivity = f.window_shake_sensitivity;
+            t.snowballs_enabled = f.snowballs_enabled;
             t.rounded_corners = f.rounded_corners;
             t.corner_radius_px = f.corner_radius_px;
             t.drift_sparkles = f.drift_sparkles;

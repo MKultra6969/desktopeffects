@@ -53,6 +53,10 @@ pub enum IpcRequest {
         x: f32,
         y: f32,
     },
+    /// Check GitHub Releases for a newer version immediately.
+    CheckForUpdates,
+    /// Download and install the latest available release immediately.
+    InstallUpdate,
     Shutdown,
 }
 

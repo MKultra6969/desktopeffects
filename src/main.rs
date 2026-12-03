@@ -4,7 +4,9 @@
 mod ipc_server;
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,12 +21,16 @@ use de_core::ipc::{IpcRequest, IpcResponse, ipc_endpoint_path};
 use de_core::policy::{BatteryTransition, RuntimePolicyController, visible_top_edge_segments};
 use de_core::presets::PresetKind;
 use de_core::types::{
-    BackdropStatus, LiquidGlassMode, RuntimeStatus, SessionBackend, SoundEvent, WindowRect,
+    BackdropStatus, LiquidGlassMode, RuntimeStatus, SessionBackend, SoundEvent, UpdateStatus,
+    WindowRect,
 };
-use de_core::update::{UpdateInfo, check_latest_release, current_version};
+use de_core::update::{
+    InstallStage, UpdateInfo, check_latest_release, cleanup_stale_update_backup, current_version,
+    download_and_install_update,
+};
 use de_platform::{
     OverlayBackend, OverlayEvent, OverlayTarget, TrayCommand, create_platform_overlay_backend,
-    notify_battery_saver, notify_update_available,
+    notify_battery_saver, notify_update_available, notify_update_installed,
 };
 use de_render::{
     GpuContext, MonitorRenderWorker, SharedSceneState, SurfaceCommand, SurfaceHandles,
@@ -77,7 +83,7 @@ where
             parsed.preset_override = Some(parse_preset_name(value)?);
         } else if arg == "--help" || arg == "-h" {
             println!(
-                "desktopeffects {}\n\nUSAGE:\n  desktopeffects [OPTIONS]\n\nOPTIONS:\n  --settings            Launch the native settings window\n  --backend=<BACKEND>   Force backend (auto|x11|kde-wayland|gnome-wayland|windows)\n  --preset=<PRESET>     Override graphics preset (pentium|low|mid|high|supermegaultra)\n  --debug               Enable verbose debug logging and translucent border\n  --version, -V         Print the current version\n  --check-update        Check GitHub Releases for a newer version\n  -h, --help            Print help",
+                "desktopeffects {}\n\nUSAGE:\n  desktopeffects [OPTIONS]\n\nOPTIONS:\n  --settings            Launch the native settings window\n  --backend=<BACKEND>   Force backend (auto|x11|kde-wayland|gnome-wayland|windows)\n  --preset=<PRESET>     Override graphics preset (pentium|low|mid|high|supermegaultra)\n  --debug               Enable verbose debug logging and translucent border\n  --version, -V         Print the current version\n  --check-update        Check GitHub Releases for a newer version\n  --update              Download and install the latest release if available\n  -h, --help            Print help",
                 current_version()
             );
             std::process::exit(0);
@@ -112,6 +118,8 @@ where
                     std::process::exit(1);
                 }
             }
+        } else if arg == "--update" {
+            run_cli_update();
         } else {
             anyhow::bail!("unknown argument '{arg}' (try --help)");
         }
@@ -211,20 +219,219 @@ fn spawn_settings_process() {
     }
 }
 
+const UPDATE_STARTUP_DELAY: Duration = Duration::from_secs(5);
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
-fn spawn_update_checker(tx: mpsc::Sender<Result<UpdateInfo, String>>) {
-    let _ = thread::Builder::new()
-        .name("de-update-check".into())
-        .spawn(move || {
-            loop {
-                let result = check_latest_release().map_err(|err| err.to_string());
-                if tx.send(result).is_err() {
-                    break;
+fn run_cli_update() -> ! {
+    match check_latest_release() {
+        Ok(info) if !info.update_available => {
+            println!(
+                "Already up to date: {} (latest v{})",
+                info.current_version, info.latest_version
+            );
+            std::process::exit(0);
+        }
+        Ok(info) => {
+            println!(
+                "Updating desktopeffects {} -> v{}...",
+                info.current_version, info.latest_version
+            );
+            match download_and_install_update(&info, |stage| match stage {
+                InstallStage::Downloading => println!("Downloading release archive..."),
+                InstallStage::Installing => println!("Verifying and installing binary..."),
+            }) {
+                Ok(path) => {
+                    println!(
+                        "Updated to v{} at {}. Restart a running daemon to load the new build.",
+                        info.latest_version,
+                        path.display()
+                    );
+                    std::process::exit(0);
                 }
-                thread::sleep(UPDATE_CHECK_INTERVAL);
+                Err(err) => {
+                    eprintln!("Update failed: {err}\nRelease page: {}", info.url);
+                    std::process::exit(1);
+                }
+            }
+        }
+        Err(de_core::update::UpdateError::NoReleases) => {
+            println!(
+                "No published GitHub releases yet (current {})",
+                current_version()
+            );
+            std::process::exit(0);
+        }
+        Err(err) => {
+            eprintln!("Update check failed: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+enum UpdateWorkerCmd {
+    Check { manual: bool },
+    Install(Option<UpdateInfo>),
+}
+
+enum UpdateWorkerEvent {
+    Status(UpdateStatus),
+    Checked { info: UpdateInfo, manual: bool },
+    Installed { version: String, target_exe: PathBuf },
+    Failed { message: String, manual: bool },
+}
+
+fn spawn_update_worker(
+    auto_update_enabled: Arc<AtomicBool>,
+    event_tx: mpsc::Sender<UpdateWorkerEvent>,
+) -> mpsc::Sender<UpdateWorkerCmd> {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<UpdateWorkerCmd>();
+    let _ = thread::Builder::new()
+        .name("de-update-worker".into())
+        .spawn(move || {
+            let mut next_auto_check = Instant::now() + UPDATE_STARTUP_DELAY;
+
+            let perform_install = |info: &UpdateInfo, tx: &mpsc::Sender<UpdateWorkerEvent>| {
+                let version = info.latest_version.clone();
+                let res = download_and_install_update(info, |stage| {
+                    let status = match stage {
+                        InstallStage::Downloading => UpdateStatus::Downloading {
+                            version: version.clone(),
+                        },
+                        InstallStage::Installing => UpdateStatus::Installing {
+                            version: version.clone(),
+                        },
+                    };
+                    let _ = tx.send(UpdateWorkerEvent::Status(status));
+                });
+                match res {
+                    Ok(target_exe) => {
+                        let _ = tx.send(UpdateWorkerEvent::Installed {
+                            version,
+                            target_exe,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(UpdateWorkerEvent::Failed {
+                            message: err.to_string(),
+                            manual: true,
+                        });
+                    }
+                }
+            };
+
+            let perform_check = |manual: bool, tx: &mpsc::Sender<UpdateWorkerEvent>| {
+                if manual {
+                    let _ = tx.send(UpdateWorkerEvent::Status(UpdateStatus::Checking));
+                }
+                match check_latest_release() {
+                    Ok(info) => {
+                        let can_install = info.can_auto_install();
+                        let should_auto_install = !manual
+                            && info.update_available
+                            && can_install
+                            && auto_update_enabled.load(Ordering::Relaxed);
+                        let _ = tx.send(UpdateWorkerEvent::Checked {
+                            info: info.clone(),
+                            manual,
+                        });
+                        if should_auto_install {
+                            perform_install(&info, tx);
+                        } else if info.update_available {
+                            let _ = tx.send(UpdateWorkerEvent::Status(UpdateStatus::Available {
+                                version: info.latest_version.clone(),
+                                url: info.url.clone(),
+                                can_auto_install: can_install,
+                            }));
+                        } else {
+                            let _ = tx.send(UpdateWorkerEvent::Status(UpdateStatus::UpToDate));
+                        }
+                    }
+                    Err(de_core::update::UpdateError::NoReleases) => {
+                        let _ = tx.send(UpdateWorkerEvent::Status(UpdateStatus::UpToDate));
+                    }
+                    Err(err) => {
+                        let _ = tx.send(UpdateWorkerEvent::Failed {
+                            message: err.to_string(),
+                            manual,
+                        });
+                    }
+                }
+            };
+
+            loop {
+                let wait = next_auto_check
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(60));
+                match cmd_rx.recv_timeout(wait) {
+                    Ok(UpdateWorkerCmd::Check { manual }) => {
+                        perform_check(manual, &event_tx);
+                    }
+                    Ok(UpdateWorkerCmd::Install(maybe_info)) => {
+                        let info = match maybe_info {
+                            Some(info) if info.update_available => Ok(info),
+                            _ => {
+                                let _ =
+                                    event_tx.send(UpdateWorkerEvent::Status(UpdateStatus::Checking));
+                                check_latest_release()
+                            }
+                        };
+                        match info {
+                            Ok(info) if info.update_available => {
+                                let _ = event_tx.send(UpdateWorkerEvent::Checked {
+                                    info: info.clone(),
+                                    manual: true,
+                                });
+                                perform_install(&info, &event_tx);
+                            }
+                            Ok(info) => {
+                                let _ = event_tx.send(UpdateWorkerEvent::Checked {
+                                    info,
+                                    manual: true,
+                                });
+                                let _ = event_tx
+                                    .send(UpdateWorkerEvent::Status(UpdateStatus::UpToDate));
+                            }
+                            Err(de_core::update::UpdateError::NoReleases) => {
+                                let _ = event_tx
+                                    .send(UpdateWorkerEvent::Status(UpdateStatus::UpToDate));
+                            }
+                            Err(err) => {
+                                let _ = event_tx.send(UpdateWorkerEvent::Failed {
+                                    message: err.to_string(),
+                                    manual: true,
+                                });
+                            }
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if Instant::now() >= next_auto_check {
+                            next_auto_check = Instant::now() + UPDATE_CHECK_INTERVAL;
+                            if auto_update_enabled.load(Ordering::Relaxed) {
+                                perform_check(false, &event_tx);
+                            }
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
         });
+    cmd_tx
+}
+
+fn relaunch_updated_daemon(exe: &Path, args: &[OsString]) {
+    tracing::info!(exe = %exe.display(), "Relaunching updated desktopeffects daemon");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = Command::new(exe).args(args).exec();
+        tracing::error!(?err, "Failed to exec updated daemon binary");
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(err) = Command::new(exe).args(args).spawn() {
+            tracing::error!(?err, "Failed to spawn updated daemon binary");
+        }
+    }
 }
 
 fn read_config_mtime() -> Option<SystemTime> {
@@ -241,6 +448,7 @@ fn build_runtime_status(
     paused: bool,
     fullscreen_paused_by: &Option<String>,
     latest_update: Option<&UpdateInfo>,
+    update_status: &UpdateStatus,
     backdrop_status: &BackdropStatus,
 ) -> RuntimeStatus {
     let mut per_monitor_fps: Vec<(String, f32)> = workers
@@ -280,6 +488,7 @@ fn build_runtime_status(
         latest_version: latest_update.map(|info| info.latest_version.clone()),
         update_url: latest_update.map(|info| info.url.clone()),
         update_available: latest_update.is_some_and(|info| info.update_available),
+        update_status: update_status.clone(),
         backdrop_status: backdrop_status.clone(),
     }
 }
@@ -335,7 +544,7 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
         .context("failed to register SIGTERM handler")?;
 
     let (ipc_tx, ipc_rx) = mpsc::channel::<IncomingIpcRequest>();
-    let _ipc_server =
+    let ipc_server =
         IpcServerHandle::start(ipc_tx).context("failed to bind local IPC endpoint")?;
 
     let mut backend: Box<dyn OverlayBackend> = create_platform_overlay_backend(
@@ -370,10 +579,13 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
     sound.set_enabled(audio_requested);
     let mut applied_audio_volume = config.audio.volume;
 
-    let (update_tx, update_rx) = mpsc::channel::<Result<UpdateInfo, String>>();
-    spawn_update_checker(update_tx);
+    let auto_update_enabled = Arc::new(AtomicBool::new(config.updates.auto_update));
+    let (update_event_tx, update_event_rx) = mpsc::channel::<UpdateWorkerEvent>();
+    let update_cmd_tx = spawn_update_worker(Arc::clone(&auto_update_enabled), update_event_tx);
     let mut latest_update: Option<UpdateInfo> = None;
-    let mut update_notified = false;
+    let mut update_status = UpdateStatus::Idle;
+    let mut update_notified_version: Option<String> = None;
+    let mut restart_after_shutdown: Option<PathBuf> = None;
 
     let shared_state = Arc::new(RwLock::new(SharedSceneState {
         config: config.clone(),
@@ -684,6 +896,7 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                         applied_paused,
                         &applied_fullscreen_by,
                         latest_update.as_ref(),
+                        &update_status,
                         &backdrop_status,
                     );
                     IpcResponse::State {
@@ -785,6 +998,15 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                 IpcRequest::ResetDesktopIce => {
                     update_scene_for_ipc(&shared_state, SharedSceneState::reset_desktop_ice)
                 }
+                IpcRequest::CheckForUpdates => {
+                    update_status = UpdateStatus::Checking;
+                    let _ = update_cmd_tx.send(UpdateWorkerCmd::Check { manual: true });
+                    IpcResponse::Ok
+                }
+                IpcRequest::InstallUpdate => {
+                    let _ = update_cmd_tx.send(UpdateWorkerCmd::Install(latest_update.clone()));
+                    IpcResponse::Ok
+                }
                 IpcRequest::Shutdown => {
                     shutdown.store(true, Ordering::Relaxed);
                     IpcResponse::Ok
@@ -797,22 +1019,49 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
             sound.play(event);
         }
 
-        while let Ok(result) = update_rx.try_recv() {
-            match result {
-                Ok(info) => {
-                    if info.update_available && !update_notified {
-                        update_notified = true;
+        while let Ok(event) = update_event_rx.try_recv() {
+            match event {
+                UpdateWorkerEvent::Status(status) => {
+                    update_status = status;
+                }
+                UpdateWorkerEvent::Checked { info, manual } => {
+                    if info.update_available
+                        && !manual
+                        && !info.can_auto_install()
+                        && update_notified_version.as_deref() != Some(info.latest_version.as_str())
+                    {
+                        update_notified_version = Some(info.latest_version.clone());
                         notify_update_available(&info.latest_version, &info.url, config.language);
                     }
                     tracing::info!(
                         current = %info.current_version,
                         latest = %info.latest_version,
                         update_available = info.update_available,
+                        can_auto_install = info.can_auto_install(),
                         "Checked GitHub releases"
                     );
                     latest_update = Some(info);
                 }
-                Err(err) => tracing::debug!(error = %err, "Update check failed"),
+                UpdateWorkerEvent::Installed {
+                    version,
+                    target_exe,
+                } => {
+                    tracing::info!(version = %version, exe = %target_exe.display(), "Update installed; restarting daemon");
+                    update_status = UpdateStatus::Restarting {
+                        version: version.clone(),
+                    };
+                    notify_update_installed(&version, config.language);
+                    restart_after_shutdown = Some(target_exe);
+                    shutdown.store(true, Ordering::Relaxed);
+                }
+                UpdateWorkerEvent::Failed { message, manual } => {
+                    if manual {
+                        tracing::warn!(error = %message, "Update operation failed");
+                        update_status = UpdateStatus::Failed(message);
+                    } else {
+                        tracing::debug!(error = %message, "Background update check failed");
+                    }
+                }
             }
         }
 
@@ -838,6 +1087,7 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
         }
 
         if config_dirty {
+            auto_update_enabled.store(config.updates.auto_update, Ordering::Relaxed);
             backend.set_show_in_screenshots(config.performance.show_in_screenshots);
             let live_requested = config.liquid_glass.backdrop_mode == LiquidGlassMode::LiveScreen;
             backend.set_live_capture(
@@ -919,10 +1169,18 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
         worker.stop_and_join();
     }
     drop(backend);
+    drop(ipc_server);
+    drop(update_cmd_tx);
+
+    if let Some(exe) = restart_after_shutdown {
+        let orig_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        relaunch_updated_daemon(&exe, &orig_args);
+    }
     Ok(())
 }
 
 fn main() -> Result<()> {
+    cleanup_stale_update_backup();
     let cli = parse_args(std::env::args().skip(1))?;
     init_tracing(cli.debug);
 

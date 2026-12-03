@@ -12,7 +12,7 @@ use de_core::policy::{
 use de_core::presets::{DriftSmoothing, PresetKind, PresetTable};
 use de_core::types::{
     CursorState, GnomeExtensionStatus, Language, MonitorInfo, RuntimeStatus, SessionBackend,
-    WindowRect,
+    UpdateStatus, WindowRect,
 };
 use de_core::{ClickEffectStyle, GarlandMode, GarlandPalette, SnowShape, SnowStyle};
 use std::io::{BufReader, Cursor};
@@ -148,6 +148,7 @@ intensity = 1.4
     assert_eq!(parsed.click_effects.scale, 1.0);
     assert!(!parsed.audio.enabled);
     assert_eq!(parsed.audio.volume, 0.85);
+    assert!(parsed.updates.auto_update);
 }
 
 #[test]
@@ -255,6 +256,8 @@ fn ipc_protocol_roundtrip_over_stream() {
         IpcRequest::RegrowAllIcicles,
         IpcRequest::ClearCondensation,
         IpcRequest::ResetDesktopIce,
+        IpcRequest::CheckForUpdates,
+        IpcRequest::InstallUpdate,
         IpcRequest::TriggerClickEffect { x: -80.5, y: 32.0 },
     ] {
         let wire = encode_message(&req).unwrap();
@@ -275,6 +278,11 @@ fn ipc_protocol_roundtrip_over_stream() {
             gnome_extension_status: GnomeExtensionStatus::NotApplicable,
             fullscreen_paused_by: None,
             current_pace: "Calm".into(),
+            update_status: UpdateStatus::Available {
+                version: "0.3.0".into(),
+                url: "https://example.test/release".into(),
+                can_auto_install: true,
+            },
             ..RuntimeStatus::default()
         }),
     };

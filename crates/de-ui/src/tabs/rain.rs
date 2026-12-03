@@ -32,11 +32,14 @@ impl SettingsApp {
             page = page.push(self.scene_off_banner(false));
         }
         page.push(group(
-            self.t("Streaks", "Струи"),
+            self.t("Streaks", "Струи дождя"),
             vec![
                 slider_row(
                     self.t("Intensity", "Интенсивность"),
-                    self.t("Falling-streak density only.", "Только плотность падающих струй."),
+                    self.t(
+                        "How heavy the falling rain looks (window droplets are configured below).",
+                        "Плотность падающих струй (капли на стекле настраиваются ниже).",
+                    ),
                     format!("{:.2}×", r.intensity),
                     0.0..=2.5,
                     r.intensity,
@@ -55,7 +58,7 @@ impl SettingsApp {
                     on,
                 ),
                 slider_row(
-                    self.t("Opacity", "Непрозрачность"),
+                    self.t("Visibility", "Видимость"),
                     "",
                     percent(r.opacity),
                     0.0..=1.0,
@@ -67,8 +70,8 @@ impl SettingsApp {
                 slider_row(
                     self.t("Wind strength", "Сила ветра"),
                     self.t(
-                        "Rain's own wind, independent of snow.",
-                        "Собственный ветер дождя, не снежный.",
+                        "Rain has its own wind, separate from snow.",
+                        "У дождя свой ветер, отдельный от снежного.",
                     ),
                     format!("{:.0} {}", r.wind_strength, self.t("px/s", "px/с")),
                     0.0..=300.0,
@@ -80,7 +83,7 @@ impl SettingsApp {
                 slider_row(
                     self.t("Gustiness", "Порывистость"),
                     self.t(
-                        "Squall waves modulating rain angle and speed.",
+                        "Squall waves that shift rain angle and speed.",
                         "Шквальные волны, меняющие наклон и скорость дождя.",
                     ),
                     percent(r.gustiness),
@@ -134,8 +137,11 @@ impl SettingsApp {
                     on,
                 ),
                 slider_row(
-                    self.t("Mist", "Дымка"),
-                    self.t("Wet haze from the downpour.", "Влажная пелена от ливня."),
+                    self.t("Rain mist", "Дождевая дымка"),
+                    self.t(
+                        "Soft wet haze in the air during a downpour.",
+                        "Лёгкая влажная пелена в воздухе во время ливня.",
+                    ),
                     percent(r.mist_intensity),
                     0.0..=1.0,
                     r.mist_intensity,
@@ -152,8 +158,8 @@ impl SettingsApp {
                     SwitchId::RainGlassDrops,
                     self.t("Running droplets", "Стекающие капли"),
                     self.t(
-                        "Droplets gather, run down and merge.",
-                        "Капли собираются, стекают и сливаются друг с другом.",
+                        "Water beads form, slide down, and merge into heavier drops.",
+                        "Капли собираются, стекают вниз и сливаются друг с другом.",
                     ),
                     r.glass_drops_enabled,
                     Message::RainGlassDropsToggled,
@@ -161,10 +167,10 @@ impl SettingsApp {
                 ),
                 stacked(
                     label_block(
-                        self.t("Surface", "Поверхность"),
+                        self.t("Where droplets appear", "Где появляются капли"),
                         self.t(
-                            "Where glass droplets accumulate and slide.",
-                            "Где собираются и стекают капли на стекле.",
+                            "Choose whether drops collect on windows, the whole screen, or both.",
+                            "Выберите, где капли собираются и стекают: на окнах, на всём экране или везде.",
                         ),
                         droplets_on,
                     ),
@@ -190,10 +196,10 @@ impl SettingsApp {
                     ),
                 ),
                 slider_row(
-                    self.t("Wet glass", "Мокрое стекло"),
+                    self.t("Droplet amount", "Количество капель"),
                     self.t(
-                        "Droplet spawn rate and count.",
-                        "Частота и количество капель на стекле.",
+                        "How densely water beads cover the glass.",
+                        "Как плотно капли покрывают стекло.",
                     ),
                     format!("{:.2}×", r.glass_density),
                     0.0..=2.0,
@@ -203,45 +209,52 @@ impl SettingsApp {
                     droplets_on,
                 ),
                 self.toggle_row(
+                    SwitchId::RainCursorWiper,
+                    self.t("Wipe droplets with cursor", "Стирать капли курсором"),
+                    self.t(
+                        "A quick mouse sweep brushes water beads off the glass.",
+                        "Быстрое движение мыши сметает капли со стекла.",
+                    ),
+                    r.cursor_wiper_enabled,
+                    Message::RainCursorWiperToggled,
+                    droplets_on,
+                ),
+                self.toggle_row(
                     SwitchId::RainSplashes,
                     self.t("Splashes", "Брызги"),
                     self.t(
-                        "Droplets bounce off window edges and the bottom of the screen.",
-                        "Капли отскакивают от краёв окон и низа экрана.",
+                        "Tiny splashes when rain hits window tops and the bottom of the screen.",
+                        "Мелкие брызги при ударе дождя о края окон и низ экрана.",
                     ),
                     r.splashes_enabled,
                     Message::RainSplashesToggled,
                     on,
                 ),
-                self.toggle_row(
-                    SwitchId::RainCursorWiper,
-                    self.t("Cursor wipes droplets", "Курсор стирает капли"),
-                    self.t(
-                        "A fast pointer sweep wipes droplets away.",
-                        "Быстрое движение мыши сметает капли.",
-                    ),
-                    r.cursor_wiper_enabled,
-                    Message::RainCursorWiperToggled,
-                    on,
-                ),
             ],
         ))
         .push(group(
-            self.t("Condensation", "Запотевание"),
+            self.t("Condensation", "Запотевание стекла"),
             vec![
                 self.toggle_row(
                     SwitchId::Condensation,
-                    self.t("Glass fogging", "Запотевание стекла"),
+                    self.t("Fogged glass", "Эффект запотевания"),
                     self.t(
-                        "Works both with rain and independently. Wipe trails with the cursor.",
-                        "Работает как с дождём, так и отдельно. Протирается курсором.",
+                        "Works in any weather mode. Move the cursor to wipe clear trails.",
+                        "Работает в любом режиме погоды. Проведите мышью, чтобы протереть стекло.",
                     ),
                     c.enabled,
                     Message::CondensationToggled,
                     true,
                 ),
                 stacked(
-                    label_block(self.t("Zone", "Зона"), "", cond_on),
+                    label_block(
+                        self.t("Area", "Область"),
+                        self.t(
+                            "Where condensation gathers on the screen.",
+                            "Где именно появляется запотевание.",
+                        ),
+                        cond_on,
+                    ),
                     segmented(
                         vec![
                             (
@@ -260,7 +273,7 @@ impl SettingsApp {
                                 Message::CondensationZoneChanged(CondensationZone::WallpaperOnly),
                             ),
                             (
-                                self.t("Fullscreen", "Весь экран"),
+                                self.t("Full screen", "Весь экран"),
                                 c.zone == CondensationZone::Fullscreen,
                                 Message::CondensationZoneChanged(CondensationZone::Fullscreen),
                             ),
@@ -279,7 +292,7 @@ impl SettingsApp {
                     cond_on,
                 ),
                 slider_row(
-                    self.t("Buildup speed", "Скорость запотевания"),
+                    self.t("Fogging speed", "Скорость запотевания"),
                     "",
                     format!("{:.2}×", c.buildup_rate),
                     0.05..=2.0,
@@ -289,10 +302,10 @@ impl SettingsApp {
                     cond_on,
                 ),
                 slider_row(
-                    self.t("Refog rate", "Восстановление тумана"),
+                    self.t("Refog speed", "Возврат тумана"),
                     self.t(
                         "How quickly wiped glass fogs over again.",
-                        "Как быстро протёртое стекло снова затягивается туманом.",
+                        "Как быстро протёртые следы снова затягиваются.",
                     ),
                     percent(c.refog_rate),
                     0.0..=1.0,
@@ -313,10 +326,10 @@ impl SettingsApp {
                 ),
                 self.toggle_row(
                     SwitchId::CondensationDrips,
-                    self.t("Condensation drips", "Капли конденсата"),
+                    self.t("Condensation drips", "Стекание влаги"),
                     self.t(
-                        "Dense moisture rolls down into running droplets.",
-                        "Накопившаяся влага стекает каплями вниз.",
+                        "Heavy moisture rolls down into running droplets.",
+                        "Накопившаяся влага собирается в стекающие капли.",
                     ),
                     c.drips_enabled,
                     Message::CondensationDripsToggled,
@@ -329,30 +342,30 @@ impl SettingsApp {
                         "Мгновенно убирает всё запотевание с экрана.",
                     ),
                     btn(
-                        self.t("Wipe clear", "Протереть стекло"),
+                        self.t("Wipe clear", "Протереть"),
                         Kind::Secondary,
-                        cond_on.then_some(Message::ClearCondensation),
+                        (cond_on && self.daemon_connected).then_some(Message::ClearCondensation),
                     ),
-                    cond_on,
+                    cond_on && self.daemon_connected,
                 ),
             ],
         ))
         .push(group(
-            "Liquid Glass",
+            self.t("Glass optics (Liquid Glass)", "Оптика стекла (Liquid Glass)"),
             vec![
                 column![
                     label_block(
-                        self.t("Backdrop", "Подложка"),
+                        self.t("Background behind glass", "Что видно сквозь стекло"),
                         self.t(
-                            "Optical source for droplet refraction, condensation and desktop ice.",
-                            "Источник для преломления капель, запотевания и льда на обоях.",
+                            "Controls how droplets, condensation, and desktop ice refract the image behind them.",
+                            "Определяет, что именно преломляют и размывают капли, запотевание и лёд на обоях.",
                         ),
                         true,
                     ),
                     segmented(
                         vec![
                             (
-                                self.t("Procedural", "Процедурный"),
+                                self.t("Simple", "Упрощённый"),
                                 lg.backdrop_mode == LiquidGlassMode::Procedural,
                                 Message::LiquidGlassModeChanged(LiquidGlassMode::Procedural),
                             ),
@@ -377,7 +390,10 @@ impl SettingsApp {
                 .into(),
                 slider_row(
                     self.t("Refraction", "Преломление"),
-                    "",
+                    self.t(
+                        "How strongly water drops and ice bend the background.",
+                        "Насколько сильно капли и лёд искажают фон за собой.",
+                    ),
                     percent(lg.refraction_strength),
                     0.0..=1.5,
                     lg.refraction_strength,
@@ -386,8 +402,11 @@ impl SettingsApp {
                     true,
                 ),
                 slider_row(
-                    self.t("Glass blur", "Размытие стекла"),
-                    "",
+                    self.t("Glass blur", "Матовость стекла"),
+                    self.t(
+                        "Blur strength of fogged and frosted glass.",
+                        "Степень размытия запотевшего и обледеневшего стекла.",
+                    ),
                     percent(lg.blur_strength),
                     0.0..=1.0,
                     lg.blur_strength,
@@ -396,10 +415,10 @@ impl SettingsApp {
                     true,
                 ),
                 slider_row(
-                    self.t("Dispersion", "Дисперсия"),
+                    self.t("Prism shimmer", "Радужный блик"),
                     self.t(
-                        "Subtle chromatic prism edge inside droplets.",
-                        "Тонкая призматическая кайма внутри капель.",
+                        "Subtle chromatic rainbow edge inside water droplets.",
+                        "Тонкая цветная кайма по краям капель (дисперсия).",
                     ),
                     percent(lg.dispersion),
                     0.0..=1.0,
@@ -409,10 +428,10 @@ impl SettingsApp {
                     true,
                 ),
                 slider_row(
-                    self.t("Caustics", "Каустика"),
+                    self.t("Light highlights", "Световые блики"),
                     self.t(
-                        "Focused bright spot inside droplet shadows.",
-                        "Сфокусированный световой блик в тени капель.",
+                        "Bright focused glints cast through droplets (caustics).",
+                        "Яркие солнечные блики сквозь капли воды (каустика).",
                     ),
                     percent(lg.caustic_intensity),
                     0.0..=1.0,
@@ -423,10 +442,10 @@ impl SettingsApp {
                 ),
                 stacked(
                     label_block(
-                        self.t("Live capture rate", "Частота захвата"),
+                        self.t("Live capture rate", "Частота обновления фона"),
                         self.t(
-                            "Used only in Live screen mode.",
-                            "Используется только в режиме «Живой экран».",
+                            "Used only in Live screen mode. Lower values use less GPU.",
+                            "Работает только в режиме «Живой экран». Ниже — меньше нагрузка.",
                         ),
                         live_mode,
                     ),

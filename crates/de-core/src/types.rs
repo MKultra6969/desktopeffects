@@ -333,6 +333,34 @@ pub enum GnomeExtensionStatus {
     Error(String),
 }
 
+/// Live status of update checks and automatic/manual update installation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available {
+        version: String,
+        url: String,
+        can_auto_install: bool,
+    },
+    Downloading {
+        version: String,
+    },
+    Installing {
+        version: String,
+    },
+    Restarting {
+        version: String,
+    },
+    InstalledNeedsRestart {
+        version: String,
+    },
+    Failed(String),
+}
+
 /// Live daemon status snapshot returned to `--settings` UI over IPC.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -352,5 +380,6 @@ pub struct RuntimeStatus {
     pub latest_version: Option<String>,
     pub update_url: Option<String>,
     pub update_available: bool,
+    pub update_status: UpdateStatus,
     pub backdrop_status: BackdropStatus,
 }

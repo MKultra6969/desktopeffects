@@ -198,6 +198,29 @@ pub fn notify_update_available(version: &str, url: &str, language: Language) {
     }
 }
 
+/// Sends a non-fatal desktop notification after an automatic update finishes installing.
+pub fn notify_update_installed(version: &str, language: Language) {
+    let body = match language {
+        Language::Eng => format!(
+            "DesktopEffects was updated to v{version} and is restarting to apply the update."
+        ),
+        Language::Rus => {
+            format!("DesktopEffects обновлён до v{version} и перезапускается для применения.")
+        }
+    };
+    if let Err(err) = notify_rust::Notification::new()
+        .summary(language.t(
+            "DesktopEffects updated",
+            "DesktopEffects обновлён",
+        ))
+        .body(&body)
+        .appname("desktopeffects")
+        .show()
+    {
+        tracing::warn!(?err, "Failed to display update installed notification");
+    }
+}
+
 /// Opens a URL with the platform's default browser.
 pub fn open_url(url: &str) {
     #[cfg(target_os = "linux")]

@@ -536,6 +536,20 @@ impl Default for MonitorOverride {
     }
 }
 
+/// Automatic update checking and installation preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// When enabled, the daemon periodically checks GitHub Releases and installs updates automatically.
+    pub auto_update: bool,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self { auto_update: true }
+    }
+}
+
 /// Top-level `desktopeffects` configuration stored in TOML.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -553,6 +567,7 @@ pub struct Config {
     pub click_effects: ClickEffectsConfig,
     pub audio: AudioConfig,
     pub performance: PerformanceConfig,
+    pub updates: UpdateConfig,
     pub monitors: BTreeMap<String, MonitorOverride>,
 }
 
@@ -572,6 +587,7 @@ impl Default for Config {
             click_effects: ClickEffectsConfig::default(),
             audio: AudioConfig::default(),
             performance: PerformanceConfig::default(),
+            updates: UpdateConfig::default(),
             monitors: BTreeMap::new(),
         };
         cfg.apply_preset(PresetKind::Mid);

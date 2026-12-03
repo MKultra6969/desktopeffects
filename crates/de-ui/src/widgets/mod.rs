@@ -40,21 +40,24 @@ pub(crate) fn nav_item<'a>(
     label: &'a str,
     tab: Tab,
     current: Tab,
+    badge: bool,
 ) -> Element<'a, Message> {
     let active = tab == current;
-    button(
-        row![
-            icon(glyph, if active { ACCENT_BRIGHT } else { TEXT_SECONDARY }),
-            text(label).size(13),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    )
-    .on_press(Message::SelectTab(tab))
-    .padding([8, 10])
-    .width(Length::Fill)
-    .style(nav_button_style(active))
-    .into()
+    let mut content = row![
+        icon(glyph, if active { ACCENT_BRIGHT } else { TEXT_SECONDARY }),
+        text(label).size(13).width(Length::Fill),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    if badge {
+        content = content.push(status_dot(ACCENT_BRIGHT));
+    }
+    button(content)
+        .on_press(Message::SelectTab(tab))
+        .padding([8, 10])
+        .width(Length::Fill)
+        .style(nav_button_style(active))
+        .into()
 }
 
 /// Drawn radio indicator; text glyphs (●/○) render at uneven widths across fonts.
@@ -162,9 +165,9 @@ pub(crate) fn compact_btn<'a>(glyph: Icon, label: &'a str, msg: Option<Message>)
     .into()
 }
 
-pub(crate) fn small_btn<'a>(label: &'a str, msg: Message) -> Element<'a, Message> {
+pub(crate) fn small_btn<'a>(label: &'a str, msg: Option<Message>) -> Element<'a, Message> {
     button(text(label).size(12))
-        .on_press(msg)
+        .on_press_maybe(msg)
         .padding([4, 10])
         .style(action_button_style(Kind::Ghost))
         .into()
@@ -240,6 +243,13 @@ pub(crate) fn hint<'a>(content: &'a str) -> Element<'a, Message> {
     text(content).size(12).color(TEXT_SECONDARY).into()
 }
 
+pub(crate) fn hint_enabled<'a>(content: &'a str, enabled: bool) -> Element<'a, Message> {
+    text(content)
+        .size(12)
+        .color(if enabled { TEXT_SECONDARY } else { TEXT_MUTED })
+        .into()
+}
+
 pub(crate) fn label_block<'a>(
     label: impl Into<String>,
     hint: impl Into<String>,
@@ -292,11 +302,12 @@ pub(crate) fn value_row<'a>(label: &'a str, value: String) -> Element<'a, Messag
     .into()
 }
 
-pub(crate) fn scale_hints<'a>(left: &'a str, right: &'a str) -> Element<'a, Message> {
+pub(crate) fn scale_hints<'a>(left: &'a str, right: &'a str, enabled: bool) -> Element<'a, Message> {
+    let color = if enabled { TEXT_SECONDARY } else { TEXT_MUTED };
     row![
-        text(left).size(12).color(TEXT_SECONDARY),
+        text(left).size(12).color(color),
         space::horizontal(),
-        text(right).size(12).color(TEXT_SECONDARY),
+        text(right).size(12).color(color),
     ]
     .into()
 }

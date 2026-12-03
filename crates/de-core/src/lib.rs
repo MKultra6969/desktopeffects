@@ -12,7 +12,7 @@ pub mod update;
 pub use config::{
     AtmosphereConfig, AudioConfig, ClickEffectsConfig, CondensationConfig, Config, ConfigError,
     FullscreenAction, GarlandConfig, LiquidGlassConfig, MonitorOverride, PerformanceConfig,
-    RainConfig, SceneConfig, SnowConfig,
+    RainConfig, SceneConfig, SnowConfig, UpdateConfig,
 };
 pub use ipc::{IpcError, IpcRequest, IpcResponse, ipc_endpoint_path};
 pub use policy::{
@@ -24,6 +24,9 @@ pub use types::{
     BackdropImage, BackdropStatus, ClickEffectStyle, CondensationZone, CursorState,
     DesktopIceStyle, GarlandMode, GarlandPalette, GnomeExtensionStatus, LiquidGlassMode,
     MonitorInfo, PaceMode, RainDropSurface, RuntimeStatus, SceneMode, SessionBackend, SnowShape,
-    SnowStyle, SoundEvent, SoundEventKind, WindowRect,
+    SnowStyle, SoundEvent, SoundEventKind, UpdateStatus, WindowRect,
 };
-pub use update::{UpdateError, UpdateInfo, check_latest_release, current_version};
+pub use update::{
+    InstallStage, ReleaseAsset, UpdateError, UpdateInfo, can_self_update, check_latest_release,
+    cleanup_stale_update_backup, current_version, download_and_install_update,
+};

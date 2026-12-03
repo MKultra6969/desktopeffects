@@ -5,7 +5,7 @@ use iced::widget::column;
 
 use crate::format::percent;
 use crate::state::{Message, SettingsApp, SwitchId};
-use crate::widgets::{group, hint, slider_row};
+use crate::widgets::{group, hint_enabled, slider_row, stacked};
 
 impl SettingsApp {
     pub(crate) fn view_drifts_and_input(&self) -> Element<'_, Message> {
@@ -17,11 +17,14 @@ impl SettingsApp {
             page = page.push(self.scene_off_banner(true));
         }
         page.push(group(
-            self.t("Accumulation", "Накопление"),
+            self.t("Snowdrifts", "Сугробы"),
             vec![
                 slider_row(
-                    self.t("Accumulation rate", "Скорость накопления"),
-                    "",
+                    self.t("Accumulation speed", "Скорость накопления"),
+                    self.t(
+                        "How quickly snow piles up on window tops and the screen edge.",
+                        "Как быстро снег собирается на окнах и внизу экрана.",
+                    ),
                     format!("{:.2}×", s.accumulation_rate),
                     0.0..=2.5,
                     s.accumulation_rate,
@@ -41,7 +44,10 @@ impl SettingsApp {
                 ),
                 slider_row(
                     self.t("Edge shedding", "Осыпание с краёв"),
-                    "",
+                    self.t(
+                        "How easily tall drifts slide off window corners.",
+                        "Как активно высокие сугробы скатываются с краёв окон.",
+                    ),
                     percent(s.avalanche_rate),
                     0.0..=2.0,
                     s.avalanche_rate,
@@ -51,7 +57,10 @@ impl SettingsApp {
                 ),
                 slider_row(
                     self.t("Melting", "Таяние"),
-                    "",
+                    self.t(
+                        "How fast snowdrifts shrink over time.",
+                        "Как быстро сугробы уменьшаются со временем.",
+                    ),
                     percent(s.melt_rate),
                     0.0..=1.5,
                     s.melt_rate,
@@ -66,7 +75,10 @@ impl SettingsApp {
             vec![
                 slider_row(
                     self.t("Cursor radius", "Радиус курсора"),
-                    "",
+                    self.t(
+                        "Area around the pointer that pushes snow aside.",
+                        "Область вокруг мыши, которая раздувает снег.",
+                    ),
                     format!("{:.0} px", s.cursor_radius_px),
                     0.0..=250.0,
                     s.cursor_radius_px,
@@ -76,7 +88,10 @@ impl SettingsApp {
                 ),
                 slider_row(
                     self.t("Cursor force", "Сила курсора"),
-                    "",
+                    self.t(
+                        "How strongly moving the mouse scatters snowflakes.",
+                        "Насколько сильно движение мыши разгоняет снежинки.",
+                    ),
                     format!("{:.2}×", s.cursor_force),
                     0.0..=3.0,
                     s.cursor_force,
@@ -87,7 +102,7 @@ impl SettingsApp {
                 slider_row(
                     self.t("Window shake", "Стряхивание окном"),
                     self.t(
-                        "How much snow falls off when a window moves.",
+                        "How much snow falls off when you drag a window.",
                         "Сколько снега слетает при перемещении окна.",
                     ),
                     format!("{:.2}×", s.window_shake_sensitivity),
@@ -97,32 +112,37 @@ impl SettingsApp {
                     Message::ShakeSensitivityChanged,
                     on,
                 ),
-                self.toggle_row(
-                    SwitchId::Snowballs,
-                    self.t("Snowballs", "Снежки"),
-                    self.t(
-                        "Sculpt a snowball from a drift and throw it.",
-                        "Слепите снежок из сугроба и бросьте его.",
+                stacked(
+                    self.toggle_row(
+                        SwitchId::Snowballs,
+                        self.t("Snowballs", "Снежки"),
+                        self.t(
+                            "Scoop a snowball from a drift and throw it across the screen.",
+                            "Слепите снежок из сугроба и бросьте его через экран.",
+                        ),
+                        s.snowballs_enabled,
+                        Message::SnowballsToggled,
+                        on,
                     ),
-                    s.snowballs_enabled,
-                    Message::SnowballsToggled,
-                    on,
+                    hint_enabled(
+                        self.t(
+                            "Controls: hold Shift or right-click a drift, then release (or flick) to throw. On KDE Wayland use Meta+Shift+B.",
+                            "Управление: зажмите Shift или ПКМ на сугробе и отпустите (или взмахните мышью). В KDE Wayland — Meta+Shift+B.",
+                        ),
+                        on && s.snowballs_enabled,
+                    ),
                 ),
-                hint(self.t(
-                    "Hold Shift or right-click a drift, release to throw; a quick flick also throws. On KDE Wayland use Meta+Shift+B.",
-                    "Удерживайте Shift или ПКМ на сугробе, отпустите для броска; быстрый взмах тоже бросает. В KDE Wayland — Meta+Shift+B.",
-                )),
             ],
         ))
         .push(group(
-            self.t("Appearance", "Вид"),
+            self.t("Appearance", "Внешний вид"),
             vec![
                 self.toggle_row(
                     SwitchId::RoundedCorners,
                     self.t("Rounded window corners", "Скруглённые углы окон"),
                     self.t(
-                        "Snow follows the corner shape.",
-                        "Снег повторяет форму углов.",
+                        "Snow caps curve smoothly along rounded window tops.",
+                        "Снег плавно повторяет скруглённые углы окон.",
                     ),
                     s.rounded_corners,
                     Message::RoundedCornersToggled,
@@ -130,7 +150,10 @@ impl SettingsApp {
                 ),
                 slider_row(
                     self.t("Corner radius", "Радиус скругления"),
-                    "",
+                    self.t(
+                        "Match your desktop theme's window corners.",
+                        "Подберите под скругление окон вашей темы.",
+                    ),
                     format!("{:.0} px", s.corner_radius_px),
                     0.0..=18.0,
                     s.corner_radius_px,
@@ -141,7 +164,10 @@ impl SettingsApp {
                 self.toggle_row(
                     SwitchId::DriftSparkles,
                     self.t("Drift sparkle", "Блеск на сугробах"),
-                    self.t("Occasional sparks on the crests.", "Редкие искры на гребнях."),
+                    self.t(
+                        "Subtle crystal glints along snowdrift crests.",
+                        "Лёгкие искорки света на гребнях сугробов.",
+                    ),
                     s.drift_sparkles,
                     Message::DriftSparklesToggled,
                     on,
@@ -150,8 +176,8 @@ impl SettingsApp {
                     SwitchId::WallpaperTint,
                     self.t("Wallpaper-tinted shadows", "Тени в цвет обоев"),
                     self.t(
-                        "Drift shadows take the wallpaper's tint.",
-                        "Тени сугробов берут оттенок обоев.",
+                        "Drift shadows softly match your desktop wallpaper.",
+                        "Тени сугробов мягко подстраиваются под цвет обоев.",
                     ),
                     s.wallpaper_shadow_tint,
                     Message::WallpaperShadowTintToggled,
