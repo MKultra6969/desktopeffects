@@ -13,13 +13,12 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
+use de_audio::SoundEngine;
 use de_core::config::Config;
 use de_core::ipc::{IpcRequest, IpcResponse, ipc_endpoint_path};
-use de_core::policy::{
-    BatteryTransition, RuntimePolicyController, visible_top_edge_segments,
-};
+use de_core::policy::{BatteryTransition, RuntimePolicyController, visible_top_edge_segments};
 use de_core::presets::PresetKind;
-use de_core::types::{RuntimeStatus, SessionBackend, WindowRect};
+use de_core::types::{RuntimeStatus, SessionBackend, SoundEvent, WindowRect};
 use de_platform::{
     OverlayBackend, OverlayEvent, OverlayTarget, TrayCommand, create_platform_overlay_backend,
     notify_battery_saver,
@@ -142,7 +141,11 @@ fn attach_overlay_worker(
             workers.insert(monitor_id, worker);
         }
         Err(err) => {
-            tracing::error!(monitor_id, ?err, "Failed to initialize overlay wgpu surface");
+            tracing::error!(
+                monitor_id,
+                ?err,
+                "Failed to initialize overlay wgpu surface"
+            );
         }
     }
 }
@@ -246,6 +249,19 @@ fn log_occlusion_debug(windows: &[WindowRect]) {
     }
 }
 
+fn update_scene_for_ipc(
+    state: &RwLock<SharedSceneState>,
+    update: impl FnOnce(&mut SharedSceneState),
+) -> IpcResponse {
+    match state.write() {
+        Ok(mut state) => {
+            update(&mut state);
+            IpcResponse::Ok
+        }
+        Err(err) => IpcResponse::Error(err.to_string()),
+    }
+}
+
 fn run_daemon(cli: CliArgs) -> Result<()> {
     let mut config = Config::load_or_default().context("failed to load configuration")?;
     if let Some(preset) = cli.preset_override {
@@ -260,18 +276,18 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
         .context("failed to register SIGTERM handler")?;
 
     let (ipc_tx, ipc_rx) = mpsc::channel::<IncomingIpcRequest>();
-    let _ipc_server = IpcServerHandle::start(ipc_tx)
-        .context("failed to bind local IPC endpoint")?;
+    let _ipc_server =
+        IpcServerHandle::start(ipc_tx).context("failed to bind local IPC endpoint")?;
 
-    let mut backend: Box<dyn OverlayBackend> =
-        create_platform_overlay_backend(
-            cli.backend_override,
-            config.active_preset,
-            config.language,
-        )
-            .context("failed to initialize platform overlay backend")?;
+    let mut backend: Box<dyn OverlayBackend> = create_platform_overlay_backend(
+        cli.backend_override,
+        config.active_preset,
+        config.language,
+    )
+    .context("failed to initialize platform overlay backend")?;
     backend.set_show_in_screenshots(config.performance.show_in_screenshots);
     backend.sync_tray_scene(&config.scene);
+    backend.sync_tray_effects(config.garland.enabled, config.audio.enabled);
 
     tracing::info!(
         backend = backend.backend_kind().display_name(),
@@ -281,16 +297,21 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
         "Starting desktopeffects GPU snow overlay daemon"
     );
 
+    let (sound_tx, sound_rx) = mpsc::channel::<SoundEvent>();
+    let mut sound = SoundEngine::new();
+    sound.set_volume(config.audio.volume);
+    let mut audio_requested = config.audio.enabled;
+    let mut applied_audio_device = config.audio.device.clone();
+    sound.set_device(applied_audio_device.clone());
+    sound.set_enabled(audio_requested);
+    let mut applied_audio_volume = config.audio.volume;
+
     let shared_state = Arc::new(RwLock::new(SharedSceneState {
         config: config.clone(),
-        windows: Arc::new(Vec::new()),
-        monitor_layout: Arc::new(Vec::new()),
-        cursor: Default::default(),
-        wallpaper_tint: [0.76, 0.87, 0.98],
-        blow_away_seq: 0,
-        snowball_pickup_seq: 0,
         debug_visual: cli.debug,
         revision: 1,
+        sound_tx: Some(sound_tx),
+        ..Default::default()
     }));
 
     let mut gpu = GpuContext::new();
@@ -307,7 +328,8 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
         );
     }
     if let Ok(mut guard) = shared_state.write() {
-        guard.monitor_layout = Arc::new(workers.values().map(|w| w.monitor_info().clone()).collect());
+        guard.monitor_layout =
+            Arc::new(workers.values().map(|w| w.monitor_info().clone()).collect());
     }
 
     let mut policy = RuntimePolicyController::new();
@@ -349,7 +371,13 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                             height,
                             scale_factor,
                         } => {
-                            tracing::debug!(monitor_id, width, height, scale_factor, "Overlay resized");
+                            tracing::debug!(
+                                monitor_id,
+                                width,
+                                height,
+                                scale_factor,
+                                "Overlay resized"
+                            );
                             if let Some(worker) = workers.get(&monitor_id) {
                                 worker.send(SurfaceCommand::Resize { width, height });
                             }
@@ -394,6 +422,17 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                                 last_cursor_log = Instant::now();
                             }
                         }
+                        OverlayEvent::LeftClick { x, y } => {
+                            if let Ok(mut guard) = shared_state.write() {
+                                guard.record_click(x, y);
+                            }
+                        }
+                        OverlayEvent::ReleaseSnowball => {
+                            if let Ok(mut guard) = shared_state.write() {
+                                guard.snowball_release_seq =
+                                    guard.snowball_release_seq.wrapping_add(1);
+                            }
+                        }
                         OverlayEvent::PickupSnowball => {
                             if let Ok(mut guard) = shared_state.write() {
                                 guard.snowball_pickup_seq =
@@ -407,7 +446,10 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                                     preset,
                                     should_notify,
                                 } => {
-                                    tracing::info!(preset = preset.label(), "Battery saver activated");
+                                    tracing::info!(
+                                        preset = preset.label(),
+                                        "Battery saver activated"
+                                    );
                                     if should_notify {
                                         notify_battery_saver(preset, config.language);
                                     }
@@ -416,7 +458,10 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                                     caps_dirty = true;
                                 }
                                 BatteryTransition::RestoredAc { preset } => {
-                                    tracing::info!(preset = preset.label(), "AC power restored; preset restored");
+                                    tracing::info!(
+                                        preset = preset.label(),
+                                        "AC power restored; preset restored"
+                                    );
                                     backend.sync_tray_state(applied_paused, config.active_preset);
                                     config_dirty = true;
                                     caps_dirty = true;
@@ -444,14 +489,20 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                                 policy_dirty = true;
                             }
                             TrayCommand::SelectPreset(preset) => {
-                                tracing::info!(preset = preset.label(), "Preset selected from tray/panel");
+                                tracing::info!(
+                                    preset = preset.label(),
+                                    "Preset selected from tray/panel"
+                                );
                                 config.apply_preset(preset);
                                 backend.sync_tray_state(applied_paused, config.active_preset);
                                 config_dirty = true;
                                 caps_dirty = true;
                             }
                             TrayCommand::SelectScene(mode) => {
-                                tracing::info!(scene = mode.label(), "Scene selected from tray/panel");
+                                tracing::info!(
+                                    scene = mode.label(),
+                                    "Scene selected from tray/panel"
+                                );
                                 config.scene.primary = mode;
                                 config.scene.mix_enabled = false;
                                 config.scene.secondary = mode.other();
@@ -460,7 +511,10 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                             TrayCommand::ToggleMix => {
                                 config.scene.mix_enabled = !config.scene.mix_enabled;
                                 config.scene.secondary = config.scene.primary.other();
-                                tracing::info!(mix = config.scene.mix_enabled, "Scene mix toggled from tray/panel");
+                                tracing::info!(
+                                    mix = config.scene.mix_enabled,
+                                    "Scene mix toggled from tray/panel"
+                                );
                                 config_dirty = true;
                             }
                             TrayCommand::BlowAway => {
@@ -469,12 +523,33 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                                     guard.blow_away_seq = guard.blow_away_seq.wrapping_add(1);
                                 }
                             }
+                            TrayCommand::DropAllIcicles => {
+                                if let Ok(mut guard) = shared_state.write() {
+                                    guard.drop_all_icicles();
+                                }
+                            }
+                            TrayCommand::RegrowAllIcicles => {
+                                if let Ok(mut guard) = shared_state.write() {
+                                    guard.regrow_all_icicles();
+                                }
+                            }
+                            TrayCommand::ToggleGarland => {
+                                config.garland.enabled = !config.garland.enabled;
+                                config_dirty = true;
+                            }
+                            TrayCommand::ToggleSound => {
+                                config.audio.enabled = !config.audio.enabled;
+                                config_dirty = true;
+                            }
                             TrayCommand::OpenSettings => {
                                 spawn_settings_process();
                             }
                             TrayCommand::ReloadConfig => match Config::load_or_default() {
                                 Ok(new_cfg) => {
-                                    tracing::info!(preset = new_cfg.active_preset.label(), "Reloaded config.toml");
+                                    tracing::info!(
+                                        preset = new_cfg.active_preset.label(),
+                                        "Reloaded config.toml"
+                                    );
                                     config = new_cfg;
                                     last_config_mtime = read_config_mtime();
                                     backend.sync_tray_state(applied_paused, config.active_preset);
@@ -597,12 +672,28 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                     }
                     IpcResponse::Ok
                 }
+                IpcRequest::TriggerClickEffect { x, y } if !x.is_finite() || !y.is_finite() => {
+                    IpcResponse::Error("click coordinates must be finite".into())
+                }
+                IpcRequest::TriggerClickEffect { x, y } => {
+                    update_scene_for_ipc(&shared_state, |state| state.record_click(x, y))
+                }
+                IpcRequest::DropAllIcicles => {
+                    update_scene_for_ipc(&shared_state, SharedSceneState::drop_all_icicles)
+                }
+                IpcRequest::RegrowAllIcicles => {
+                    update_scene_for_ipc(&shared_state, SharedSceneState::regrow_all_icicles)
+                }
                 IpcRequest::Shutdown => {
                     shutdown.store(true, Ordering::Relaxed);
                     IpcResponse::Ok
                 }
             };
             let _ = reply_tx.send(reply);
+        }
+
+        while let Ok(event) = sound_rx.try_recv() {
+            sound.play(event);
         }
 
         // Hot-reload config.toml if modified externally by user
@@ -630,6 +721,19 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
             backend.set_show_in_screenshots(config.performance.show_in_screenshots);
             backend.sync_tray_scene(&config.scene);
             backend.sync_tray_language(config.language);
+            backend.sync_tray_effects(config.garland.enabled, config.audio.enabled);
+            if config.audio.device != applied_audio_device {
+                applied_audio_device = config.audio.device.clone();
+                sound.set_device(applied_audio_device.clone());
+            }
+            if config.audio.enabled != audio_requested {
+                audio_requested = config.audio.enabled;
+                sound.set_enabled(audio_requested);
+            }
+            if (config.audio.volume - applied_audio_volume).abs() > f32::EPSILON {
+                sound.set_volume(config.audio.volume);
+                applied_audio_volume = config.audio.volume;
+            }
             if let Ok(mut guard) = shared_state.write() {
                 guard.config = config.clone();
                 guard.revision = guard.revision.wrapping_add(1);
@@ -640,7 +744,9 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
             let eff = policy.evaluate(&latest_windows, &config);
             if eff.fullscreen_paused_by != applied_fullscreen_by {
                 match &eff.fullscreen_paused_by {
-                    Some(app) => tracing::info!(app = %app, action = ?config.performance.fullscreen_action, "Fullscreen rule triggered"),
+                    Some(app) => {
+                        tracing::info!(app = %app, action = ?config.performance.fullscreen_action, "Fullscreen rule triggered")
+                    }
                     None => tracing::info!("Fullscreen trigger cleared"),
                 }
                 applied_fullscreen_by = eff.fullscreen_paused_by;
@@ -666,6 +772,7 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
     }
 
     tracing::info!("Shutting down overlay workers and platform surfaces");
+    sound.shutdown();
     for (_, mut worker) in workers.drain() {
         worker.stop_and_join();
     }

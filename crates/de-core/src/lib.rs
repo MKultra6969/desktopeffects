@@ -9,8 +9,8 @@ pub mod presets;
 pub mod types;
 
 pub use config::{
-    AtmosphereConfig, Config, ConfigError, FullscreenAction, MonitorOverride, PerformanceConfig,
-    RainConfig, SceneConfig, SnowConfig,
+    AtmosphereConfig, AudioConfig, ClickEffectsConfig, Config, ConfigError, FullscreenAction,
+    GarlandConfig, MonitorOverride, PerformanceConfig, RainConfig, SceneConfig, SnowConfig,
 };
 pub use ipc::{IpcError, IpcRequest, IpcResponse, ipc_endpoint_path};
 pub use policy::{
@@ -19,6 +19,7 @@ pub use policy::{
 };
 pub use presets::{DriftSmoothing, PresetKind, PresetTable, SnowQualitySettings};
 pub use types::{
-    CursorState, GnomeExtensionStatus, MonitorInfo, PaceMode, RuntimeStatus, SceneMode,
-    SessionBackend, WindowRect,
+    ClickEffectStyle, CursorState, GarlandMode, GarlandPalette, GnomeExtensionStatus, MonitorInfo,
+    PaceMode, RuntimeStatus, SceneMode, SessionBackend, SnowShape, SnowStyle, SoundEvent,
+    SoundEventKind, WindowRect,
 };

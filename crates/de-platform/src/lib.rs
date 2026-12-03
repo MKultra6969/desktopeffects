@@ -56,6 +56,10 @@ pub enum TrayCommand {
     SelectScene(SceneMode),
     ToggleMix,
     BlowAway,
+    DropAllIcicles,
+    RegrowAllIcicles,
+    ToggleGarland,
+    ToggleSound,
     OpenSettings,
     ReloadConfig,
     Quit,
@@ -79,8 +83,12 @@ pub enum OverlayEvent {
     WindowsUpdated(Vec<WindowRect>),
     /// Updated global cursor position and velocity.
     CursorUpdated(CursorState),
+    /// Primary button press in global logical desktop coordinates.
+    LeftClick { x: f32, y: f32 },
     /// User asked to scoop a snowball at the current cursor position.
     PickupSnowball,
+    /// The user released the snowball pickup button or key.
+    ReleaseSnowball,
     /// System AC/battery status changed (`true` = running on battery).
     BatteryChanged(bool),
     /// Desktop screen lock / screensaver status changed (`true` = screen locked).
@@ -112,6 +120,9 @@ pub trait OverlayBackend {
 
     /// Updates tray/panel active weather scene & mix state.
     fn sync_tray_scene(&self, _scene: &SceneConfig) {}
+
+    /// Updates tray checkmarks for the garland and audio effects.
+    fn sync_tray_effects(&self, _garland: bool, _sound: bool) {}
 
     /// Updates the tray/panel menu language.
     fn sync_tray_language(&mut self, _language: Language) {}
@@ -167,9 +178,7 @@ pub fn create_platform_overlay_backend(
     #[cfg(target_os = "windows")]
     {
         let _ = (override_backend, initial_preset);
-        Ok(Box::new(windows::WindowsOverlayBackend::connect(
-            language,
-        )?))
+        Ok(Box::new(windows::WindowsOverlayBackend::connect(language)?))
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {

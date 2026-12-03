@@ -1,18 +1,22 @@
 //! Top-level view: sidebar, save bar and the tab switch.
 
 use de_core::types::{Language, SceneMode};
-use iced::widget::{button, column, container, float, mouse_area, row, scrollable, space, stack, text};
+use iced::widget::{
+    button, column, container, float, mouse_area, row, scrollable, space, stack, text,
+};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Vector, mouse};
 
 use crate::icons::{Icon, icon};
-use crate::state::{Message, Tab, SettingsApp, section_index};
+use crate::state::{Message, SettingsApp, Tab, section_index};
 use crate::theme::{
-    BG_WINDOW, BG_SIDEBAR, BG_FLOATING_BAR, BORDER_SUBTLE, BORDER_STRONG, ACCENT_BRIGHT,
-    TEXT_PRIMARY, TEXT_SECONDARY, TEXT_MUTED, STATUS_ACTIVE, STATUS_WARN, SEMIBOLD, CARD_RADIUS,
-    CONTENT_MAX_WIDTH, SIDEBAR_WIDTH, BAR_CLEARANCE, BAR_SLIDE, Kind, fill_style,
-    styled_scrollable, card_style, faded_button,
+    ACCENT_BRIGHT, BAR_CLEARANCE, BAR_SLIDE, BG_FLOATING_BAR, BG_SIDEBAR, BG_WINDOW, BORDER_STRONG,
+    BORDER_SUBTLE, CARD_RADIUS, CONTENT_MAX_WIDTH, Kind, SEMIBOLD, SIDEBAR_WIDTH, STATUS_ACTIVE,
+    STATUS_WARN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, card_style, faded_button, fill_style,
+    styled_scrollable,
 };
-use crate::widgets::{status_dot, nav_item, soft_shadow, btn, icon_btn, compact_btn, label_block, segmented};
+use crate::widgets::{
+    btn, compact_btn, icon_btn, label_block, nav_item, segmented, soft_shadow, status_dot,
+};
 
 impl SettingsApp {
     pub(crate) fn view(&self) -> Element<'_, Message> {
@@ -52,6 +56,13 @@ impl SettingsApp {
                     "Сосульки, иней, вьюга и освещение.",
                 ),
             ),
+            Tab::Effects => (
+                self.t("Effects", "Эффекты"),
+                self.t(
+                    "Garland, click bursts and sound.",
+                    "Гирлянда, вспышки по клику и звук.",
+                ),
+            ),
             Tab::Performance => (
                 self.t("Performance", "Производительность"),
                 self.t(
@@ -86,6 +97,7 @@ impl SettingsApp {
             Tab::DriftsAndInput => self.view_drifts_and_input(),
             Tab::Rain => self.view_rain(),
             Tab::Atmosphere => self.view_atmosphere(),
+            Tab::Effects => self.view_effects(),
             Tab::Performance => self.view_performance(),
         };
 
@@ -114,10 +126,13 @@ impl SettingsApp {
                 container(
                     // Idle interaction keeps clicks on the bar from reaching the page below.
                     // Slide is a draw-time translation, so the layout stays fixed while it moves.
-                    float(mouse_area(self.unsaved_bar(openness)).interaction(mouse::Interaction::Idle))
-                        .translate(move |_, _| {
-                            Vector::new(0.0, (BAR_SLIDE * (1.0 - openness)).round())
-                        }),
+                    float(
+                        mouse_area(self.unsaved_bar(openness))
+                            .interaction(mouse::Interaction::Idle),
+                    )
+                    .translate(move |_, _| {
+                        Vector::new(0.0, (BAR_SLIDE * (1.0 - openness)).round())
+                    }),
                 )
                 .center_x(Length::Fill)
                 .align_bottom(Length::Fill)
@@ -153,7 +168,10 @@ impl SettingsApp {
     }
 
     pub(crate) fn unsaved_bar(&self, alpha: f32) -> Element<'_, Message> {
-        let fade = move |c: Color| Color { a: c.a * alpha, ..c };
+        let fade = move |c: Color| Color {
+            a: c.a * alpha,
+            ..c
+        };
         let content = if self.saved_at.is_some() {
             row![
                 icon(Icon::Check, fade(ACCENT_BRIGHT)),
@@ -177,7 +195,10 @@ impl SettingsApp {
             };
             let bar_row = row![
                 status_dot(fade(ACCENT_BRIGHT)),
-                text(message).size(13).color(fade(color)).width(Length::Fill),
+                text(message)
+                    .size(13)
+                    .color(fade(color))
+                    .width(Length::Fill),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
@@ -190,10 +211,12 @@ impl SettingsApp {
                             .style(faded_button(Kind::Primary, alpha)),
                     )
                     .push(
-                        button(text(self.t("Close without saving", "Закрыть без сохранения")).size(13))
-                            .on_press(Message::CloseWithoutSaving)
-                            .padding([7, 14])
-                            .style(faded_button(Kind::Ghost, alpha)),
+                        button(
+                            text(self.t("Close without saving", "Закрыть без сохранения")).size(13),
+                        )
+                        .on_press(Message::CloseWithoutSaving)
+                        .padding([7, 14])
+                        .style(faded_button(Kind::Ghost, alpha)),
                     )
                     .push(
                         button(icon(Icon::Close, fade(TEXT_SECONDARY)))
@@ -242,7 +265,10 @@ impl SettingsApp {
     pub(crate) fn view_sidebar(&self) -> Element<'_, Message> {
         let online = self.daemon_connected;
         let (status_label, dot) = if !online {
-            (self.t("Daemon not running", "Демон не запущен").to_string(), TEXT_MUTED)
+            (
+                self.t("Daemon not running", "Демон не запущен").to_string(),
+                TEXT_MUTED,
+            )
         } else if self.status.paused {
             (self.t("Paused", "На паузе").to_string(), STATUS_WARN)
         } else {
@@ -267,8 +293,18 @@ impl SettingsApp {
         .padding([4, 10]);
 
         let nav = column![
-            nav_item(Icon::Overview, self.t("Overview", "Обзор"), Tab::General, self.tab),
-            nav_item(Icon::Snow, self.t("Snowfall", "Снегопад"), Tab::SnowPhysics, self.tab),
+            nav_item(
+                Icon::Overview,
+                self.t("Overview", "Обзор"),
+                Tab::General,
+                self.tab
+            ),
+            nav_item(
+                Icon::Snow,
+                self.t("Snowfall", "Снегопад"),
+                Tab::SnowPhysics,
+                self.tab
+            ),
             nav_item(
                 Icon::Cursor,
                 self.t("Drifts & cursor", "Сугробы и курсор"),
@@ -281,6 +317,12 @@ impl SettingsApp {
                 self.t("Atmosphere", "Атмосфера"),
                 Tab::Atmosphere,
                 self.tab,
+            ),
+            nav_item(
+                Icon::Effects,
+                self.t("Effects", "Эффекты"),
+                Tab::Effects,
+                self.tab
             ),
             nav_item(
                 Icon::Performance,
@@ -309,7 +351,11 @@ impl SettingsApp {
 
         let controls = row![
             compact_btn(
-                if self.status.paused { Icon::Play } else { Icon::Pause },
+                if self.status.paused {
+                    Icon::Play
+                } else {
+                    Icon::Pause
+                },
                 if self.status.paused {
                     self.t("Resume", "Пуск")
                 } else {

@@ -52,6 +52,19 @@ struct SimUniforms {
     blow_gust_dir: f32,
     snow_enabled: u32,
     rain_mist_intensity: f32,
+    snow_style: u32,
+    snow_shape: u32,
+    garland_enabled: u32,
+    bulb_count: u32,
+    click_puff_pos: vec2<f32>,
+    click_puff_strength: f32,
+    weather_gust: f32,
+    corner_frost_growth: f32,
+    corner_frost_wide: u32,
+    has_melt_map: u32,
+    monitor_seed: f32,
+    frost_height_px: f32,
+    left_down: u32,
 };
 
 struct GpuLedgeMeta {
@@ -318,7 +331,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cursor_speed = length(u.cursor_vel);
     let stroke = u.cursor_pos - u.prev_cursor_pos;
     let stroke_len_sq = dot(stroke, stroke);
-    if (u.cursor_radius_px > 1.0 && u.cursor_force > 0.01 && (cursor_speed > 6.0 || stroke_len_sq > 0.5) && cell.mass > 0.20) {
+    // Drag grace: while the primary button is held and the window is moving,
+    // the pointer is dragging the window, not sculpting snow.
+    let win_speed = length(vec2<f32>(lm.vel_x, lm.vel_y));
+    let drag_grace = u.left_down != 0u && win_speed > 40.0 * u.scale_factor;
+    if (!drag_grace && u.cursor_radius_px > 1.0 && u.cursor_force > 0.01 && (cursor_speed > 6.0 || stroke_len_sq > 0.5) && cell.mass > 0.20) {
         let col_base = world_y;
         let col_top = col_base - cell.mass;
         let mid_y = clamp(0.5 * (u.prev_cursor_pos.y + u.cursor_pos.y), col_top, col_base);
@@ -480,4 +497,103 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     cell.wetness = clamp(cell.wetness * (1.0 - u.dt * 0.20) + melted * 1.2 + u.accumulation_rate * 0.05 * u.dt, 0.0, 1.0);
 
     ledge_out[cell_idx] = cell;
+}
+
+// ---------------------------------------------------------------------------
+// Snowball mass edits (Wave 2 wiring; not used by the existing `main` pipeline).
+//
+// Interface (must be mirrored by `snowball.rs::GpuSnowballImpulse`):
+//   group 0 -> the normal ledge bindings used above (`ledge_metas`, `ledge_out`)
+//   group 1 -> binding 0: storage<read> array<SnowballImpulse>
+//              binding 1: uniform SnowballImpulseHeader { count, _pad[3] }
+//
+// Dispatch AFTER `main`: (ceil(MAX_LEDGE_COLS / 64), 256, 1). Each impulse is a
+// Gaussian carve/deposit around `world_x` in the target slot. `delta_mass` is in
+// physical pixels of drift height; `< 0` scoops a snowball, `> 0` adds snow.
+// ---------------------------------------------------------------------------
+
+struct SnowballImpulse {
+    slot_idx: u32,
+    world_x: f32,
+    radius_px: f32,
+    delta_mass: f32,
+};
+
+struct SnowballImpulseHeader {
+    count: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+};
+
+@group(1) @binding(0) var<storage, read> snowball_impulses: array<SnowballImpulse>;
+@group(1) @binding(1) var<uniform> snowball_header: SnowballImpulseHeader;
+// 256 words, one per slot: bit (column & 31) set when that column has snow.
+@group(1) @binding(2) var<storage, read_write> snow_summary: array<atomic<u32>>;
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_apply_snowball_impulses(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let col = gid.x;
+    let slot = gid.y;
+    if (col >= MAX_LEDGE_COLS || slot >= MAX_LEDGE_SLOTS) {
+        return;
+    }
+    let count = min(snowball_header.count, 16u);
+    if (count == 0u) {
+        return;
+    }
+    let lm = ledge_metas[slot];
+    if ((lm.flags & LEDGE_FLAG_ACTIVE) == 0u) {
+        return;
+    }
+    let col_count = clamp(lm.col_count, 1u, MAX_LEDGE_COLS);
+    if (col >= col_count) {
+        return;
+    }
+    let col_w = max(lm.col_width_px, 1.0);
+    let world_x = lm.origin_x + lm.offset_x + (f32(col) + 0.5) * col_w;
+    var cell = ledge_out[slot * MAX_LEDGE_COLS + col];
+
+    for (var i: u32 = 0u; i < count; i = i + 1u) {
+        let imp = snowball_impulses[i];
+        if (imp.slot_idx != slot) {
+            continue;
+        }
+        let r = max(imp.radius_px, 1.0);
+        let dx = world_x - imp.world_x;
+        let g = exp(-(dx * dx) / (2.0 * r * r));
+        cell.mass = clamp(cell.mass + imp.delta_mass * g, 0.0, lm.max_drift_px);
+    }
+
+    ledge_out[slot * MAX_LEDGE_COLS + col] = cell;
+}
+
+// Reduces `ledge_out` into the 256-word presence summary consumed by
+// `snowball.rs::LedgeSnowSummary`. Dispatch (1, 256, 1); one workgroup per slot.
+@compute @workgroup_size(64, 1, 1)
+fn cs_write_snow_summary(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let slot = gid.y;
+    if (slot >= MAX_LEDGE_SLOTS) {
+        return;
+    }
+    if (gid.x == 0u) {
+        atomicStore(&snow_summary[slot], 0u);
+    }
+    workgroupBarrier();
+    let lm = ledge_metas[slot];
+    if ((lm.flags & LEDGE_FLAG_ACTIVE) == 0u) {
+        return;
+    }
+    let col_count = clamp(lm.col_count, 1u, MAX_LEDGE_COLS);
+    var bits: u32 = 0u;
+    var col = gid.x;
+    while (col < col_count) {
+        if (ledge_out[slot * MAX_LEDGE_COLS + col].mass >= 0.75 * u.scale_factor) {
+            bits = bits | (1u << (col & 31u));
+        }
+        col = col + 64u;
+    }
+    if (bits != 0u) {
+        atomicOr(&snow_summary[slot], bits);
+    }
 }

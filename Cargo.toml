@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     ".",
+    "crates/de-audio",
     "crates/de-core",
     "crates/de-platform",
     "crates/de-render",
@@ -17,6 +18,7 @@ license = "WTFPL"
 [workspace.dependencies]
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
+cpal = "0.15"
 directories = "6"
 futures-util = "0.3"
 glam = "0.30"
@@ -41,6 +43,7 @@ wgpu = { version = "30", default-features = false, features = ["std", "parking_l
 x11rb = { version = "0.14", features = ["dl-libxcb", "xfixes", "randr", "xinput", "render", "composite", "shape"] }
 zbus = { version = "6", default-features = false, features = ["tokio", "service"] }
 
+de-audio = { path = "crates/de-audio" }
 de-core = { path = "crates/de-core" }
 de-platform = { path = "crates/de-platform" }
 de-render = { path = "crates/de-render" }
@@ -55,6 +58,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+de-audio.workspace = true
 de-core.workspace = true
 de-platform.workspace = true
 de-render.workspace = true

@@ -1,12 +1,20 @@
 use de_core::config::{Config, FullscreenAction, MonitorOverride};
-use de_core::ipc::{IpcError, IpcRequest, IpcResponse, decode_message, encode_message, read_message, write_message};
-use de_core::math::{MAX_SIMULATION_DT, RectI32, clamp_dt, logical_to_physical, physical_to_logical};
+use de_core::ipc::{
+    IpcError, IpcRequest, IpcResponse, decode_message, encode_message, read_message, write_message,
+};
+use de_core::math::{
+    MAX_SIMULATION_DT, RectI32, clamp_dt, logical_to_physical, physical_to_logical,
+};
 use de_core::policy::{
     BatteryTransition, RuntimePolicyController, topmost_window_at, update_cursor_velocity,
     visible_top_edge_segments,
 };
 use de_core::presets::{DriftSmoothing, PresetKind, PresetTable};
-use de_core::types::{CursorState, GnomeExtensionStatus, Language, MonitorInfo, RuntimeStatus, SessionBackend, WindowRect};
+use de_core::types::{
+    CursorState, GnomeExtensionStatus, Language, MonitorInfo, RuntimeStatus, SessionBackend,
+    WindowRect,
+};
+use de_core::{ClickEffectStyle, GarlandMode, GarlandPalette, SnowShape, SnowStyle};
 use std::io::{BufReader, Cursor};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -82,7 +90,8 @@ fn config_toml_roundtrip_and_preset_application() {
     let temp_dir = std::env::temp_dir().join(format!("desktopeffects_test_{unique}"));
     let temp_file = temp_dir.join("config.toml");
 
-    cfg.save_to_path(&temp_file).expect("save_to_path should succeed");
+    cfg.save_to_path(&temp_file)
+        .expect("save_to_path should succeed");
     let saved = std::fs::read_to_string(&temp_file).expect("saved TOML should be readable");
     assert!(saved.contains("language = \"rus\""));
     let loaded = Config::load_from_path(&temp_file).expect("load_from_path should succeed");
@@ -90,7 +99,10 @@ fn config_toml_roundtrip_and_preset_application() {
 
     assert_eq!(loaded.active_preset, PresetKind::SuperMegaUltra);
     assert_eq!(loaded.language, Language::Rus);
-    assert_eq!(loaded.performance.fullscreen_action, FullscreenAction::ReduceFps(15));
+    assert_eq!(
+        loaded.performance.fullscreen_action,
+        FullscreenAction::ReduceFps(15)
+    );
     assert_eq!(loaded.performance.fullscreen_blacklist, vec!["mpv"]);
     assert_eq!(loaded.snow.intensity, 3.0);
     assert!((loaded.snow.wind_direction_deg - 315.0).abs() < 1e-4);
@@ -111,6 +123,67 @@ intensity = 1.4
     assert!((parsed.snow.intensity - 1.4).abs() < 1e-6);
     assert!((parsed.snow.opacity - 1.0).abs() < 1e-6);
     assert!(parsed.is_monitor_enabled("DP-1"));
+    assert_eq!(parsed.snow.snow_style, SnowStyle::Classic);
+    assert_eq!(parsed.snow.snow_shape, SnowShape::Classic);
+    assert!(parsed.snow.live_weather && parsed.snow.snowballs_enabled);
+    assert!(parsed.atmosphere.window_icicles_enabled && parsed.atmosphere.icicle_drops_enabled);
+    assert!(!parsed.atmosphere.deep_corner_frost && parsed.atmosphere.corner_frost_cursor_melt);
+    assert!(parsed.garland.enabled && parsed.garland.snow_on_wire);
+    assert_eq!(parsed.garland.palette, GarlandPalette::Classic);
+    assert_eq!(parsed.garland.mode, GarlandMode::Twinkle);
+    assert_eq!(parsed.garland.opacity, 1.0);
+    assert!(parsed.click_effects.enabled);
+    assert_eq!(parsed.click_effects.style, ClickEffectStyle::Fireworks);
+    assert_eq!(parsed.click_effects.scale, 1.0);
+    assert!(!parsed.audio.enabled);
+    assert_eq!(parsed.audio.volume, 0.85);
+}
+
+#[test]
+fn winter_effect_settings_are_clamped_and_preserved_across_presets() {
+    let mut cfg: Config = toml::from_str(
+        r#"
+        [snow]
+        snow_style = "minimal-dots"
+        snow_shape = "geometric"
+        [garland]
+        palette = "winter-ice"
+        opacity = -0.5
+        [click_effects]
+        style = "mixed"
+        scale = 3.0
+        [audio]
+        enabled = true
+        volume = nan
+        "#,
+    )
+    .unwrap();
+    for preset in [PresetKind::Low, PresetKind::High, PresetKind::Custom] {
+        cfg.apply_preset(preset);
+        assert_eq!(cfg.snow.snow_style, SnowStyle::MinimalDots);
+        assert_eq!(cfg.snow.snow_shape, SnowShape::Geometric);
+        assert_eq!(cfg.garland.palette, GarlandPalette::WinterIce);
+        assert_eq!(cfg.garland.opacity, 0.0);
+        assert_eq!(cfg.click_effects.style, ClickEffectStyle::Mixed);
+        assert_eq!(cfg.click_effects.scale, 2.0);
+        assert!(cfg.audio.enabled);
+        assert_eq!(cfg.audio.volume, 0.85);
+        assert_eq!(
+            cfg.atmosphere.window_icicles_enabled,
+            cfg.quality.icicles_enabled
+        );
+        assert_eq!(
+            cfg.atmosphere.icicle_drops_enabled,
+            cfg.quality.icicles_enabled
+        );
+    }
+    cfg.audio.volume = 1.4;
+    cfg.click_effects.scale = 0.0;
+    cfg.garland.opacity = 1.5;
+    cfg.validate();
+    assert_eq!(cfg.audio.volume, 1.0);
+    assert_eq!(cfg.click_effects.scale, 0.4);
+    assert_eq!(cfg.garland.opacity, 1.0);
 }
 
 #[test]
@@ -166,6 +239,15 @@ fn ipc_protocol_roundtrip_over_stream() {
     let decoded_req: IpcRequest = read_message(&mut reader).expect("read request");
     assert_eq!(req, decoded_req);
 
+    for req in [
+        IpcRequest::DropAllIcicles,
+        IpcRequest::RegrowAllIcicles,
+        IpcRequest::TriggerClickEffect { x: -80.5, y: 32.0 },
+    ] {
+        let wire = encode_message(&req).unwrap();
+        assert_eq!(decode_message::<IpcRequest>(&wire).unwrap(), req);
+    }
+
     let resp = IpcResponse::State {
         config: Box::new(Config::default()),
         status: Box::new(RuntimeStatus {
@@ -215,10 +297,16 @@ fn window_rect_and_cursor_state_serialize_cleanly() {
         y: 384.0,
         vx: -120.0,
         vy: 45.0,
+        left_down: true,
     };
     let cjson = serde_json::to_string(&cursor).unwrap();
     let cparsed: CursorState = serde_json::from_str(&cjson).unwrap();
     assert_eq!(cursor, cparsed);
+    let legacy: CursorState = serde_json::from_str(r#"{"x":1,"y":2,"vx":3,"vy":4}"#).unwrap();
+    assert!(!legacy.left_down);
+    for dt in [0.0, 0.01] {
+        assert!(update_cursor_velocity(cursor, 10.0, 20.0, dt).left_down);
+    }
 }
 
 #[test]

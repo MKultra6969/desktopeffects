@@ -117,6 +117,72 @@ impl SceneMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[repr(u32)]
+pub enum SnowStyle {
+    #[default]
+    Classic = 0,
+    Snowstorm = 1,
+    MinimalDots = 2,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[repr(u32)]
+pub enum SnowShape {
+    #[default]
+    Classic = 0,
+    Organic = 1,
+    Geometric = 2,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GarlandPalette {
+    #[default]
+    Classic,
+    WarmWhite,
+    WinterIce,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GarlandMode {
+    #[default]
+    Twinkle,
+    Wave,
+    Chase,
+    Steady,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClickEffectStyle {
+    #[default]
+    Fireworks,
+    Snowflakes,
+    Mixed,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SoundEventKind {
+    #[default]
+    IcicleSnap,
+    IcicleShatter,
+    SnowBrush,
+    FireworkBurst,
+    SnowBurst,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SoundEvent {
+    pub kind: SoundEventKind,
+    pub pitch_scale: f32,
+    pub intensity: f32,
+}
+
 /// Frame pacing strategy for power and smoothness balance.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -139,6 +205,7 @@ impl PaceMode {
 
 /// Global desktop cursor coordinates and velocity in logical pixels/sec.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CursorState {
     pub x: f32,
     pub y: f32,
@@ -146,6 +213,8 @@ pub struct CursorState {
     pub vx: f32,
     /// Vertical velocity in px/sec for snow impulse calculation.
     pub vy: f32,
+    /// Whether the primary pointer button is held.
+    pub left_down: bool,
 }
 
 /// Active display/compositor backend.

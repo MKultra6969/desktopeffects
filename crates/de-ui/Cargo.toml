@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+de-audio.workspace = true
 de-core.workspace = true
 de-platform.workspace = true
 iced = { workspace = true, features = ["advanced"] }

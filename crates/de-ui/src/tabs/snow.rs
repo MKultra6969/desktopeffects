@@ -3,9 +3,11 @@
 use iced::widget::column;
 use iced::{Element, Length};
 
+use de_core::types::{SnowShape, SnowStyle};
+
 use crate::format::{format_thousands, percent, wind_compass};
-use crate::state::{Message, SettingsApp, wind_slider_pos};
-use crate::widgets::{segmented, group, scale_hints, slider_widget, slider_row, wide_slider};
+use crate::state::{Message, SettingsApp, SwitchId, wind_slider_pos};
+use crate::widgets::{group, scale_hints, segmented, slider_row, slider_widget, wide_slider};
 
 impl SettingsApp {
     pub(crate) fn view_snow_physics(&self) -> Element<'_, Message> {
@@ -26,6 +28,46 @@ impl SettingsApp {
         page.push(group(
             self.t("Snowflakes", "Снежинки"),
             vec![
+                segmented(
+                    vec![
+                        (
+                            self.t("Classic", "Классика"),
+                            s.snow_style == SnowStyle::Classic,
+                            Message::SnowStyleChanged(SnowStyle::Classic),
+                        ),
+                        (
+                            self.t("Snowstorm", "Вьюга"),
+                            s.snow_style == SnowStyle::Snowstorm,
+                            Message::SnowStyleChanged(SnowStyle::Snowstorm),
+                        ),
+                        (
+                            self.t("Minimal dots", "Точки"),
+                            s.snow_style == SnowStyle::MinimalDots,
+                            Message::SnowStyleChanged(SnowStyle::MinimalDots),
+                        ),
+                    ],
+                    on,
+                ),
+                segmented(
+                    vec![
+                        (
+                            self.t("Classic", "Классика"),
+                            s.snow_shape == SnowShape::Classic,
+                            Message::SnowShapeChanged(SnowShape::Classic),
+                        ),
+                        (
+                            self.t("Organic", "Органика"),
+                            s.snow_shape == SnowShape::Organic,
+                            Message::SnowShapeChanged(SnowShape::Organic),
+                        ),
+                        (
+                            self.t("Geometric", "Геометрия"),
+                            s.snow_shape == SnowShape::Geometric,
+                            Message::SnowShapeChanged(SnowShape::Geometric),
+                        ),
+                    ],
+                    on && s.snow_style == SnowStyle::Classic,
+                ),
                 slider_row(
                     self.t("Intensity", "Интенсивность"),
                     format!(
@@ -84,6 +126,14 @@ impl SettingsApp {
                     s.wind_strength,
                     1.0,
                     Message::WindStrengthChanged,
+                    on,
+                ),
+                self.toggle_row(
+                    SwitchId::LiveWeather,
+                    self.t("Live weather", "Живая погода"),
+                    self.t("Rolling squalls and gusts.", "Плавные шквалы и порывы."),
+                    s.live_weather,
+                    Message::LiveWeatherToggled,
                     on,
                 ),
                 slider_row(

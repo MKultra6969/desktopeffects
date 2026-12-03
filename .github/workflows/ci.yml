@@ -23,6 +23,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install audio development headers
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
@@ -54,6 +57,7 @@ jobs:
             -w /src \
             rust:slim-bullseye bash -c "
               set -euo pipefail
+              apt-get update && apt-get install -y pkg-config libasound2-dev
               cargo build --release --locked --target-dir /src/.ci-cache/target-glibc
               strip /src/.ci-cache/target-glibc/release/desktopeffects
               cp /src/.ci-cache/target-glibc/release/desktopeffects /src/out/desktopeffects
@@ -93,7 +97,7 @@ jobs:
             -w /src \
             rust:alpine sh -c "
               set -eu
-              apk add --no-cache binutils >/dev/null
+              apk add --no-cache binutils alsa-lib-dev pkgconf >/dev/null
               RUSTFLAGS='-C target-feature=-crt-static' cargo build --release --locked --target-dir /src/.ci-cache/target-musl
               strip /src/.ci-cache/target-musl/release/desktopeffects
               cp /src/.ci-cache/target-musl/release/desktopeffects /src/out/desktopeffects-musl

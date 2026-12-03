@@ -1,4 +1,9 @@
 // Instanced snowball, burst-dust, and impact-splat pass.
+//
+// Wave 2 hook: garland lighting needs `garland_bulbs` data, which is not part of
+// `SnowballUniforms`/the snowball bind group yet. When the garland buffer is
+// available, add a fragment storage binding and tint the ball/splat with the
+// nearest bulb colour here (keep 32-byte `SnowballSprite` untouched).
 
 struct SnowballUniforms {
     screen_size: vec2<f32>,
@@ -12,7 +17,8 @@ struct SnowballSprite {
     alpha: f32,
     kind: u32,
     seed: f32,
-    _pad: vec2<f32>,
+    rotation: f32,
+    stretch: f32,
 };
 
 const KIND_BALL: u32 = 0u;
@@ -34,6 +40,12 @@ fn format_output(rgb: vec3<f32>, alpha: f32) -> vec4<f32> {
     return vec4<f32>(rgb, a);
 }
 
+fn rotate2(p: vec2<f32>, angle: f32) -> vec2<f32> {
+    let c = cos(angle);
+    let s = sin(angle);
+    return vec2<f32>(p.x * c - p.y * s, p.x * s + p.y * c);
+}
+
 struct SnowballVsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -41,6 +53,7 @@ struct SnowballVsOut {
     @location(2) seed: f32,
     @location(3) size_px: f32,
     @location(4) @interpolate(flat) kind: u32,
+    @location(5) stretch: f32,
 };
 
 @vertex
@@ -59,7 +72,12 @@ fn vs_snowball(
 
     let s = sprites[iid];
     let corner = corners[vid];
-    let world = s.pos + corner * s.size;
+    // Speed stretch along local X; keep area roughly constant so it reads as
+    // motion blur rather than a bigger ball.
+    let stretch = clamp(s.stretch, 1.0, 1.65);
+    let local = vec2<f32>(corner.x * stretch, corner.y / sqrt(stretch));
+    let spin = select(vec2<f32>(0.0, 0.0), rotate2(local, s.rotation), s.kind == KIND_BALL);
+    let world = s.pos + spin * s.size;
     let ndc_x = (world.x / max(u.screen_size.x, 1.0)) * 2.0 - 1.0;
     let ndc_y = 1.0 - (world.y / max(u.screen_size.y, 1.0)) * 2.0;
 
@@ -70,6 +88,7 @@ fn vs_snowball(
     out.seed = s.seed;
     out.size_px = s.size;
     out.kind = s.kind;
+    out.stretch = stretch;
     return out;
 }
 
@@ -90,8 +109,12 @@ fn fs_snowball(in: SnowballVsOut) -> @location(0) vec4<f32> {
     }
 
     if (in.kind == KIND_SPLAT) {
+        // Irregular powder splash instead of a perfect ellipse.
+        let ang = atan2(in.uv.y, in.uv.x);
+        let lobes = 0.86 + 0.08 * sin(ang * 7.0 + in.seed * 12.0)
+            + 0.05 * sin(ang * 13.0 - in.seed * 7.0);
         let flat = vec2<f32>(in.uv.x, in.uv.y * 1.9);
-        let rr = length(flat);
+        let rr = length(flat) / lobes;
         if (rr > 1.0) {
             discard;
         }
@@ -99,19 +122,30 @@ fn fs_snowball(in: SnowballVsOut) -> @location(0) vec4<f32> {
         return format_output(vec3<f32>(0.97, 0.99, 1.0), a);
     }
 
-    // Snowball: jagged silhouette, top-left light, sparse grit.
+    // Snowball: torn fluffy silhouette, volumetric top-left light, denser
+    // crystalline grit near the shaded limb.
     let ang = atan2(in.uv.y, in.uv.x);
     let jag = 0.93
-        + 0.04 * sin(ang * 7.0 + in.seed * 6.2831)
-        + 0.025 * sin(ang * 13.0 - in.seed * 4.1);
+        + 0.040 * sin(ang * 7.0 + in.seed * 6.2831)
+        + 0.028 * sin(ang * 11.0 - in.seed * 4.1)
+        + 0.018 * sin(ang * 17.0 + in.seed * 9.7);
     let aa = 2.2 / max(in.size_px, 1.0);
     let edge = smoothstep(aa, -aa, r - jag);
 
-    let grit_cell = floor((in.uv + 1.0) * 13.0);
-    let grit = step(0.88, hash12(grit_cell + vec2<f32>(in.seed * 37.0, 0.0)))
-        * smoothstep(0.95, 0.55, r);
+    let fine = hash12(floor((in.uv + 1.0) * 22.0) + vec2<f32>(in.seed * 53.0, 0.0));
+    let coarse = hash12(floor((in.uv + 1.0) * 9.0) + vec2<f32>(in.seed * 17.0, 3.0));
+    let grit = smoothstep(0.84, 0.99, fine * 0.6 + coarse * 0.4)
+        * smoothstep(0.96, 0.5, r);
 
-    let shade = clamp(0.52 - in.uv.y * 0.34 - in.uv.x * 0.20, 0.0, 1.0);
-    let color = mix(vec3<f32>(0.72, 0.81, 0.92), vec3<f32>(1.0, 1.0, 1.0), shade);
-    return format_output(color * (1.0 - grit * 0.16), edge * in.alpha * (1.0 - grit * 0.22));
+    let shade = clamp(0.56 - in.uv.y * 0.36 - in.uv.x * 0.22, 0.0, 1.0);
+    let core = mix(vec3<f32>(0.70, 0.80, 0.92), vec3<f32>(1.0, 1.0, 1.0), shade);
+    // Thin cool rim and a cool-blue inner shadow at the lower-right limb.
+    let rim = smoothstep(0.72, 1.0, r) * 0.22;
+    let limb = smoothstep(0.35, 1.0, dot(normalize(in.uv + vec2<f32>(0.001)), normalize(vec2<f32>(0.6, 0.8))))
+        * 0.16;
+    var color = mix(core, vec3<f32>(0.55, 0.72, 0.88), rim + limb);
+    let facet = pow(max(0.0, abs(dot(in.uv, vec2<f32>(0.62, -0.78))) - 0.28), 1.5)
+        * smoothstep(0.9, 0.2, r);
+    color = color + vec3<f32>(0.10, 0.12, 0.14) * facet * (0.4 + 0.6 * coarse);
+    return format_output(color * (1.0 - grit * 0.14), edge * in.alpha * (1.0 - grit * 0.20));
 }

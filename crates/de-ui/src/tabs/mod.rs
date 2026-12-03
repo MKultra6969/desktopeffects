@@ -2,6 +2,7 @@
 
 mod atmosphere;
 mod drifts;
+mod effects;
 mod general;
 mod performance;
 mod rain;

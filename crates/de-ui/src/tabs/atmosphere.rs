@@ -1,11 +1,12 @@
 //! Atmosphere tab.
 
 use iced::Element;
-use iced::widget::column;
+use iced::widget::{column, row};
 
 use crate::format::percent;
 use crate::state::{Message, SettingsApp, SwitchId};
-use crate::widgets::{group, slider_row};
+use crate::theme::Kind;
+use crate::widgets::{btn, group, slider_row};
 
 impl SettingsApp {
     pub(crate) fn view_atmosphere(&self) -> Element<'_, Message> {
@@ -17,15 +18,51 @@ impl SettingsApp {
                 vec![
                     self.toggle_row(
                         SwitchId::Icicles,
-                        self.t("Window icicles", "Сосульки на окнах"),
+                        self.t("Screen icicles", "Сосульки на краю экрана"),
                         self.t(
-                            "Break when a window moves sharply.",
-                            "Ломаются при резком движении окна.",
+                            "Hang from the top screen edge; click or swipe to snap.",
+                            "Свисают с верхнего края экрана; щёлкните или проведите, чтобы сбить.",
                         ),
                         a.icicles_enabled,
                         Message::IciclesToggled,
                         true,
                     ),
+                    self.toggle_row(
+                        SwitchId::WindowIcicles,
+                        self.t("Window icicles", "Сосульки на окнах"),
+                        self.t(
+                            "Grow along visible window top edges.",
+                            "Растут по видимым верхним кромкам окон.",
+                        ),
+                        a.window_icicles_enabled,
+                        Message::WindowIciclesToggled,
+                        true,
+                    ),
+                    self.toggle_row(
+                        SwitchId::IcicleDrops,
+                        self.t("Melting drops", "Тающие капли"),
+                        self.t(
+                            "Drips with water splashes.",
+                            "Капают водой с брызгами.",
+                        ),
+                        a.icicle_drops_enabled,
+                        Message::IcicleDropsToggled,
+                        a.icicles_enabled,
+                    ),
+                    row![
+                        btn(
+                            self.t("Drop all icicles", "Обрушить сосульки"),
+                            Kind::Secondary,
+                            Some(Message::DropAllIcicles),
+                        ),
+                        btn(
+                            self.t("Regrow", "Отрастить"),
+                            Kind::Ghost,
+                            Some(Message::RegrowAllIcicles),
+                        ),
+                    ]
+                    .spacing(8)
+                    .into(),
                     slider_row(
                         self.t("Maximum length", "Максимальная длина"),
                         "",
@@ -34,7 +71,7 @@ impl SettingsApp {
                         a.icicle_max_length_px,
                         1.0,
                         Message::IcicleLengthChanged,
-                        a.icicles_enabled,
+                        a.icicles_enabled || a.window_icicles_enabled,
                     ),
                 ],
             ),
@@ -48,6 +85,39 @@ impl SettingsApp {
                         a.frost_enabled,
                         Message::FrostToggled,
                         true,
+                    ),
+                    self.toggle_row(
+                        SwitchId::DesktopIce,
+                        self.t("Ice-covered desktop", "Лёд на рабочем столе"),
+                        self.t(
+                            "Frost covers the wallpaper. Scratch it with the cursor; hold the left button for deeper marks.",
+                            "Наледь на обоях. Шкрябайте курсором; с зажатой ЛКМ — глубже.",
+                        ),
+                        a.desktop_ice_enabled,
+                        Message::DesktopIceToggled,
+                        true,
+                    ),
+                    self.toggle_row(
+                        SwitchId::DeepFrost,
+                        self.t("Deep corner frost", "Глубокое обледенение углов"),
+                        self.t(
+                            "Larger, denser frost patches in the corners.",
+                            "Более крупные и плотные наледи в углах.",
+                        ),
+                        a.deep_corner_frost,
+                        Message::DeepFrostToggled,
+                        a.frost_enabled,
+                    ),
+                    self.toggle_row(
+                        SwitchId::FrostMelt,
+                        self.t("Melt frost with cursor", "Растапливать иней курсором"),
+                        self.t(
+                            "Warmth leaves a wet, melting trail.",
+                            "Тепло курсора оставляет мокрый след таяния.",
+                        ),
+                        a.corner_frost_cursor_melt,
+                        Message::FrostMeltToggled,
+                        a.frost_enabled,
                     ),
                     slider_row(
                         self.t("Density", "Плотность"),

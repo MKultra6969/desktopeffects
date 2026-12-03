@@ -2,7 +2,7 @@
 
 <img src="assets/desktopeffects.svg" alt="desktopeffects logo" width="112" height="112" />
 
-# desktopeffects
+# desktopeffects [HARD WIP]
 
 **GPU-ускоренный, клики-сквозной атмосферный оверлей со снегом и дождём для многомониторных рабочих столов.**
 
@@ -140,6 +140,8 @@ desktopeffects --settings
 
 ## Разработка
 
+Для сборки под Linux нужны заголовки ALSA для вывода звука: `sudo apt install libasound2-dev` в Debian/Ubuntu или `sudo dnf install alsa-lib-devel` в Fedora.
+
 ```bash
 cargo check --workspace
 cargo test --workspace
@@ -171,6 +173,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ## Благодарности
 
 - [`Snowhush`](https://github.com/mbezruchko/Snowhush) — независимый проект снега/атмосферы для рабочего стола, обнаруженный после того, как `desktopeffects` уже был начат. Его подходы к сугробам на окнах, каплям дождя и жидкому стеклу использовались как ориентир для улучшения этого проекта. `desktopeffects` не является форком `Snowhush` и не создавался на его основе.
+- [`WinterOverlay`](https://github.com/mihailkotovski/WinterOverlay) — независимый нативный проект зимнего оверлея для рабочего стола Windows, изученный после того, как `desktopeffects` уже был начат. Его подходы к интерактивным сосулькам, угловому обледенению с таянием от курсора, гирлянде с подсветкой, фейерверкам при клике, звуковым эффектам, а также улучшения снегопада и взаимодействия со снегом использовались как ориентир для развития этого проекта. `desktopeffects` не является форком `WinterOverlay` и не создавался на его основе.
 
 ---
 

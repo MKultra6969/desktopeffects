@@ -42,6 +42,11 @@ pub fn stable_window_id(raw_id: &str) -> u64 {
     hash
 }
 
+/// Validates a click-effect position received over D-Bus.
+pub fn sanitize_click_pos(x: f32, y: f32) -> Option<[f32; 2]> {
+    (x.is_finite() && y.is_finite()).then_some([x, y])
+}
+
 /// Converts a parsed bridge JSON payload into `Vec<WindowRect>` and smoothed `CursorState`.
 pub fn convert_bridge_payload(
     payload: BridgePayload,
@@ -75,6 +80,13 @@ pub fn convert_bridge_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn click_effect_coordinates_must_be_finite() {
+        assert_eq!(sanitize_click_pos(-12.5, 900.0), Some([-12.5, 900.0]));
+        assert_eq!(sanitize_click_pos(f32::NAN, 0.0), None);
+        assert_eq!(sanitize_click_pos(0.0, f32::INFINITY), None);
+    }
 
     #[test]
     fn parses_bridge_payload_and_filters_own_overlay() {

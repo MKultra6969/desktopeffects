@@ -44,6 +44,13 @@ pub enum IpcRequest {
     GetOpenWindows,
     FocusSettingsWindow,
     BlowAway,
+    DropAllIcicles,
+    RegrowAllIcicles,
+    /// Trigger a burst at global desktop coordinates in logical pixels.
+    TriggerClickEffect {
+        x: f32,
+        y: f32,
+    },
     Shutdown,
 }
 

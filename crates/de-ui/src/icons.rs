@@ -23,14 +23,19 @@ pub(crate) enum Icon {
     Reset,
     Close,
     Check,
+    Effects,
 }
 
 /// One handle per icon, built once; indexed by `Icon as usize`.
-static HANDLES: LazyLock<[svg::Handle; 12]> = LazyLock::new(|| {
+static HANDLES: LazyLock<[svg::Handle; 13]> = LazyLock::new(|| {
     [
-        svg::Handle::from_memory(include_bytes!("../../../assets/icons/sliders-horizontal.svg").as_slice()),
+        svg::Handle::from_memory(
+            include_bytes!("../../../assets/icons/sliders-horizontal.svg").as_slice(),
+        ),
         svg::Handle::from_memory(include_bytes!("../../../assets/icons/snowflake.svg").as_slice()),
-        svg::Handle::from_memory(include_bytes!("../../../assets/icons/mouse-pointer-2.svg").as_slice()),
+        svg::Handle::from_memory(
+            include_bytes!("../../../assets/icons/mouse-pointer-2.svg").as_slice(),
+        ),
         svg::Handle::from_memory(include_bytes!("../../../assets/icons/cloud-rain.svg").as_slice()),
         svg::Handle::from_memory(include_bytes!("../../../assets/icons/cloud-fog.svg").as_slice()),
         svg::Handle::from_memory(include_bytes!("../../../assets/icons/gauge.svg").as_slice()),
@@ -40,6 +45,7 @@ static HANDLES: LazyLock<[svg::Handle; 12]> = LazyLock::new(|| {
         svg::Handle::from_memory(include_bytes!("../../../assets/icons/rotate-ccw.svg").as_slice()),
         svg::Handle::from_memory(include_bytes!("../../../assets/icons/x.svg").as_slice()),
         svg::Handle::from_memory(include_bytes!("../../../assets/icons/check.svg").as_slice()),
+        svg::Handle::from_memory(include_bytes!("../../../assets/icons/sparkles.svg").as_slice()),
     ]
 });
 

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use de_core::config::Config;
 use de_core::math::clamp_dt;
-use de_core::types::{CursorState, MonitorInfo, PaceMode, WindowRect};
+use de_core::types::{CursorState, MonitorInfo, PaceMode, SoundEvent, WindowRect};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use thiserror::Error;
 use wgpu::{
@@ -17,8 +17,8 @@ use wgpu::{
     PowerPreference, PresentMode, PrimitiveState, Queue, RenderPassColorAttachment,
     RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, RequestAdapterOptions,
     ShaderModuleDescriptor, ShaderSource, StoreOp, Surface, SurfaceColorSpace,
-    SurfaceConfiguration, SurfaceTargetUnsafe, TextureFormat, TextureUsages,
-    TextureViewDescriptor, VertexState,
+    SurfaceConfiguration, SurfaceTargetUnsafe, TextureFormat, TextureUsages, TextureViewDescriptor,
+    VertexState,
 };
 
 /// Errors produced by the rendering subsystem.
@@ -106,21 +106,22 @@ impl GpuContext {
         let surface: Surface<'static> = unsafe { self.instance.create_surface_unsafe(target)? };
 
         if self.adapter.is_none() || self.device.is_none() || self.queue.is_none() {
-            let adapter = pollster::block_on(self.instance.request_adapter(&RequestAdapterOptions {
-                power_preference: PowerPreference::LowPower,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-                apply_limit_buckets: false,
-            }))
-            .or_else(|_| {
+            let adapter =
                 pollster::block_on(self.instance.request_adapter(&RequestAdapterOptions {
-                    power_preference: PowerPreference::HighPerformance,
+                    power_preference: PowerPreference::LowPower,
                     compatible_surface: Some(&surface),
                     force_fallback_adapter: false,
                     apply_limit_buckets: false,
                 }))
-            })
-            .map_err(|_| RenderError::NoAdapter)?;
+                .or_else(|_| {
+                    pollster::block_on(self.instance.request_adapter(&RequestAdapterOptions {
+                        power_preference: PowerPreference::HighPerformance,
+                        compatible_surface: Some(&surface),
+                        force_fallback_adapter: false,
+                        apply_limit_buckets: false,
+                    }))
+                })
+                .map_err(|_| RenderError::NoAdapter)?;
 
             let info = adapter.get_info();
             tracing::info!(
@@ -175,7 +176,10 @@ impl GpuContext {
             view_formats: vec![],
         };
         {
-            let _write_guard = self.configure_gate.write().expect("configure_gate poisoned");
+            let _write_guard = self
+                .configure_gate
+                .write()
+                .expect("configure_gate poisoned");
             surface.configure(&device, &config);
         }
 
@@ -261,6 +265,13 @@ pub struct SharedSceneState {
     pub wallpaper_tint: [f32; 3],
     pub blow_away_seq: u64,
     pub snowball_pickup_seq: u64,
+    pub snowball_release_seq: u64,
+    pub left_click_seq: u64,
+    /// Global logical coordinates of the press identified by `left_click_seq`.
+    pub last_click_pos: [f32; 2],
+    pub drop_icicles_seq: u64,
+    pub regrow_icicles_seq: u64,
+    pub sound_tx: Option<mpsc::Sender<SoundEvent>>,
     pub debug_visual: bool,
     pub revision: u64,
 }
@@ -275,9 +286,30 @@ impl Default for SharedSceneState {
             wallpaper_tint: [0.76, 0.87, 0.98],
             blow_away_seq: 0,
             snowball_pickup_seq: 0,
+            snowball_release_seq: 0,
+            left_click_seq: 0,
+            last_click_pos: [0.0; 2],
+            drop_icicles_seq: 0,
+            regrow_icicles_seq: 0,
+            sound_tx: None,
             debug_visual: false,
             revision: 0,
         }
+    }
+}
+
+impl SharedSceneState {
+    pub fn record_click(&mut self, x: f32, y: f32) {
+        self.last_click_pos = [x, y];
+        self.left_click_seq = self.left_click_seq.wrapping_add(1);
+    }
+
+    pub fn drop_all_icicles(&mut self) {
+        self.drop_icicles_seq = self.drop_icicles_seq.wrapping_add(1);
+    }
+
+    pub fn regrow_all_icicles(&mut self) {
+        self.regrow_icicles_seq = self.regrow_icicles_seq.wrapping_add(1);
     }
 }
 
@@ -372,7 +404,10 @@ impl MonitorSurface {
         self.config.height = h;
         self.monitor.width = w;
         self.monitor.height = h;
-        let _write_guard = self.configure_gate.write().expect("configure_gate poisoned");
+        let _write_guard = self
+            .configure_gate
+            .write()
+            .expect("configure_gate poisoned");
         self.surface.configure(&self.device, &self.config);
     }
 
@@ -388,8 +423,10 @@ impl MonitorSurface {
                     | CurrentSurfaceTexture::Suboptimal(frame) => frame,
                     CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Lost => {
                         drop(_read_guard);
-                        let _write_guard =
-                            self.configure_gate.write().expect("configure_gate poisoned");
+                        let _write_guard = self
+                            .configure_gate
+                            .write()
+                            .expect("configure_gate poisoned");
                         self.surface.configure(&self.device, &self.config);
                         if attempt == 0 {
                             continue;
@@ -399,14 +436,16 @@ impl MonitorSurface {
                     CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => {
                         return Ok(false);
                     }
-                    CurrentSurfaceTexture::Validation => return Err(RenderError::SurfaceValidation),
+                    CurrentSurfaceTexture::Validation => {
+                        return Err(RenderError::SurfaceValidation);
+                    }
                 };
                 let view = frame.texture.create_view(&TextureViewDescriptor::default());
-                let mut encoder =
-                    self.device
-                        .create_command_encoder(&CommandEncoderDescriptor {
-                            label: Some("overlay-clear-transparent"),
-                        });
+                let mut encoder = self
+                    .device
+                    .create_command_encoder(&CommandEncoderDescriptor {
+                        label: Some("overlay-clear-transparent"),
+                    });
                 {
                     let _pass = encoder.begin_render_pass(&RenderPassDescriptor {
                         label: Some("overlay-clear-transparent-pass"),
@@ -451,7 +490,10 @@ impl MonitorSurface {
                 }
                 CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Lost => {
                     drop(_read_guard);
-                    let _write_guard = self.configure_gate.write().expect("configure_gate poisoned");
+                    let _write_guard = self
+                        .configure_gate
+                        .write()
+                        .expect("configure_gate poisoned");
                     self.surface.configure(&self.device, &self.config);
                     return Ok(());
                 }
@@ -516,7 +558,10 @@ impl MonitorSurface {
 
         self.queue.present(frame);
         if reconfigure_after {
-            let _write_guard = self.configure_gate.write().expect("configure_gate poisoned");
+            let _write_guard = self
+                .configure_gate
+                .write()
+                .expect("configure_gate poisoned");
             self.surface.configure(&self.device, &self.config);
         }
         Ok(())
@@ -939,6 +984,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn winter_events_are_independent_in_monitor_snapshots() {
+        let mut state = SharedSceneState::default();
+        let previous = state.clone();
+        state.record_click(-10.5, 42.0);
+        state.drop_all_icicles();
+        state.regrow_all_icicles();
+        state.record_click(0.0, 12.5);
+        assert_eq!(previous.left_click_seq, 0);
+        assert_eq!(previous.last_click_pos, [0.0; 2]);
+        assert_eq!(state.left_click_seq, 2);
+        assert_eq!(state.drop_icicles_seq, 1);
+        assert_eq!(state.regrow_icicles_seq, 1);
+        assert_eq!(state.last_click_pos, [0.0, 12.5]);
+        assert!(state.sound_tx.is_none());
+    }
+
+    #[test]
     fn alpha_mode_prefers_premultiplied_then_postmultiplied() {
         assert_eq!(
             select_alpha_mode(&[
@@ -949,7 +1011,10 @@ mod tests {
             CompositeAlphaMode::PreMultiplied
         );
         assert_eq!(
-            select_alpha_mode(&[CompositeAlphaMode::Opaque, CompositeAlphaMode::PostMultiplied]),
+            select_alpha_mode(&[
+                CompositeAlphaMode::Opaque,
+                CompositeAlphaMode::PostMultiplied
+            ]),
             CompositeAlphaMode::PostMultiplied
         );
         assert_eq!(
@@ -964,10 +1029,7 @@ mod tests {
             select_present_mode(&[PresentMode::Fifo, PresentMode::Mailbox]),
             PresentMode::Mailbox
         );
-        assert_eq!(
-            select_present_mode(&[PresentMode::Fifo]),
-            PresentMode::Fifo
-        );
+        assert_eq!(select_present_mode(&[PresentMode::Fifo]), PresentMode::Fifo);
     }
 
     #[test]

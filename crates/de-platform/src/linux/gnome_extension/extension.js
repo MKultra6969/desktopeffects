@@ -100,8 +100,8 @@ export default class DesktopEffectsExtension extends Extension {
         this._cursorTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 16, () => {
             const [cx, cy, mods] = global.get_pointer();
             const shift = Boolean(mods & Clutter.ModifierType.SHIFT_MASK);
-            if (shift && !this._lastShift) {
-                this._requestSnowballPickup();
+            if (shift !== this._lastShift) {
+                this._sendInput(shift ? 'RequestSnowballPickup' : 'RequestSnowballRelease', null);
             }
             this._lastShift = shift;
             if (cx !== this._lastCursorX || cy !== this._lastCursorY) {
@@ -361,13 +361,13 @@ export default class DesktopEffectsExtension extends Extension {
         );
     }
 
-    _requestSnowballPickup() {
+    _sendInput(method, parameters) {
         Gio.DBus.session.call(
             BRIDGE_SERVICE,
             BRIDGE_PATH,
             BRIDGE_IFACE,
-            'RequestSnowballPickup',
-            null,
+            method,
+            parameters,
             null,
             Gio.DBusCallFlags.NO_AUTO_START,
             500,
@@ -487,6 +487,18 @@ export default class DesktopEffectsExtension extends Extension {
         this._addMenuAction(button.menu, 'Blow away', 'Сдуть порывом ветра', () => {
             this._sendCommand('blow_away', '');
         });
+        this._addMenuAction(button.menu, 'Click effect at cursor', 'Вспышка у курсора', () => {
+            const [x, y] = global.get_pointer();
+            this._sendInput('TriggerClickEffect', new GLib.Variant('(dd)', [x, y]));
+        });
+        for (const [en, ru, command] of [
+            ['Drop all icicles', 'Сбросить все сосульки', 'drop_all_icicles'],
+            ['Regrow icicles', 'Отрастить сосульки', 'regrow_all_icicles'],
+            ['Toggle garland', 'Переключить гирлянду', 'toggle_garland'],
+            ['Toggle sound effects', 'Переключить звуки', 'toggle_sound'],
+        ]) {
+            this._addMenuAction(button.menu, en, ru, () => this._sendCommand(command, ''));
+        }
 
         const presetsItem = new PopupMenu.PopupSubMenuMenuItem(
             this._tr('Graphics preset', 'Пресет графики')

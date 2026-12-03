@@ -77,26 +77,27 @@ mod win32_impl {
         RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
     };
     use tray_icon::TrayIconBuilder;
-    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+    use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{
         DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
     };
     use windows::Win32::Graphics::Gdi::{
-        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, HDC,
-        HMONITOR, MONITORINFOEXW, GetMonitorInfoW,
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW,
+        GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_RBUTTON, VK_SHIFT,
+        GetAsyncKeyState, VIRTUAL_KEY, VK_LBUTTON, VK_RBUTTON, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
-        GetClassNameW, GetCursorPos, IsIconic, IsWindowVisible, LWA_ALPHA, MSG, PM_REMOVE,
-        PeekMessageW, RegisterClassExW, SW_SHOWNOACTIVATE, SetLayeredWindowAttributes,
-        ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WNDCLASSEXW, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GA_ROOT,
+        GetAncestor, GetClassNameW, GetCursorPos, GetSystemMetrics, GetWindowTextW, IsIconic,
+        IsWindowVisible, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, RegisterClassExW, SM_SWAPBUTTON,
+        SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, ShowWindow, TranslateMessage,
+        WINDOW_EX_STYLE, WNDCLASSEXW, WS_POPUP, WindowFromPoint,
     };
     use windows::core::{BOOL, PCWSTR, w};
 
@@ -117,12 +118,13 @@ mod win32_impl {
         pending_destroy: HashMap<u64, Win32OverlayWindow>,
         prev_cursor: CursorState,
         last_cursor_time: Instant,
-        prev_secondary: bool,
-        prev_shift: bool,
+        prev_scoop_down: bool,
+        prev_mouse_window: HWND,
         last_on_battery: Option<bool>,
         last_window_poll: Instant,
         tray_icon: Option<tray_icon::TrayIcon>,
         tray_ids: HashMap<String, TrayCommand>,
+        tray_checks: [CheckMenuItem; 2],
         language: Language,
     }
 
@@ -168,7 +170,7 @@ mod win32_impl {
                     windows.insert(mon.id, Win32OverlayWindow { monitor: mon, hwnd });
                 }
 
-                let (tray_icon, tray_ids) = create_win32_tray(language);
+                let (tray_icon, tray_ids, tray_checks) = create_win32_tray(language, [true, false]);
 
                 Ok(Self {
                     hinstance: hinstance.0 as isize,
@@ -176,12 +178,13 @@ mod win32_impl {
                     pending_destroy: HashMap::new(),
                     prev_cursor: CursorState::default(),
                     last_cursor_time: Instant::now(),
-                    prev_secondary: false,
-                    prev_shift: false,
+                    prev_scoop_down: false,
+                    prev_mouse_window: HWND::default(),
                     last_on_battery: None,
                     last_window_poll: Instant::now(),
                     tray_icon,
                     tray_ids,
+                    tray_checks,
                     language,
                 })
             }
@@ -219,28 +222,49 @@ mod win32_impl {
                     DispatchMessageW(&msg);
                 }
 
-                // Cursor tracking
+                let [primary_key, secondary_key] =
+                    mouse_buttons(GetSystemMetrics(SM_SWAPBUTTON) != 0);
+                let primary_state = GetAsyncKeyState(i32::from(primary_key.0));
                 let mut pt = POINT::default();
                 if GetCursorPos(&mut pt).is_ok() {
                     let now = Instant::now();
                     let dt = now.duration_since(self.last_cursor_time).as_secs_f32();
                     self.last_cursor_time = now;
-                    let next =
+                    let mut next =
                         update_cursor_velocity(self.prev_cursor, pt.x as f32, pt.y as f32, dt);
+                    next.left_down = primary_state < 0;
+                    let window = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+                    if pressed(
+                        primary_state,
+                        self.prev_cursor.left_down,
+                        window == self.prev_mouse_window,
+                    ) {
+                        let mut title = [0; 128];
+                        let len = GetWindowTextW(window, &mut title) as usize;
+                        if String::from_utf16_lossy(&title[..len]) != "DesktopEffects — Settings"
+                        {
+                            events.push(OverlayEvent::LeftClick {
+                                x: next.x,
+                                y: next.y,
+                            });
+                        }
+                    }
+                    self.prev_mouse_window = window;
                     self.prev_cursor = next;
                     events.push(OverlayEvent::CursorUpdated(next));
                 }
 
-                // Explicit snowball scoop: right mouse button or Shift.
-                let secondary_state = GetAsyncKeyState(VK_RBUTTON.0 as i32);
-                let shift_state = GetAsyncKeyState(VK_SHIFT.0 as i32);
-                let secondary = secondary_state < 0 || (secondary_state & 1) != 0;
-                let shift = shift_state < 0 || (shift_state & 1) != 0;
-                if (secondary && !self.prev_secondary) || (shift && !self.prev_shift) {
-                    events.push(OverlayEvent::PickupSnowball);
+                let secondary = GetAsyncKeyState(i32::from(secondary_key.0));
+                let shift = GetAsyncKeyState(i32::from(VK_SHIFT.0));
+                let scoop_down = secondary < 0 || shift < 0;
+                if scoop_down != self.prev_scoop_down {
+                    events.push(if scoop_down {
+                        OverlayEvent::PickupSnowball
+                    } else {
+                        OverlayEvent::ReleaseSnowball
+                    });
                 }
-                self.prev_secondary = secondary;
-                self.prev_shift = shift;
+                self.prev_scoop_down = scoop_down;
 
                 // Power status
                 let mut power = SYSTEM_POWER_STATUS::default();
@@ -272,9 +296,19 @@ mod win32_impl {
                 return;
             }
             self.language = language;
-            let (tray_icon, tray_ids) = create_win32_tray(language);
+            let checked = [
+                self.tray_checks[0].is_checked(),
+                self.tray_checks[1].is_checked(),
+            ];
+            let (tray_icon, tray_ids, tray_checks) = create_win32_tray(language, checked);
             self.tray_icon = tray_icon;
             self.tray_ids = tray_ids;
+            self.tray_checks = tray_checks;
+        }
+
+        fn sync_tray_effects(&self, garland: bool, sound: bool) {
+            self.tray_checks[0].set_checked(garland);
+            self.tray_checks[1].set_checked(sound);
         }
 
         fn ack_surface_destroyed(&mut self, monitor_id: u64) {
@@ -305,9 +339,37 @@ mod win32_impl {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
+    fn mouse_buttons(swapped: bool) -> [VIRTUAL_KEY; 2] {
+        if swapped {
+            [VK_RBUTTON, VK_LBUTTON]
+        } else {
+            [VK_LBUTTON, VK_RBUTTON]
+        }
+    }
+
+    fn pressed(state: i16, prev_down: bool, same_window: bool) -> bool {
+        !prev_down && (state < 0 || (same_window && state & 1 != 0))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn mouse_button_mapping_and_press_edges() {
+        assert_eq!(mouse_buttons(false), [VK_LBUTTON, VK_RBUTTON]);
+        assert_eq!(mouse_buttons(true), [VK_RBUTTON, VK_LBUTTON]);
+        assert!(pressed(i16::MIN, false, false));
+        assert!(!pressed(i16::MIN, true, true));
+        assert!(pressed(1, false, true));
+        assert!(!pressed(1, false, false));
+    }
+
     fn create_win32_tray(
         language: Language,
-    ) -> (Option<tray_icon::TrayIcon>, HashMap<String, TrayCommand>) {
+        checked: [bool; 2],
+    ) -> (
+        Option<tray_icon::TrayIcon>,
+        HashMap<String, TrayCommand>,
+        [CheckMenuItem; 2],
+    ) {
         let mut map = HashMap::new();
         let menu = Menu::new();
         let pause_item = MenuItem::new(
@@ -318,16 +380,46 @@ mod win32_impl {
         map.insert(pause_item.id().0.clone(), TrayCommand::TogglePaused);
         let _ = menu.append(&pause_item);
 
-        let presets_menu = Submenu::new(
-            language.t("Graphics preset", "Пресет графики"),
-            true,
-        );
+        let presets_menu = Submenu::new(language.t("Graphics preset", "Пресет графики"), true);
         for &p in &PresetKind::BUILTINS {
             let item = MenuItem::new(p.label(), true, None);
             map.insert(item.id().0.clone(), TrayCommand::SelectPreset(p));
             let _ = presets_menu.append(&item);
         }
         let _ = menu.append(&presets_menu);
+
+        for (label, command) in [
+            (
+                language.t("Drop all icicles", "Сбросить все сосульки"),
+                TrayCommand::DropAllIcicles,
+            ),
+            (
+                language.t("Regrow icicles", "Отрастить сосульки"),
+                TrayCommand::RegrowAllIcicles,
+            ),
+        ] {
+            let item = MenuItem::new(label, true, None);
+            map.insert(item.id().0.clone(), command);
+            let _ = menu.append(&item);
+        }
+        let checks = [
+            (
+                language.t("Garland", "Гирлянда"),
+                TrayCommand::ToggleGarland,
+                checked[0],
+            ),
+            (
+                language.t("Sound effects", "Звуки"),
+                TrayCommand::ToggleSound,
+                checked[1],
+            ),
+        ]
+        .map(|(label, command, checked)| {
+            let item = CheckMenuItem::new(label, true, checked, None);
+            map.insert(item.id().0.clone(), command);
+            let _ = menu.append(&item);
+            item
+        });
 
         let settings_item = MenuItem::new(language.t("Settings...", "Настройки..."), true, None);
         map.insert(settings_item.id().0.clone(), TrayCommand::OpenSettings);
@@ -352,7 +444,7 @@ mod win32_impl {
             .build()
             .ok();
 
-        (tray, map)
+        (tray, map, checks)
     }
 
     unsafe fn enumerate_monitors() -> Vec<MonitorInfo> {
@@ -369,7 +461,8 @@ mod win32_impl {
             if unsafe { GetMonitorInfoW(hmon, &mut info.monitorInfo) }.as_bool() {
                 let mut dpi_x = 96u32;
                 let mut dpi_y = 96u32;
-                let _ = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+                let _ =
+                    unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
 
                 let mut dev = DEVMODEW {
                     dmSize: std::mem::size_of::<DEVMODEW>() as u16,
@@ -506,13 +599,8 @@ mod tests {
         assert!(is_win32_shell_class("Shell_TrayWnd"));
         assert!(!is_win32_shell_class("notepad.exe"));
 
-        let mon = monitor_from_win32_bounds(
-            1,
-            "\\\\.\\DISPLAY1".into(),
-            [0, 0, 2560, 1440],
-            144,
-            144.0,
-        );
+        let mon =
+            monitor_from_win32_bounds(1, "\\\\.\\DISPLAY1".into(), [0, 0, 2560, 1440], 144, 144.0);
         assert_eq!(mon.width, 2560);
         assert!((mon.scale_factor - 1.5).abs() < 1e-4);
 

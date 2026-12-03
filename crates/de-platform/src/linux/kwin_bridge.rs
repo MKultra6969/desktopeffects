@@ -10,7 +10,7 @@ use de_core::types::{CursorState, WindowRect};
 use tokio::runtime::Runtime;
 use zbus::{Connection, interface};
 
-use super::bridge_types::{BridgePayload, convert_bridge_payload};
+use super::bridge_types::{BridgePayload, convert_bridge_payload, sanitize_click_pos};
 
 const KWIN_BRIDGE_SERVICE: &str = "org.desktopeffects.KWinBridge";
 const KWIN_BRIDGE_PATH: &str = "/Bridge";
@@ -25,6 +25,10 @@ pub enum KWinBridgeUpdate {
         cursor: CursorState,
     },
     PickupSnowball,
+    ClickEffect {
+        x: f32,
+        y: f32,
+    },
 }
 
 struct KWinBridgeState {
@@ -45,7 +49,10 @@ impl KWinBridgeIface {
         let payload: BridgePayload = match serde_json::from_str(payload_json) {
             Ok(p) => p,
             Err(err) => {
-                tracing::warn!(?err, "Invalid JSON payload received from KWin bridge script");
+                tracing::warn!(
+                    ?err,
+                    "Invalid JSON payload received from KWin bridge script"
+                );
                 return show;
             }
         };
@@ -64,6 +71,18 @@ impl KWinBridgeIface {
     async fn request_snowball_pickup(&self) {
         if let Ok(guard) = self.state.lock() {
             let _ = guard.tx.send(KWinBridgeUpdate::PickupSnowball);
+        }
+    }
+
+    async fn trigger_click_effect(&self, coords_json: &str) {
+        let Some([x, y]) = serde_json::from_str::<[f32; 2]>(coords_json)
+            .ok()
+            .and_then(|[x, y]| sanitize_click_pos(x, y))
+        else {
+            return;
+        };
+        if let Ok(guard) = self.state.lock() {
+            let _ = guard.tx.send(KWinBridgeUpdate::ClickEffect { x, y });
         }
     }
 }
@@ -173,13 +192,8 @@ fn runtime_script_path() -> PathBuf {
 }
 
 async fn load_and_run_kwin_script(conn: &Connection, script_path: &Path) -> anyhow::Result<i32> {
-    let scripting = zbus::Proxy::new(
-        conn,
-        "org.kde.KWin",
-        "/Scripting",
-        "org.kde.kwin.Scripting",
-    )
-    .await?;
+    let scripting =
+        zbus::Proxy::new(conn, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting").await?;
 
     let path_str = script_path.to_string_lossy().into_owned();
     let script_id: i32 = scripting
@@ -195,13 +209,25 @@ async fn load_and_run_kwin_script(conn: &Connection, script_path: &Path) -> anyh
     let kwin5_path = format!("/{script_id}");
 
     let run_res = async {
-        let proxy = zbus::Proxy::new(conn, "org.kde.KWin", kwin6_path.as_str(), "org.kde.kwin.Script").await?;
+        let proxy = zbus::Proxy::new(
+            conn,
+            "org.kde.KWin",
+            kwin6_path.as_str(),
+            "org.kde.kwin.Script",
+        )
+        .await?;
         proxy.call::<_, _, ()>("run", &()).await
     }
     .await;
 
     if run_res.is_err() {
-        let proxy = zbus::Proxy::new(conn, "org.kde.KWin", kwin5_path.as_str(), "org.kde.kwin.Script").await?;
+        let proxy = zbus::Proxy::new(
+            conn,
+            "org.kde.KWin",
+            kwin5_path.as_str(),
+            "org.kde.kwin.Script",
+        )
+        .await?;
         proxy.call::<_, _, ()>("run", &()).await?;
     }
 
@@ -219,13 +245,8 @@ async fn unload_kwin_script_async(conn: &Connection, script_id: Option<i32>) {
         }
     }
 
-    if let Ok(scripting) = zbus::Proxy::new(
-        conn,
-        "org.kde.KWin",
-        "/Scripting",
-        "org.kde.kwin.Scripting",
-    )
-    .await
+    if let Ok(scripting) =
+        zbus::Proxy::new(conn, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting").await
     {
         if let Ok(loaded) = scripting
             .call::<_, _, bool>("isScriptLoaded", &(KWIN_SCRIPT_PLUGIN,))

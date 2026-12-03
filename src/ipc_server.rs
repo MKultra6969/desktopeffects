@@ -133,7 +133,10 @@ mod unix_impl {
             }
 
             let (reply_tx, reply_rx) = mpsc::channel();
-            if req_tx.send(IncomingIpcRequest { request, reply_tx }).is_err() {
+            if req_tx
+                .send(IncomingIpcRequest { request, reply_tx })
+                .is_err()
+            {
                 let _ = write_message(
                     &mut writer,
                     &IpcResponse::Error("daemon is shutting down".to_string()),

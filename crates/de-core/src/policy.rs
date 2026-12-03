@@ -103,18 +103,22 @@ impl RuntimePolicyController {
     }
 
     /// Evaluates active windows and current config to produce effective pause/FPS policy.
-    pub fn evaluate(&mut self, windows: &[WindowRect], config: &Config) -> EffectiveExecutionPolicy {
+    pub fn evaluate(
+        &mut self,
+        windows: &[WindowRect],
+        config: &Config,
+    ) -> EffectiveExecutionPolicy {
         let fullscreen_app = find_fullscreen_trigger(windows, &config.performance);
         self.last_fullscreen_app = fullscreen_app.clone();
 
-        let (fs_paused, fs_fps_override, paused_by) = match (
-            fullscreen_app,
-            config.performance.fullscreen_action,
-        ) {
-            (Some(app), FullscreenAction::Pause) => (true, None, Some(app)),
-            (Some(app), FullscreenAction::ReduceFps(fps)) => (false, Some(fps.max(1)), Some(app)),
-            (_, FullscreenAction::Ignore) | (None, _) => (false, None, None),
-        };
+        let (fs_paused, fs_fps_override, paused_by) =
+            match (fullscreen_app, config.performance.fullscreen_action) {
+                (Some(app), FullscreenAction::Pause) => (true, None, Some(app)),
+                (Some(app), FullscreenAction::ReduceFps(fps)) => {
+                    (false, Some(fps.max(1)), Some(app))
+                }
+                (_, FullscreenAction::Ignore) | (None, _) => (false, None, None),
+            };
 
         let lock_paused = self.screen_locked && config.performance.pause_on_screen_lock;
 
@@ -143,10 +147,7 @@ fn matches_rule_list(app_class: &str, list: &[String]) -> bool {
 }
 
 /// Finds the topmost visible non-blacklisted window triggering fullscreen rules.
-pub fn find_fullscreen_trigger(
-    windows: &[WindowRect],
-    perf: &PerformanceConfig,
-) -> Option<String> {
+pub fn find_fullscreen_trigger(windows: &[WindowRect], perf: &PerformanceConfig) -> Option<String> {
     if perf.fullscreen_action == FullscreenAction::Ignore {
         return None;
     }
@@ -171,7 +172,9 @@ pub fn find_fullscreen_trigger(
 pub fn topmost_window_at(windows: &[WindowRect], x: i32, y: i32) -> Option<&WindowRect> {
     windows
         .iter()
-        .filter(|w| !w.is_minimized && !w.is_on_other_desktop && !is_own_overlay_class(&w.app_class))
+        .filter(|w| {
+            !w.is_minimized && !w.is_on_other_desktop && !is_own_overlay_class(&w.app_class)
+        })
         .filter(|w| {
             x >= w.x
                 && y >= w.y
@@ -184,7 +187,8 @@ pub fn topmost_window_at(windows: &[WindowRect], x: i32, y: i32) -> Option<&Wind
 /// Computes horizontal visible segments `[x_start, x_end)` of a window's top edge
 /// after subtracting all higher-Z-order occluding windows.
 pub fn visible_top_edge_segments(windows: &[WindowRect], target: &WindowRect) -> Vec<(i32, i32)> {
-    if target.is_minimized || target.is_on_other_desktop || target.width == 0 || target.height == 0 {
+    if target.is_minimized || target.is_on_other_desktop || target.width == 0 || target.height == 0
+    {
         return Vec::new();
     }
 
@@ -236,13 +240,19 @@ pub fn visible_top_edge_segments(windows: &[WindowRect], target: &WindowRect) ->
 }
 
 /// Computes smoothed cursor state with instantaneous velocity in logical pixels/sec.
-pub fn update_cursor_velocity(prev: CursorState, new_x: f32, new_y: f32, dt_secs: f32) -> CursorState {
+pub fn update_cursor_velocity(
+    prev: CursorState,
+    new_x: f32,
+    new_y: f32,
+    dt_secs: f32,
+) -> CursorState {
     if !dt_secs.is_finite() || dt_secs <= 1e-5 {
         return CursorState {
             x: new_x,
             y: new_y,
             vx: prev.vx * 0.5,
             vy: prev.vy * 0.5,
+            ..prev
         };
     }
 
@@ -255,5 +265,6 @@ pub fn update_cursor_velocity(prev: CursorState, new_x: f32, new_y: f32, dt_secs
         y: new_y,
         vx: (prev.vx * (1.0 - alpha) + inst_vx * alpha).clamp(-15_000.0, 15_000.0),
         vy: (prev.vy * (1.0 - alpha) + inst_vy * alpha).clamp(-15_000.0, 15_000.0),
+        ..prev
     }
 }

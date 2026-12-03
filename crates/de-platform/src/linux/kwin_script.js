@@ -294,6 +294,17 @@
                 callDBus(DBUS_SERVICE, DBUS_PATH, DBUS_IFACE, "RequestSnowballPickup");
             }
         );
+        registerShortcut(
+            "desktopeffects-firework-burst",
+            "Вспышка / Фейерверк у курсора",
+            "Meta+Shift+F",
+            function () {
+                const pos = workspace.cursorPos;
+                if (pos) {
+                    callDBus(DBUS_SERVICE, DBUS_PATH, DBUS_IFACE, "TriggerClickEffect", JSON.stringify([pos.x, pos.y]));
+                }
+            }
+        );
     }
 
     sendSnapshotNow();

@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::presets::{PresetKind, PresetTable, SnowQualitySettings};
-use crate::types::{Language, PaceMode, SceneMode};
+use crate::types::{
+    ClickEffectStyle, GarlandMode, GarlandPalette, Language, PaceMode, SceneMode, SnowShape,
+    SnowStyle,
+};
 
 /// Errors encountered while reading or writing configuration files.
 #[derive(Debug, Error)]
@@ -44,6 +47,10 @@ pub enum FullscreenAction {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SnowConfig {
+    pub snow_style: SnowStyle,
+    pub snow_shape: SnowShape,
+    pub live_weather: bool,
+    pub snowballs_enabled: bool,
     pub intensity: f32,
     pub flake_size_px: f32,
     /// `0.0` = realistic soft bokeh, `1.0` = sharp stylized 6-pointed snowflake.
@@ -73,6 +80,10 @@ pub struct SnowConfig {
 impl Default for SnowConfig {
     fn default() -> Self {
         Self {
+            snow_style: SnowStyle::Classic,
+            snow_shape: SnowShape::Classic,
+            live_weather: true,
+            snowballs_enabled: true,
             intensity: 1.0,
             flake_size_px: 5.5,
             style_mix: 0.35,
@@ -193,13 +204,11 @@ impl SceneConfig {
     }
 
     pub fn has_snow(&self) -> bool {
-        self.primary == SceneMode::Snow
-            || (self.mix_enabled && self.secondary == SceneMode::Snow)
+        self.primary == SceneMode::Snow || (self.mix_enabled && self.secondary == SceneMode::Snow)
     }
 
     pub fn has_rain(&self) -> bool {
-        self.primary == SceneMode::Rain
-            || (self.mix_enabled && self.secondary == SceneMode::Rain)
+        self.primary == SceneMode::Rain || (self.mix_enabled && self.secondary == SceneMode::Rain)
     }
 }
 
@@ -208,8 +217,13 @@ impl SceneConfig {
 #[serde(default)]
 pub struct AtmosphereConfig {
     pub icicles_enabled: bool,
+    pub window_icicles_enabled: bool,
+    pub icicle_drops_enabled: bool,
     pub icicle_max_length_px: f32,
     pub frost_enabled: bool,
+    pub desktop_ice_enabled: bool,
+    pub deep_corner_frost: bool,
+    pub corner_frost_cursor_melt: bool,
     pub frost_density: f32,
     pub fog_blizzard_intensity: f32,
     pub time_of_day_tint: bool,
@@ -219,8 +233,13 @@ impl Default for AtmosphereConfig {
     fn default() -> Self {
         Self {
             icicles_enabled: true,
+            window_icicles_enabled: true,
+            icicle_drops_enabled: true,
             icicle_max_length_px: 38.0,
             frost_enabled: true,
+            desktop_ice_enabled: true,
+            deep_corner_frost: false,
+            corner_frost_cursor_melt: true,
             frost_density: 0.45,
             fog_blizzard_intensity: 0.25,
             time_of_day_tint: false,
@@ -233,6 +252,97 @@ impl AtmosphereConfig {
         self.icicle_max_length_px = self.icicle_max_length_px.clamp(4.0, 140.0);
         self.frost_density = self.frost_density.clamp(0.0, 1.0);
         self.fog_blizzard_intensity = self.fog_blizzard_intensity.clamp(0.0, 1.0);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GarlandConfig {
+    pub enabled: bool,
+    pub palette: GarlandPalette,
+    pub mode: GarlandMode,
+    pub snow_on_wire: bool,
+    pub opacity: f32,
+}
+
+impl Default for GarlandConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            palette: GarlandPalette::Classic,
+            mode: GarlandMode::Twinkle,
+            snow_on_wire: true,
+            opacity: 1.0,
+        }
+    }
+}
+
+impl GarlandConfig {
+    pub fn clamp(&mut self) {
+        self.opacity = clamp_slider(self.opacity, 0.0, 1.0, Self::default().opacity);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClickEffectsConfig {
+    pub enabled: bool,
+    pub style: ClickEffectStyle,
+    pub scale: f32,
+}
+
+impl Default for ClickEffectsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            style: ClickEffectStyle::Fireworks,
+            scale: 1.0,
+        }
+    }
+}
+
+impl ClickEffectsConfig {
+    pub fn clamp(&mut self) {
+        self.scale = clamp_slider(self.scale, 0.4, 2.0, Self::default().scale);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioConfig {
+    pub enabled: bool,
+    pub volume: f32,
+    /// Specific CPAL output device name; `None` uses the system default.
+    pub device: Option<String>,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            volume: 0.85,
+            device: None,
+        }
+    }
+}
+
+impl AudioConfig {
+    pub fn clamp(&mut self) {
+        self.volume = clamp_slider(self.volume, 0.0, 1.0, Self::default().volume);
+        if let Some(name) = self.device.take() {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                self.device = Some(trimmed.to_string());
+            }
+        }
+    }
+}
+
+fn clamp_slider(value: f32, min: f32, max: f32, default: f32) -> f32 {
+    if value.is_nan() {
+        default
+    } else {
+        value.clamp(min, max)
     }
 }
 
@@ -300,6 +410,9 @@ pub struct Config {
     pub snow: SnowConfig,
     pub rain: RainConfig,
     pub atmosphere: AtmosphereConfig,
+    pub garland: GarlandConfig,
+    pub click_effects: ClickEffectsConfig,
+    pub audio: AudioConfig,
     pub performance: PerformanceConfig,
     pub monitors: BTreeMap<String, MonitorOverride>,
 }
@@ -314,6 +427,9 @@ impl Default for Config {
             snow: SnowConfig::default(),
             rain: RainConfig::default(),
             atmosphere: AtmosphereConfig::default(),
+            garland: GarlandConfig::default(),
+            click_effects: ClickEffectsConfig::default(),
+            audio: AudioConfig::default(),
             performance: PerformanceConfig::default(),
             monitors: BTreeMap::new(),
         };
@@ -392,6 +508,8 @@ impl Config {
         }
         let quality = PresetTable::builtin().get(preset).clone();
         self.atmosphere.icicles_enabled = quality.icicles_enabled;
+        self.atmosphere.window_icicles_enabled = quality.icicles_enabled;
+        self.atmosphere.icicle_drops_enabled = quality.icicles_enabled;
         self.atmosphere.frost_enabled = quality.frost_enabled;
         self.atmosphere.time_of_day_tint = quality.time_of_day_tint_enabled;
         self.quality = quality;
@@ -413,6 +531,9 @@ impl Config {
         self.snow.clamp();
         self.rain.clamp();
         self.atmosphere.clamp();
+        self.garland.clamp();
+        self.click_effects.clamp();
+        self.audio.clamp();
         if self.performance.battery_preset == PresetKind::Custom {
             self.performance.battery_preset = PresetKind::Low;
         }

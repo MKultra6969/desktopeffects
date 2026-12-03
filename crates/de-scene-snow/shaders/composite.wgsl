@@ -51,6 +51,19 @@ struct SimUniforms {
     blow_gust_dir: f32,
     snow_enabled: u32,
     rain_mist_intensity: f32,
+    snow_style: u32,
+    snow_shape: u32,
+    garland_enabled: u32,
+    bulb_count: u32,
+    click_puff_pos: vec2<f32>,
+    click_puff_strength: f32,
+    weather_gust: f32,
+    corner_frost_growth: f32,
+    corner_frost_wide: u32,
+    has_melt_map: u32,
+    monitor_seed: f32,
+    frost_height_px: f32,
+    left_down: u32,
 };
 
 struct Particle {
@@ -97,6 +110,14 @@ struct LedgeCell {
     wetness: f32,
 };
 
+struct BulbInstance {
+    anchor_pos: vec2<f32>,
+    size: f32,
+    angle: f32,
+    color: vec3<f32>,
+    brightness: f32,
+};
+
 const MAX_LEDGE_COLS: u32 = 1024u;
 const MASK_IS_SURFACE: u32 = 1u;
 const MASK_IS_PANEL: u32 = 4u;
@@ -112,6 +133,35 @@ const PARTICLE_IS_DUST: u32 = 8u;
 @group(0) @binding(2) var<storage, read> mask_grid: array<MaskCell>;
 @group(0) @binding(3) var<storage, read> ledge_metas: array<GpuLedgeMeta>;
 @group(0) @binding(4) var<storage, read> ledge_grid: array<LedgeCell>;
+@group(0) @binding(5) var<storage, read> garland_bulbs: array<BulbInstance>;
+
+/// Warm light contributed by the nearest garland bulb. Zero when disabled.
+fn garland_light_at(px: vec2<f32>) -> vec3<f32> {
+    if (u.garland_enabled == 0u || u.bulb_count == 0u) {
+        return vec3<f32>(0.0);
+    }
+    let reach = 170.0 * max(u.scale_factor, 0.25);
+    // Only the upper part of the screen is near the wire; coarse sample is enough.
+    let count = min(u.bulb_count, arrayLength(&garland_bulbs));
+    var best = reach * reach;
+    var color = vec3<f32>(0.0);
+    var found = false;
+    for (var i: u32 = 0u; i < count; i = i + 1u) {
+        let b = garland_bulbs[i];
+        let d = b.anchor_pos - px;
+        let d_sq = dot(d, d);
+        if (d_sq < best) {
+            best = d_sq;
+            color = b.color;
+            found = true;
+        }
+    }
+    if (!found) {
+        return vec3<f32>(0.0);
+    }
+    let fall = clamp(1.0 - sqrt(best) / reach, 0.0, 1.0);
+    return color * fall * fall * 0.34;
+}
 
 fn time_of_day_color() -> vec3<f32> {
     if (u.time_of_day_tint <= 0.01) {
@@ -140,6 +190,17 @@ fn format_output(rgb: vec3<f32>, alpha: f32) -> vec4<f32> {
         return vec4<f32>(tinted * a, a);
     }
     return vec4<f32>(tinted, a);
+}
+
+/// Like `format_output`, but the RGB input is already premultiplied by alpha.
+fn format_layered(rgb_premult: vec3<f32>, alpha: f32) -> vec4<f32> {
+    let a = clamp(alpha, 0.0, 1.0);
+    let tint = time_of_day_color();
+    if (u.premultiplied != 0u) {
+        return vec4<f32>(rgb_premult * tint, a);
+    }
+    let straight = select(vec3<f32>(0.0), rgb_premult / max(a, 0.001), a > 0.001);
+    return vec4<f32>(straight * tint, a);
 }
 
 /// Window-shed shards/clumps/dust carry their source ledge slot in the upper 8 flag bits.
@@ -269,13 +330,27 @@ fn fs_drifts(in: DriftVsOut) -> @location(0) vec4<f32> {
                 let surface_top_px = select(lm.origin_y - lm.offset_y + bed_drop, f32(sy) * u.cell_px, is_floor);
                 let dist_above = surface_top_px - in.px.y;
 
-                if (dist_above >= -1.5 * u.scale_factor && dist_above <= drift_h) {
+                // Festoon / overhang lip: a wavy snow fringe hanging just below
+                // the ledge base, plus the soft shadow it casts on the frame.
+                let sc = u.scale_factor;
+                let lx_log = local_x / max(sc, 0.25);
+                let overhang = select(2.5, 4.2, !is_floor) * sc;
+                let presence = smoothstep(0.18 * sc, 3.0 * sc, drift_h);
+                let scallop = 0.50 + 0.50 * sin(lx_log * 0.14 + f32(slot) * 4.3);
+                let drape_wave = 0.62 + 0.38 * (scallop * 0.72 + 0.28 * cos(lx_log * 0.31 + f32(slot) * 9.7));
+                let lip = overhang * presence
+                    * mix(0.18, 1.0, smoothstep(1.6 * sc, 6.0 * sc, drift_h)) * drape_wave;
+                let bot_edge = -lip;
+                let shadow_depth = 3.8 * sc;
+
+                if (dist_above >= bot_edge - shadow_depth && dist_above <= drift_h) {
+                    let body = select(0.0, 1.0, dist_above >= bot_edge);
                     let edge_soft = select(
                         1.0,
-                        smoothstep(drift_h, max(0.0, drift_h - 2.8 * u.scale_factor), dist_above),
+                        smoothstep(drift_h, max(0.0, drift_h - 2.8 * sc), dist_above),
                         u.drift_smoothing >= 2u
                     );
-                    let bottom_lip = smoothstep(-1.5 * u.scale_factor, 0.8 * u.scale_factor, dist_above);
+                    let bottom_lip = smoothstep(bot_edge, 0.8 * sc, dist_above);
                     let crest = clamp(dist_above / max(drift_h, 1.0), 0.0, 1.0);
 
                     // Wallpaper-harmonized shadow tint at base + crisp snow highlight near crest
@@ -286,7 +361,7 @@ fn fs_drifts(in: DriftVsOut) -> @location(0) vec4<f32> {
 
                     // Shimmering crystal sparkles near the sunlit upper half of snowdrifts
                     if (u.sparkles_enabled != 0u && crest > 0.25) {
-                        let cell_coord = floor(vec2<f32>(local_x, dist_above) / (2.5 * u.scale_factor));
+                        let cell_coord = floor(vec2<f32>(local_x, dist_above) / (2.5 * sc));
                         let sp_seed = sparkle_hash(cell_coord + vec2<f32>(f32(slot) * 13.7, 0.0));
                         if (sp_seed > 0.992) {
                             let twinkle = pow(max(0.0, sin(u.time * (2.6 + sp_seed * 4.0) + sp_seed * 62.83)), 28.0);
@@ -294,8 +369,21 @@ fn fs_drifts(in: DriftVsOut) -> @location(0) vec4<f32> {
                         }
                     }
 
-                    let outline = select(1.0, 0.91, dist_above > drift_h - 1.4 * u.scale_factor);
-                    return format_output(shade * outline, edge_soft * bottom_lip * 0.94 * snow_alpha * lm.regrowth_alpha);
+                    // Shadowed underside of the hanging lip.
+                    let lip_t = clamp(-dist_above / max(lip, 0.001), 0.0, 1.0) * body;
+                    shade = mix(shade, vec3<f32>(0.30, 0.38, 0.52), lip_t * 0.52);
+                    let outline = select(1.0, 0.91, dist_above > drift_h - 1.4 * sc);
+                    let body_a = edge_soft * bottom_lip * 0.94 * snow_alpha * lm.regrowth_alpha * body;
+
+                    let sd = bot_edge - dist_above;
+                    let shadow_mask = smoothstep(-1.0 * sc, 0.6 * sc, sd)
+                        * (1.0 - smoothstep(0.0, shadow_depth, sd)) * presence;
+                    let shadow_a = shadow_mask * 0.24 * snow_alpha * lm.regrowth_alpha * (1.0 - body);
+                    shade = clamp(shade + garland_light_at(in.px), vec3<f32>(0.0), vec3<f32>(1.0));
+
+                    let rgb = shade * outline * body_a
+                        + vec3<f32>(0.10, 0.18, 0.32) * shadow_a * (1.0 - body_a);
+                    return format_layered(rgb, body_a + shadow_a);
                 }
             }
             break;
@@ -359,6 +447,9 @@ struct FlakeVsOut {
     @location(3) style_id: f32,
     @location(4) @interpolate(flat) flags: u32,
     @location(5) life: f32,
+    @location(6) tilt_cos: f32,
+    @location(7) half_seg: f32,
+    @location(8) radius_px: f32,
 };
 
 @vertex
@@ -377,25 +468,196 @@ fn vs_flakes(
 
     let p = particles[iid];
     let corner = corners[vid];
+    let is_plain = (p.flags & (PARTICLE_IS_SHARD | PARTICLE_IS_CLUMP | PARTICLE_IS_DUST)) == 0u;
 
     let layers = max(f32(u.depth_layers), 1.0);
     let q_depth = floor(p.z_depth * layers) / layers;
     let depth_radius = mix(0.45, 1.45, mix(p.z_depth, q_depth, 0.35));
     let radius_px = u.flake_size_px * p.size * depth_radius * u.scale_factor;
 
-    let world_px = p.pos + corner * radius_px;
+    let mode = i32(u.snow_style);
+    let shape_idx = i32(u.snow_shape);
+    let tilt_cos = select(1.0, cos(p.life), is_plain);
+    let short_style = (p.style_id < 0.92);
+
+    // Speed streaks: only in Snowstorm style or during strong weather gusts.
+    let logical_speed = length(p.vel);
+    let streaking = is_plain
+        && mode != 2
+        && logical_speed * u.scale_factor > 260.0
+        && (mode == 1 || u.weather_gust > 0.35);
+
+    var world_px: vec2<f32>;
+    var local_uv: vec2<f32>;
+    var half_seg: f32 = 0.0;
+
+    if (streaking) {
+        let speed_px = max(logical_speed * u.scale_factor, 1.0);
+        let dir = p.vel / max(logical_speed, 1.0);
+        let perp = vec2<f32>(-dir.y, dir.x);
+        let half_len = min(speed_px * 0.00022, radius_px * 1.55 + 6.5 * u.scale_factor);
+        let extent_x = radius_px + half_len;
+        world_px = p.pos + dir * (corner.x * extent_x) + perp * (corner.y * radius_px);
+        local_uv = vec2<f32>(corner.x * (extent_x / max(radius_px, 0.75)), corner.y);
+        half_seg = half_len / max(radius_px, 0.75);
+    } else {
+        let min_squash = select(
+            select(0.36, 0.56, mode == 0 && shape_idx != 0 && p.style_id >= 0.14),
+            0.62,
+            mode == 1 && short_style
+        );
+        let squash_y = mix(select(1.0, min_squash, is_plain), 1.0, abs(tilt_cos));
+        let squashed = vec2<f32>(corner.x, corner.y * squash_y);
+        let c = cos(p.rotation);
+        let s = sin(p.rotation);
+        let rot_corner = vec2<f32>(squashed.x * c - squashed.y * s, squashed.x * s + squashed.y * c);
+        world_px = p.pos + rot_corner * radius_px;
+        local_uv = corner;
+    }
+
     let ndc_x = (world_px.x / max(u.screen_size.x, 1.0)) * 2.0 - 1.0;
     let ndc_y = 1.0 - (world_px.y / max(u.screen_size.y, 1.0)) * 2.0;
 
     var out: FlakeVsOut;
     out.pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
-    out.uv = corner;
+    out.uv = local_uv;
     out.z_depth = p.z_depth;
     out.rotation = p.rotation;
     out.style_id = p.style_id;
     out.flags = p.flags;
     out.life = p.life;
+    out.tilt_cos = tilt_cos;
+    out.half_seg = half_seg;
+    out.radius_px = radius_px;
     return out;
+}
+
+fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+fn sd_tapered_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, ra: f32, rb: f32) -> f32 {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    return length(pa - ba * h) - mix(ra, rb, h);
+}
+
+fn smin_poly(a: f32, b: f32, k: f32) -> f32 {
+    let h = clamp(0.5 + 0.5 * (b - a) / max(k, 1e-5), 0.0, 1.0);
+    return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+fn sd_snow_shape_classic(p: vec2<f32>, var_seed: f32) -> f32 {
+    let r = length(p);
+    let angle = atan2(p.y, p.x);
+    let sector = 1.04719755;
+    let a = abs(fract(angle / sector + 0.5) * sector - sector * 0.5);
+    let q = vec2<f32>(cos(a), sin(a)) * r;
+
+    let arm_w = mix(0.056, 0.024, clamp(q.x, 0.0, 1.0));
+    var d = sd_segment(q, vec2<f32>(0.0, 0.0), vec2<f32>(0.86, 0.0)) - arm_w;
+
+    let b1_len = mix(0.24, 0.31, fract(var_seed * 3.7));
+    let b1a = vec2<f32>(0.30, 0.0);
+    let b1b = b1a + vec2<f32>(0.5, 0.8660254) * b1_len;
+    d = min(d, sd_segment(q, b1a, b1b) - 0.034);
+
+    let b2_len = mix(0.17, 0.23, fract(var_seed * 7.1));
+    let b2a = vec2<f32>(0.54, 0.0);
+    let b2b = b2a + vec2<f32>(0.5, 0.8660254) * b2_len;
+    d = min(d, sd_segment(q, b2a, b2b) - 0.028);
+
+    if (var_seed > 0.30) {
+        let b3a = vec2<f32>(0.73, 0.0);
+        let b3b = b3a + vec2<f32>(0.5, 0.8660254) * 0.11;
+        d = min(d, sd_segment(q, b3a, b3b) - 0.022);
+    }
+
+    let hex_r = 0.21;
+    let d_hex = select(q.x - hex_r * 0.86, abs(q.x - hex_r) - 0.031, var_seed > 0.40);
+    return min(d, d_hex);
+}
+
+fn sd_snow_shape_organic(p: vec2<f32>) -> f32 {
+    let r = length(p);
+    let angle = atan2(p.x, -p.y);
+    let sector = 1.04719755;
+    let a = abs(fract(angle / sector + 0.5) * sector - sector * 0.5);
+    let q = vec2<f32>(cos(a), sin(a)) * r;
+
+    let d_hub = r - 0.158;
+    let d_arm = sd_tapered_segment(q, vec2<f32>(0.0, 0.0), vec2<f32>(0.835, 0.0), 0.051, 0.030);
+    let d_tine = sd_tapered_segment(q, vec2<f32>(0.490, 0.024), vec2<f32>(0.630, 0.248), 0.058, 0.024);
+    var d = smin_poly(d_hub, d_arm, 0.120);
+    d = smin_poly(d, d_tine, 0.145);
+    return d;
+}
+
+fn sd_snow_shape_geometric(p: vec2<f32>) -> f32 {
+    let v = vec2<f32>(0.3746066, -0.9271839);
+    let stroke_r = 0.075;
+    let spoke_len = 0.735;
+    let br_start = 0.315;
+    let br_len = 0.540;
+    let sub_off = 0.315;
+    let sub_len = 0.305;
+    let det_start = 0.298;
+    let det_len = 0.752;
+
+    let rot_cs = array<vec2<f32>, 3>(
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(-0.5, 0.8660254),
+        vec2<f32>(-0.5, -0.8660254),
+    );
+
+    var d = 1e6;
+    for (var k: i32 = 0; k < 3; k = k + 1) {
+        let c = rot_cs[k].x;
+        let s = rot_cs[k].y;
+        let q = vec2<f32>(p.x * c + p.y * s, -p.x * s + p.y * c);
+        d = min(d, sd_segment(q, vec2<f32>(0.0, 0.0), vec2<f32>(spoke_len, 0.0)));
+        let b0 = vec2<f32>(br_start, 0.0);
+        let b1 = b0 + v * br_len;
+        d = min(d, sd_segment(q, b0, b1));
+        let s0 = b0 + v * sub_off;
+        let s1 = s0 + vec2<f32>(sub_len, 0.0);
+        d = min(d, sd_segment(q, s0, s1));
+        d = min(d, sd_segment(q, v * det_start, v * det_len));
+    }
+    return d - stroke_r;
+}
+
+fn snow_shape_sdf(p: vec2<f32>, shape_idx: i32, var_seed: f32) -> f32 {
+    if (shape_idx == 1) {
+        return sd_snow_shape_organic(p);
+    }
+    if (shape_idx == 2) {
+        return sd_snow_shape_geometric(p);
+    }
+    return sd_snow_shape_classic(p, var_seed);
+}
+
+fn flake_plate_sdf(q: vec2<f32>, r: f32, aa: f32) -> vec2<f32> {
+    let hex_edge = q.x - 0.68;
+    let tip_nub = sd_segment(q, vec2<f32>(0.50, 0.0), vec2<f32>(0.86, 0.0))
+        - mix(0.11, 0.04, clamp((q.x - 0.50) * 2.8, 0.0, 1.0));
+    let d_outer = min(hex_edge, tip_nub);
+    let plate = 1.0 - smoothstep(-aa * 0.7, aa * 1.4, d_outer);
+
+    let d_rib = sd_segment(q, vec2<f32>(0.0, 0.0), vec2<f32>(0.84, 0.0)) - 0.036;
+    let d_ring1 = abs(q.x - 0.34) - 0.032;
+    let d_ring2 = abs(q.x - 0.60) - 0.030;
+    let d_vein = min(d_rib, min(d_ring1, d_ring2));
+    let vein = 1.0 - smoothstep(-aa * 0.6, aa * 1.3, d_vein);
+
+    let fill = plate * (0.48 + 0.28 * smoothstep(0.15, 0.72, r));
+    let shape = clamp(max(fill, vein * plate * 0.98) + exp(-r * r * 5.0) * 0.16, 0.0, 1.0);
+    let rim = clamp(0.55 * (1.0 - vein) + r * 0.35, 0.0, 1.0);
+    return vec2<f32>(shape, rim);
 }
 
 fn snowflake_sdf(p: vec2<f32>) -> f32 {
@@ -419,7 +681,10 @@ fn fs_flakes(in: FlakeVsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    let r = length(in.uv);
+    var r = length(in.uv);
+    if (in.half_seg > 0.001) {
+        r = sd_segment(in.uv, vec2<f32>(-in.half_seg, 0.0), vec2<f32>(in.half_seg, 0.0));
+    }
     if (r > 1.0) {
         discard;
     }
@@ -461,17 +726,173 @@ fn fs_flakes(in: FlakeVsOut) -> @location(0) vec4<f32> {
         return format_output(shade, clump_a * 0.93 * snow_alpha);
     }
 
-    let bokeh_softness = mix(0.45, 0.85, in.z_depth);
-    let bokeh_alpha = smoothstep(1.0, 1.0 - bokeh_softness, r);
-    let bokeh_glow = exp(-r * r * 3.2) * 0.45 + bokeh_alpha * 0.65;
+    // ---- Normal flake: three styles x three shapes ----
+    let mode = i32(u.snow_style);
+    let shape_idx = i32(u.snow_shape);
+    let crispness = clamp(u.style_mix, 0.0, 1.0);
+    let aa = max(0.02, 1.05 / max(in.radius_px, 1.8)) * mix(1.8, 0.70, crispness);
+    let phase = in.style_id * 6.2831853;
+    let twinkle = 0.88 + 0.12 * sin(u.time * 3.2 + phase);
+    let depth_op = mix(0.42, 0.92, in.z_depth);
+    let facet = exp(-pow((abs(in.tilt_cos) - 0.56) * 12.0, 2.0));
+    // Wave 2 hook: add `garland_bulbs` here and tint `col` near the top band.
+    // No storage binding exists in the current composite bind group.
 
-    let d = snowflake_sdf(rot_uv);
-    let crystal_alpha = smoothstep(0.06, -0.04, d) * smoothstep(1.0, 0.75, r);
+    if (mode == 2) {
+        // MinimalDots: crisp dot with a soft cool rim.
+        let dot_mask = 1.0 - smoothstep(0.82 - aa, 0.82 + aa * 0.9, r);
+        let rim_contour = (1.0 - smoothstep(0.76, 1.0, r)) * smoothstep(0.55, 0.88, r) * 0.34;
+        if (dot_mask <= 0.002 && rim_contour <= 0.002) {
+            discard;
+        }
+        let dot_twinkle = 0.92 + 0.08 * sin(u.time * 2.2 + phase);
+        let core_col = mix(vec3<f32>(0.95, 0.98, 1.0), vec3<f32>(1.0, 1.0, 1.0), in.z_depth);
+        let rim_col = vec3<f32>(0.42, 0.58, 0.76);
+        let main_a = clamp(dot_mask * dot_twinkle * depth_op * snow_alpha, 0.0, 1.0);
+        let rim_a = clamp(rim_contour * depth_op * snow_alpha, 0.0, 1.0);
+        let out_rgb = core_col * main_a + rim_col * rim_a * (1.0 - main_a);
+        let out_a = main_a + rim_a * (1.0 - main_a);
+        return format_layered(out_rgb, out_a);
+    }
 
-    let local_mix = clamp(u.style_mix + (in.style_id - 0.5) * 0.15, 0.0, 1.0);
-    let alpha_shape = mix(bokeh_glow, crystal_alpha, local_mix);
-    let depth_opacity = mix(0.42, 0.92, in.z_depth);
-    let color = mix(vec3<f32>(0.88, 0.94, 1.0), vec3<f32>(1.0, 1.0, 1.0), in.z_depth);
+    var shape: f32 = 0.0;
+    var rim_shade: f32 = 0.0;
+    var shadow_shape: f32 = 0.0;
+    var spec_boost: f32 = 0.0;
+    var core_col = vec3<f32>(1.0, 1.0, 1.0);
+    var edge_col = vec3<f32>(0.78, 0.90, 1.0);
+    var rim_col = vec3<f32>(0.46, 0.64, 0.82);
 
-    return format_output(color, alpha_shape * depth_opacity * snow_alpha);
+    if (mode == 1) {
+        // Snowstorm: soft bokeh, fluffy clusters, then dense star plates.
+        if (in.style_id < mix(0.34, 0.16, crispness)) {
+            let soft_edge = 1.0 - smoothstep(0.42 - aa, 0.96, r);
+            let core = exp(-r * r * 4.8);
+            let flash = pow(0.5 + 0.5 * sin(u.time * 4.4 + phase * 3.1), 6.0)
+                * select(0.0, 1.0, in.style_id >= 0.18);
+            shape = clamp(core * 0.78 + soft_edge * 0.48 + flash * exp(-r * r * 9.0) * 0.35, 0.0, 1.0);
+            rim_shade = smoothstep(0.22, 0.88, r);
+            shadow_shape = (1.0 - smoothstep(0.38, 1.0, r)) * 0.22;
+            spec_boost = flash * 0.42;
+        } else if (in.style_id < mix(0.92, 0.58, crispness)) {
+            let is_cluster = in.style_id >= 0.78;
+            let s1 = in.style_id * 23.7;
+            let s2 = in.style_id * 41.3;
+            let spread = select(0.22, 0.25, is_cluster);
+            let o1 = vec2<f32>(cos(s1), sin(s1)) * spread;
+            let o2 = vec2<f32>(cos(s1 + 1.65), sin(s1 + 1.65)) * (spread * 0.92);
+            let o3 = vec2<f32>(cos(s2 + 3.40), sin(s2 + 3.40)) * (spread * 0.84);
+            let o4 = vec2<f32>(cos(s2 + 5.05), sin(s2 + 5.05)) * (spread * 0.74);
+            let d1 = length(in.uv - o1) / select(0.62, 0.66, is_cluster);
+            let d2 = length(in.uv - o2) / select(0.57, 0.60, is_cluster);
+            let d3 = length(in.uv - o3) / select(0.52, 0.56, is_cluster);
+            let d4 = length(in.uv - o4) / select(0.48, 0.52, is_cluster);
+            let p1 = exp(-d1 * d1 * 2.9) * (1.0 - smoothstep(0.52, 1.0, d1));
+            let p2 = exp(-d2 * d2 * 3.1) * (1.0 - smoothstep(0.52, 1.0, d2));
+            let p3 = exp(-d3 * d3 * 3.3) * (1.0 - smoothstep(0.52, 1.0, d3));
+            let p4 = exp(-d4 * d4 * 3.4) * (1.0 - smoothstep(0.52, 1.0, d4));
+            let center_core = exp(-r * r * select(4.2, 3.4, is_cluster)) * (1.0 - smoothstep(0.45, 1.0, r));
+            let outer_fluff = select(0.0, exp(-r * r * 2.2) * (1.0 - smoothstep(0.30, 1.0, r)) * 0.24, is_cluster);
+            let env = 1.0 - smoothstep(0.76, 1.0, r);
+            shape = clamp((p1 * 0.50 + p2 * 0.44 + p3 * 0.38 + p4 * 0.32 + center_core * 0.50) * env + outer_fluff, 0.0, 1.0);
+            rim_shade = clamp(smoothstep(0.22, 0.88, r) * 0.72 + clamp((in.uv.y + 0.55) * 0.55, 0.0, 1.0) * 0.28, 0.0, 1.0);
+            shadow_shape = (1.0 - smoothstep(0.32, 1.0, r)) * select(0.24, 0.18, is_cluster);
+            spec_boost = exp(-pow((abs(in.tilt_cos) - 0.72) * 10.0, 2.0)) * 0.16;
+        } else {
+            let d = sd_snow_shape_classic(in.uv, in.style_id);
+            let crystal = 1.0 - smoothstep(-aa * 0.65, aa * 1.25, d);
+            let halo = exp(-r * r * 4.4) * (1.0 - smoothstep(0.45, 1.0, r)) * 0.26;
+            shape = clamp(crystal + halo, 0.0, 1.0);
+            rim_shade = clamp(smoothstep(-aa * 1.4, aa * 1.4, d) * 0.60 + r * 0.35, 0.0, 1.0);
+            shadow_shape = (1.0 - smoothstep(0.25, 1.0, r)) * 0.18;
+            spec_boost = facet * crystal * 0.58;
+        }
+        core_col = vec3<f32>(1.0, 1.0, 1.0);
+        edge_col = vec3<f32>(0.78, 0.90, 1.0);
+        rim_col = vec3<f32>(0.46, 0.64, 0.82);
+    } else {
+        // Classic: sparks, optional organic/geometric shapes, clusters, plates,
+        // ornamental dendrites.
+        if (in.style_id < 0.14) {
+            let core = exp(-r * r * 10.5);
+            let star_x = exp(-abs(in.uv.y) * 14.0) * exp(-abs(in.uv.x) * 3.4);
+            let star_y = exp(-abs(in.uv.x) * 14.0) * exp(-abs(in.uv.y) * 3.4);
+            let flash = pow(0.5 + 0.5 * sin(u.time * 4.8 + phase * 3.7), 6.0);
+            let sparkle_star = (star_x + star_y) * (0.28 + 0.85 * flash) * (1.0 - smoothstep(0.65, 1.0, r));
+            shape = clamp(core * 0.92 + sparkle_star * 0.72, 0.0, 1.0);
+            rim_shade = smoothstep(0.25, 0.90, r);
+            shadow_shape = smoothstep(1.0, 0.35, r) * 0.22;
+            spec_boost = flash * 0.55;
+        } else if (shape_idx != 0) {
+            let d = snow_shape_sdf(in.uv, shape_idx, in.style_id);
+            let crystal = 1.0 - smoothstep(-aa * 0.65, aa * 1.25, d);
+            let edge_contour = (1.0 - smoothstep(0.0, aa * 3.2 + 0.042, d))
+                * smoothstep(-aa * 0.7, aa * 1.15, d) * 0.44;
+            if (crystal <= 0.002 && edge_contour <= 0.002) {
+                discard;
+            }
+            let inner_depth = clamp(-d / 0.11, 0.0, 1.0);
+            shape = crystal;
+            rim_shade = clamp((1.0 - inner_depth) * 0.52 + r * 0.28, 0.0, 1.0);
+            shadow_shape = edge_contour;
+            spec_boost = facet * crystal * 0.50;
+        } else if (in.style_id < mix(0.38, 0.24, crispness) || in.radius_px < 4.4) {
+            let s1 = in.style_id * 19.3;
+            let s2 = in.style_id * 37.1;
+            let o1 = vec2<f32>(cos(s1), sin(s1)) * 0.22;
+            let o2 = vec2<f32>(cos(s1 + 2.15), sin(s1 + 2.15)) * 0.20;
+            let o3 = vec2<f32>(cos(s2 + 4.30), sin(s2 + 4.30)) * 0.16;
+            let d1 = length(in.uv - o1) / 0.68;
+            let d2 = length(in.uv - o2) / 0.62;
+            let d3 = length(in.uv - o3) / 0.56;
+            let p1 = exp(-d1 * d1 * 3.1) * (1.0 - smoothstep(0.55, 1.0, d1));
+            let p2 = exp(-d2 * d2 * 3.3) * (1.0 - smoothstep(0.55, 1.0, d2));
+            let p3 = exp(-d3 * d3 * 3.5) * (1.0 - smoothstep(0.55, 1.0, d3));
+            let center_soft = exp(-r * r * 4.5) * (1.0 - smoothstep(0.45, 1.0, r));
+            shape = clamp((p1 * 0.55 + p2 * 0.48 + p3 * 0.42 + center_soft * 0.52) * (1.0 - smoothstep(0.76, 1.0, r)), 0.0, 1.0);
+            rim_shade = smoothstep(0.20, 0.90, r);
+            shadow_shape = smoothstep(1.0, 0.32, r) * 0.20;
+            spec_boost = facet * 0.18;
+        } else if (in.style_id < mix(0.62, 0.40, crispness)) {
+            let angle = atan2(in.uv.y, in.uv.x);
+            let sector = 1.04719755;
+            let a = abs(fract(angle / sector + 0.5) * sector - sector * 0.5);
+            let q = vec2<f32>(cos(a), sin(a)) * r;
+            let plate = flake_plate_sdf(q, r, aa);
+            shape = plate.x;
+            rim_shade = plate.y;
+            shadow_shape = smoothstep(1.0, 0.25, r) * 0.18;
+            let d_rib = sd_segment(q, vec2<f32>(0.0, 0.0), vec2<f32>(0.84, 0.0)) - 0.036;
+            spec_boost = facet * (0.35 + 0.50 * (1.0 - smoothstep(-aa * 0.6, aa * 1.3, d_rib)));
+        } else {
+            let d = sd_snow_shape_classic(in.uv, in.style_id);
+            let crystal = 1.0 - smoothstep(-aa * 0.6, aa * 1.35, d);
+            let halo = exp(-r * r * 5.2) * 0.18;
+            shape = clamp(crystal + halo, 0.0, 1.0);
+            rim_shade = clamp(smoothstep(-aa * 1.5, aa * 1.5, d) * 0.68 + r * 0.32, 0.0, 1.0);
+            shadow_shape = smoothstep(1.0, 0.20, r) * 0.15;
+            spec_boost = facet * crystal * 0.65;
+        }
+        core_col = vec3<f32>(1.0, 1.0, 1.0);
+        edge_col = vec3<f32>(0.72, 0.88, 1.0);
+        rim_col = vec3<f32>(0.42, 0.60, 0.80);
+    }
+
+    let soft_halo = exp(-r * r * 3.2) * (1.0 - smoothstep(0.30, 1.0, r))
+        * (1.0 - crispness) * 0.30;
+    shape = clamp(shape + soft_halo, 0.0, 1.0);
+    if (shape <= 0.002 && shadow_shape <= 0.002) {
+        discard;
+    }
+
+    var col = mix(core_col, edge_col, rim_shade * 0.68);
+    col = clamp(col + vec3<f32>(1.0, 1.0, 1.0) * spec_boost, vec3<f32>(0.0), vec3<f32>(1.0));
+    // Garland bulbs tint flakes near the top of the screen.
+    col = clamp(col + garland_light_at(in.pos.xy), vec3<f32>(0.0), vec3<f32>(1.0));
+
+    let main_a = clamp(shape * (twinkle + spec_boost * 0.35) * depth_op * snow_alpha, 0.0, 1.0);
+    let rim_a = clamp(shadow_shape * depth_op * snow_alpha, 0.0, 1.0);
+    let out_rgb = col * main_a + rim_col * rim_a * (1.0 - main_a);
+    let out_a = main_a + rim_a * (1.0 - main_a);
+    return format_layered(out_rgb, out_a);
 }

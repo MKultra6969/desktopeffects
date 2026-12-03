@@ -97,9 +97,20 @@ impl SettingsApp {
                     Message::ShakeSensitivityChanged,
                     on,
                 ),
+                self.toggle_row(
+                    SwitchId::Snowballs,
+                    self.t("Snowballs", "Снежки"),
+                    self.t(
+                        "Sculpt a snowball from a drift and throw it.",
+                        "Слепите снежок из сугроба и бросьте его.",
+                    ),
+                    s.snowballs_enabled,
+                    Message::SnowballsToggled,
+                    on,
+                ),
                 hint(self.t(
-                    "Snowball: Shift or right-click a drift; on KDE Wayland use Meta+Shift+B.",
-                    "Снежок: Shift или ПКМ по сугробу; на KDE Wayland — Meta+Shift+B.",
+                    "Hold Shift or right-click a drift, release to throw; a quick flick also throws. On KDE Wayland use Meta+Shift+B.",
+                    "Удерживайте Shift или ПКМ на сугробе, отпустите для броска; быстрый взмах тоже бросает. В KDE Wayland — Meta+Shift+B.",
                 )),
             ],
         ))

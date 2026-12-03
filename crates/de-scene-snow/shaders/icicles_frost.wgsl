@@ -51,6 +51,19 @@ struct SimUniforms {
     blow_gust_dir: f32,
     snow_enabled: u32,
     rain_mist_intensity: f32,
+    snow_style: u32,
+    snow_shape: u32,
+    garland_enabled: u32,
+    bulb_count: u32,
+    click_puff_pos: vec2<f32>,
+    click_puff_strength: f32,
+    weather_gust: f32,
+    corner_frost_growth: f32,
+    corner_frost_wide: u32,
+    has_melt_map: u32,
+    monitor_seed: f32,
+    frost_height_px: f32,
+    left_down: u32,
 };
 
 struct GpuLedgeMeta {

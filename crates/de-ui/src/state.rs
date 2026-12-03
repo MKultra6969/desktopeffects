@@ -4,10 +4,16 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime};
 
-use de_core::config::{AtmosphereConfig, Config, FullscreenAction, RainConfig, SnowConfig};
+use de_core::config::{
+    AtmosphereConfig, AudioConfig, ClickEffectsConfig, Config, FullscreenAction, GarlandConfig,
+    RainConfig, SnowConfig,
+};
 use de_core::ipc::{IpcRequest, IpcResponse};
 use de_core::presets::PresetKind;
-use de_core::types::{Language, MonitorInfo, PaceMode, RuntimeStatus, SceneMode};
+use de_core::types::{
+    ClickEffectStyle, GarlandMode, GarlandPalette, Language, MonitorInfo, PaceMode, RuntimeStatus,
+    SceneMode, SnowShape, SnowStyle,
+};
 use iced::animation::Easing;
 use iced::keyboard::{self, key};
 use iced::time::Instant;
@@ -15,7 +21,7 @@ use iced::{Animation, Element, Subscription, Task, Theme, window};
 
 use crate::ipc::{self, LIVE_INTERVAL};
 use crate::theme::{BAR_IN, BAR_OUT, SAVED_FLASH, SWITCH_DURATION, build_theme};
-use crate::widgets::{switch, control_row};
+use crate::widgets::{control_row, switch};
 #[cfg(target_os = "windows")]
 use crate::win32::apply_dark_frame;
 
@@ -28,6 +34,7 @@ pub enum Tab {
     DriftsAndInput,
     Rain,
     Atmosphere,
+    Effects,
     Performance,
 }
 
@@ -41,8 +48,19 @@ pub enum SwitchId {
     RainSplashes,
     RainCursorWiper,
     Icicles,
+    WindowIcicles,
+    IcicleDrops,
     Frost,
+    DesktopIce,
+    DeepFrost,
+    FrostMelt,
     TimeOfDay,
+    LiveWeather,
+    Snowballs,
+    Garland,
+    GarlandSnow,
+    ClickEffects,
+    Audio,
     ShowInScreenshots,
     PauseOnScreenLock,
     Autostart,
@@ -89,6 +107,9 @@ pub enum Message {
     SceneSelected(SceneMode),
     MixToggled(bool),
     // Snowfall & wind
+    SnowStyleChanged(SnowStyle),
+    SnowShapeChanged(SnowShape),
+    LiveWeatherToggled(bool),
     IntensityChanged(f32),
     FlakeSizeChanged(f32),
     StyleMixChanged(f32),
@@ -108,6 +129,7 @@ pub enum Message {
     CornerRadiusChanged(f32),
     DriftSparklesToggled(bool),
     WallpaperShadowTintToggled(bool),
+    SnowballsToggled(bool),
     // Rain & liquid glass
     RainIntensityChanged(f32),
     RainDropSizeChanged(f32),
@@ -121,11 +143,30 @@ pub enum Message {
     RainMistChanged(f32),
     // Atmosphere
     IciclesToggled(bool),
+    WindowIciclesToggled(bool),
+    IcicleDropsToggled(bool),
     IcicleLengthChanged(f32),
+    DropAllIcicles,
+    RegrowAllIcicles,
     FrostToggled(bool),
+    DesktopIceToggled(bool),
+    DeepFrostToggled(bool),
+    FrostMeltToggled(bool),
     FrostDensityChanged(f32),
     FogIntensityChanged(f32),
     TimeOfDayToggled(bool),
+    // Garland, click effects, audio
+    GarlandToggled(bool),
+    GarlandPaletteChanged(GarlandPalette),
+    GarlandModeChanged(GarlandMode),
+    GarlandSnowToggled(bool),
+    GarlandOpacityChanged(f32),
+    ClickEffectsToggled(bool),
+    ClickStyleChanged(ClickEffectStyle),
+    ClickScaleChanged(f32),
+    AudioToggled(bool),
+    AudioVolumeChanged(f32),
+    AudioDeviceSelected(Option<String>),
     // Performance & rules
     PaceModeSelected(PaceMode),
     ShowInScreenshotsToggled(bool),
@@ -162,6 +203,7 @@ pub enum IpcOp {
     Save(Box<Config>),
     TogglePause,
     BlowAway,
+    EffectAction,
     OpenWindows,
 }
 
@@ -188,6 +230,7 @@ pub(crate) fn section_index(tab: Tab) -> Option<usize> {
         Tab::DriftsAndInput => Some(1),
         Tab::Rain => Some(2),
         Tab::Atmosphere => Some(3),
+        Tab::Effects => Some(4),
         Tab::General | Tab::Performance => None,
     }
 }
@@ -206,7 +249,7 @@ pub(crate) struct MonitorRow {
 pub(crate) struct Derived {
     pub(crate) preset_modified: bool,
     /// Indexed by `section_index`.
-    pub(crate) section_dirty: [bool; 4],
+    pub(crate) section_dirty: [bool; 5],
     pub(crate) monitors: Vec<MonitorRow>,
 }
 
@@ -221,6 +264,8 @@ pub(crate) struct SettingsApp {
     pub(crate) blacklist_input: String,
     pub(crate) whitelist_input: String,
     pub(crate) open_window_classes: Vec<String>,
+    pub(crate) audio_devices: Vec<String>,
+    pub(crate) audio_devices_loaded: bool,
     /// Live config differs from `saved` after an edit in this window.
     pub(crate) dirty_unsaved: bool,
     /// Last state known to be in config.toml.
@@ -278,6 +323,8 @@ impl SettingsApp {
             blacklist_input: String::new(),
             whitelist_input: String::new(),
             open_window_classes: Vec::new(),
+            audio_devices: Vec::new(),
+            audio_devices_loaded: false,
             dirty_unsaved: false,
             saved,
             disk_mtime: config_mtime(),
@@ -490,7 +537,7 @@ impl SettingsApp {
                     self.status.paused = !self.status.paused;
                 }
             }
-            IpcOp::BlowAway => self.daemon_connected = reply.is_ok(),
+            IpcOp::BlowAway | IpcOp::EffectAction => self.daemon_connected = reply.is_ok(),
             IpcOp::OpenWindows => {
                 if let Ok(IpcResponse::OpenWindows(windows)) = reply {
                     let mut set = BTreeSet::new();
@@ -548,6 +595,10 @@ impl SettingsApp {
         match message {
             Message::SelectTab(tab) => {
                 self.tab = tab;
+                if tab == Tab::Effects && !self.audio_devices_loaded {
+                    self.audio_devices = de_audio::output_device_names();
+                    self.audio_devices_loaded = true;
+                }
                 if tab == Tab::Performance && self.open_window_classes.is_empty() {
                     return Task::done(Message::FetchOpenWindows);
                 }
@@ -579,19 +630,24 @@ impl SettingsApp {
                 self.reload_if_changed_on_disk();
                 if !self.poll_in_flight {
                     self.poll_in_flight = true;
-                    tasks.push(Task::perform(
-                        ipc::request(IpcRequest::GetState),
-                        |r| Message::IpcReply(IpcOp::Poll, r),
-                    ));
+                    tasks.push(Task::perform(ipc::request(IpcRequest::GetState), |r| {
+                        Message::IpcReply(IpcOp::Poll, r)
+                    }));
                 }
                 return Task::batch(tasks);
             }
             Message::IpcReply(op, reply) => return self.on_ipc_reply(op, reply),
             Message::FlushLive => self.live_flush_scheduled = false,
             Message::ApplyPreset(preset) => {
-                // A preset is applied clean: effect parameters return to their defaults.
+                // Presets control snow/rain/atmosphere; festive effects keep their settings.
+                let garland = self.config.garland.clone();
+                let click_effects = self.config.click_effects.clone();
+                let audio = self.config.audio.clone();
                 self.config.active_preset = preset;
                 self.config = self.preset_reference();
+                self.config.garland = garland;
+                self.config.click_effects = click_effects;
+                self.config.audio = audio;
                 self.push_live_config();
             }
             Message::ResetSection => {
@@ -731,6 +787,18 @@ impl SettingsApp {
                 self.config.scene.secondary = self.config.scene.primary.other();
                 self.push_live_config();
             }
+            Message::SnowStyleChanged(style) => {
+                self.config.snow.snow_style = style;
+                self.push_live_config();
+            }
+            Message::SnowShapeChanged(shape) => {
+                self.config.snow.snow_shape = shape;
+                self.push_live_config();
+            }
+            Message::LiveWeatherToggled(v) => {
+                self.config.snow.live_weather = v;
+                self.push_live_config();
+            }
             Message::IntensityChanged(v) => {
                 self.config.snow.intensity = v;
                 self.push_live_config();
@@ -803,6 +871,10 @@ impl SettingsApp {
                 self.config.snow.wallpaper_shadow_tint = v;
                 self.push_live_config();
             }
+            Message::SnowballsToggled(v) => {
+                self.config.snow.snowballs_enabled = v;
+                self.push_live_config();
+            }
             Message::RainIntensityChanged(v) => {
                 self.config.rain.intensity = v;
                 self.push_live_config();
@@ -845,9 +917,31 @@ impl SettingsApp {
             }
             Message::IciclesToggled(v) => {
                 self.config.atmosphere.icicles_enabled = v;
-                self.config.quality.icicles_enabled = v;
-                if v && self.config.quality.icicles_detail_level == 0 {
-                    self.config.quality.icicles_detail_level = 1;
+                if v {
+                    self.config.quality.icicles_enabled = true;
+                    if self.config.quality.icicles_detail_level == 0 {
+                        self.config.quality.icicles_detail_level = 1;
+                    }
+                }
+                self.push_live_config();
+            }
+            Message::WindowIciclesToggled(v) => {
+                self.config.atmosphere.window_icicles_enabled = v;
+                if v {
+                    self.config.quality.icicles_enabled = true;
+                    if self.config.quality.icicles_detail_level == 0 {
+                        self.config.quality.icicles_detail_level = 1;
+                    }
+                }
+                self.push_live_config();
+            }
+            Message::IcicleDropsToggled(v) => {
+                self.config.atmosphere.icicle_drops_enabled = v;
+                if v {
+                    self.config.quality.icicles_enabled = true;
+                    if self.config.quality.icicles_detail_level == 0 {
+                        self.config.quality.icicles_detail_level = 1;
+                    }
                 }
                 self.push_live_config();
             }
@@ -855,12 +949,34 @@ impl SettingsApp {
                 self.config.atmosphere.icicle_max_length_px = v;
                 self.push_live_config();
             }
+            Message::DropAllIcicles => {
+                return Task::perform(ipc::request(IpcRequest::DropAllIcicles), |r| {
+                    Message::IpcReply(IpcOp::EffectAction, r)
+                });
+            }
+            Message::RegrowAllIcicles => {
+                return Task::perform(ipc::request(IpcRequest::RegrowAllIcicles), |r| {
+                    Message::IpcReply(IpcOp::EffectAction, r)
+                });
+            }
             Message::FrostToggled(v) => {
                 self.config.atmosphere.frost_enabled = v;
                 self.config.quality.frost_enabled = v;
                 if v && self.config.quality.frost_detail_level == 0 {
                     self.config.quality.frost_detail_level = 1;
                 }
+                self.push_live_config();
+            }
+            Message::DesktopIceToggled(v) => {
+                self.config.atmosphere.desktop_ice_enabled = v;
+                self.push_live_config();
+            }
+            Message::DeepFrostToggled(v) => {
+                self.config.atmosphere.deep_corner_frost = v;
+                self.push_live_config();
+            }
+            Message::FrostMeltToggled(v) => {
+                self.config.atmosphere.corner_frost_cursor_melt = v;
                 self.push_live_config();
             }
             Message::FrostDensityChanged(v) => {
@@ -877,6 +993,50 @@ impl SettingsApp {
             Message::TimeOfDayToggled(v) => {
                 self.config.atmosphere.time_of_day_tint = v;
                 self.config.quality.time_of_day_tint_enabled = v;
+                self.push_live_config();
+            }
+            Message::GarlandToggled(v) => {
+                self.config.garland.enabled = v;
+                self.push_live_config();
+            }
+            Message::GarlandPaletteChanged(palette) => {
+                self.config.garland.palette = palette;
+                self.push_live_config();
+            }
+            Message::GarlandModeChanged(mode) => {
+                self.config.garland.mode = mode;
+                self.push_live_config();
+            }
+            Message::GarlandSnowToggled(v) => {
+                self.config.garland.snow_on_wire = v;
+                self.push_live_config();
+            }
+            Message::GarlandOpacityChanged(v) => {
+                self.config.garland.opacity = v;
+                self.push_live_config();
+            }
+            Message::ClickEffectsToggled(v) => {
+                self.config.click_effects.enabled = v;
+                self.push_live_config();
+            }
+            Message::ClickStyleChanged(style) => {
+                self.config.click_effects.style = style;
+                self.push_live_config();
+            }
+            Message::ClickScaleChanged(v) => {
+                self.config.click_effects.scale = v;
+                self.push_live_config();
+            }
+            Message::AudioToggled(v) => {
+                self.config.audio.enabled = v;
+                self.push_live_config();
+            }
+            Message::AudioVolumeChanged(v) => {
+                self.config.audio.volume = v;
+                self.push_live_config();
+            }
+            Message::AudioDeviceSelected(device) => {
+                self.config.audio.device = device.filter(|name| !name.trim().is_empty());
                 self.push_live_config();
             }
             Message::PaceModeSelected(mode) => {
@@ -901,7 +1061,10 @@ impl SettingsApp {
                     Err(err) => {
                         self.autostart_error = Some(format!(
                             "{} {err}",
-                            self.t("Could not change autostart:", "Не удалось изменить автозапуск:")
+                            self.t(
+                                "Could not change autostart:",
+                                "Не удалось изменить автозапуск:"
+                            )
                         ));
                     }
                 }
@@ -1060,6 +1223,9 @@ impl SettingsApp {
         reference.snow = Default::default();
         reference.rain = Default::default();
         reference.atmosphere = Default::default();
+        reference.garland = Default::default();
+        reference.click_effects = Default::default();
+        reference.audio = Default::default();
         reference.apply_preset(if self.config.active_preset == PresetKind::Custom {
             PresetKind::Mid
         } else {
@@ -1085,8 +1251,14 @@ impl SettingsApp {
     pub(crate) fn refresh_derived(&mut self) {
         let reference = self.preset_reference();
         let preset_modified = self.preset_modified_from(&reference);
-        let mut section_dirty = [false; 4];
-        for tab in [Tab::SnowPhysics, Tab::DriftsAndInput, Tab::Rain, Tab::Atmosphere] {
+        let mut section_dirty = [false; 5];
+        for tab in [
+            Tab::SnowPhysics,
+            Tab::DriftsAndInput,
+            Tab::Rain,
+            Tab::Atmosphere,
+            Tab::Effects,
+        ] {
             if let Some(i) = section_index(tab) {
                 section_dirty[i] = self.section_differs_from(tab, &reference);
             }
@@ -1122,11 +1294,9 @@ impl SettingsApp {
                         )
                     })
                     .unwrap_or_else(|| self.t("Not connected", "Не подключён").to_string());
-                if let Some((_, fps)) = self.status.per_monitor_fps.iter().find(|(n, _)| *n == name) {
-                    about = format!(
-                        "{about} · {} {fps:.0} FPS",
-                        self.t("now", "сейчас")
-                    );
+                if let Some((_, fps)) = self.status.per_monitor_fps.iter().find(|(n, _)| *n == name)
+                {
+                    about = format!("{about} · {} {fps:.0} FPS", self.t("now", "сейчас"));
                 }
                 MonitorRow {
                     name,
@@ -1193,6 +1363,11 @@ pub(crate) fn copy_section(tab: Tab, from: &Config, to: &mut Config) {
             tq.fog_blizzard_level = fq.fog_blizzard_level;
             tq.time_of_day_tint_enabled = fq.time_of_day_tint_enabled;
         }
+        Tab::Effects => {
+            to.garland = from.garland.clone();
+            to.click_effects = from.click_effects.clone();
+            to.audio = from.audio.clone();
+        }
         Tab::General | Tab::Performance => {}
     }
 }
@@ -1217,7 +1392,16 @@ pub(crate) fn sanitize(config: &mut Config) {
             *v = default;
         }
     }
-    let (s, r, a) = (SnowConfig::default(), RainConfig::default(), AtmosphereConfig::default());
+    let (s, r, a) = (
+        SnowConfig::default(),
+        RainConfig::default(),
+        AtmosphereConfig::default(),
+    );
+    let (g, e, au) = (
+        GarlandConfig::default(),
+        ClickEffectsConfig::default(),
+        AudioConfig::default(),
+    );
     let c = &mut config.snow;
     fix(&mut c.intensity, s.intensity);
     fix(&mut c.flake_size_px, s.flake_size_px);
@@ -1246,6 +1430,9 @@ pub(crate) fn sanitize(config: &mut Config) {
     fix(&mut c.icicle_max_length_px, a.icicle_max_length_px);
     fix(&mut c.frost_density, a.frost_density);
     fix(&mut c.fog_blizzard_intensity, a.fog_blizzard_intensity);
+    fix(&mut config.garland.opacity, g.opacity);
+    fix(&mut config.click_effects.scale, e.scale);
+    fix(&mut config.audio.volume, au.volume);
 }
 
 /// Slider position for a wind angle: left end = blowing left (180°), centre = down (90°),

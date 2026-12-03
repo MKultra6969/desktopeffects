@@ -80,6 +80,12 @@ impl LinuxServices {
         }
     }
 
+    pub fn sync_tray_effects(&self, garland: bool, sound: bool) {
+        if let Ok(guard) = self.tray_handle.lock() {
+            guard.update_effects(&self.runtime, garland, sound);
+        }
+    }
+
     pub fn drain_events(&mut self, events: &mut Vec<OverlayEvent>) {
         while let Ok(cmd) = self.tray_rx.try_recv() {
             events.push(OverlayEvent::TrayCommand(cmd));

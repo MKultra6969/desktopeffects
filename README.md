@@ -2,7 +2,7 @@
 
 <img src="assets/desktopeffects.svg" alt="desktopeffects logo" width="112" height="112" />
 
-# desktopeffects
+# desktopeffects [HARD WIP]
 
 **GPU-accelerated, click-through desktop snow, rain, and atmospheric overlay for multi-monitor desktops.**
 
@@ -140,6 +140,8 @@ Configuration is stored at `~/.config/desktopeffects/config.toml` and supports l
 
 ## Development
 
+Linux builds need ALSA development headers for sound output: `sudo apt install libasound2-dev` on Debian/Ubuntu, or `sudo dnf install alsa-lib-devel` on Fedora.
+
 ```bash
 cargo check --workspace
 cargo test --workspace
@@ -171,6 +173,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ## Acknowledgements
 
 - [`Snowhush`](https://github.com/mbezruchko/Snowhush) — an independent desktop snow/atmosphere project discovered after `desktopeffects` had already been started. Its approaches to window snow ledges, rain droplets, and liquid glass were used as a reference for improving this project. `desktopeffects` is not a fork of `Snowhush` and was not built on top of it.
+- [`WinterOverlay`](https://github.com/mihailkotovski/WinterOverlay) — an independent native Windows winter desktop overlay project studied after `desktopeffects` had already been started. Its approaches to interactive icicles, corner frost with cursor melting, festive garland lighting, click fireworks, sound effects, as well as snowfall and snow-interaction mechanics were used as a reference for improving this project. `desktopeffects` is not a fork of `WinterOverlay` and was not built on top of it.
 
 ---
 

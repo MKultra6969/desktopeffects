@@ -95,7 +95,8 @@ impl KdeWaylandState {
         layer_surface.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
         layer_surface.set_exclusive_zone(-1);
         layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
-        if let Err(err) = attach_empty_input_region(&self.compositor_state, layer_surface.wl_surface())
+        if let Err(err) =
+            attach_empty_input_region(&self.compositor_state, layer_surface.wl_surface())
         {
             tracing::warn!(?err, "Failed to attach initial empty wl_region");
         }
@@ -163,7 +164,10 @@ impl KdeWaylandState {
         }
     }
 
-    fn target_for(conn: &Connection, entry: &KdeMonitorSurface) -> Result<OverlayTarget, PlatformError> {
+    fn target_for(
+        conn: &Connection,
+        entry: &KdeMonitorSurface,
+    ) -> Result<OverlayTarget, PlatformError> {
         let (display_handle, window_handle) =
             wayland_surface_handles(conn, entry.layer_surface.wl_surface())?;
         Ok(OverlayTarget {
@@ -198,9 +202,8 @@ impl KdeWaylandOverlayBackend {
 
         let registry_state = RegistryState::new(&globals);
         let output_state = OutputState::new(&globals, &qh);
-        let compositor_state = CompositorState::bind(&globals, &qh).map_err(|e| {
-            PlatformError::InitFailed(format!("wl_compositor bind failed: {e}"))
-        })?;
+        let compositor_state = CompositorState::bind(&globals, &qh)
+            .map_err(|e| PlatformError::InitFailed(format!("wl_compositor bind failed: {e}")))?;
         let layer_shell = LayerShell::bind(&globals, &qh).map_err(|e| {
             PlatformError::InitFailed(format!("zwlr_layer_shell_v1 bind failed: {e}"))
         })?;
@@ -222,9 +225,9 @@ impl KdeWaylandOverlayBackend {
         };
 
         // Roundtrip 1: populate wl_output/xdg_output properties.
-        event_queue
-            .roundtrip(&mut state)
-            .map_err(|e| PlatformError::InitFailed(format!("Wayland output roundtrip failed: {e}")))?;
+        event_queue.roundtrip(&mut state).map_err(|e| {
+            PlatformError::InitFailed(format!("Wayland output roundtrip failed: {e}"))
+        })?;
 
         let outputs: Vec<_> = state.output_state.outputs().collect();
         for output in &outputs {
@@ -232,9 +235,9 @@ impl KdeWaylandOverlayBackend {
         }
 
         // Roundtrip 2: receive initial LayerSurface::configure + preferred fractional scale.
-        event_queue
-            .roundtrip(&mut state)
-            .map_err(|e| PlatformError::InitFailed(format!("Wayland configure roundtrip failed: {e}")))?;
+        event_queue.roundtrip(&mut state).map_err(|e| {
+            PlatformError::InitFailed(format!("Wayland configure roundtrip failed: {e}"))
+        })?;
 
         // Drain initial SurfaceReady events so initial targets are exposed via `overlay_targets()`.
         state.events.clear();
@@ -251,7 +254,10 @@ impl KdeWaylandOverlayBackend {
         let kwin_bridge = match KWinBridgeHandle::start(services.runtime().clone(), kwin_tx) {
             Ok(bridge) => Some(bridge),
             Err(err) => {
-                tracing::warn!(?err, "KWinBridge failed to start; window/cursor tracking disabled");
+                tracing::warn!(
+                    ?err,
+                    "KWinBridge failed to start; window/cursor tracking disabled"
+                );
                 None
             }
         };
@@ -293,6 +299,9 @@ impl OverlayBackend for KdeWaylandOverlayBackend {
                 KWinBridgeUpdate::PickupSnowball => {
                     events.push(OverlayEvent::PickupSnowball);
                 }
+                KWinBridgeUpdate::ClickEffect { x, y } => {
+                    events.push(OverlayEvent::LeftClick { x, y });
+                }
             }
         }
         self.services.drain_events(&mut events);
@@ -305,6 +314,10 @@ impl OverlayBackend for KdeWaylandOverlayBackend {
 
     fn sync_tray_scene(&self, scene: &SceneConfig) {
         self.services.sync_tray_scene(scene);
+    }
+
+    fn sync_tray_effects(&self, garland: bool, sound: bool) {
+        self.services.sync_tray_effects(garland, sound);
     }
 
     fn sync_tray_language(&mut self, language: Language) {
@@ -443,7 +456,8 @@ impl OutputHandler for KdeWaylandState {
             && let Some(removed) = self.surfaces.remove(&id)
         {
             self.pending_destroy.insert(id, removed);
-            self.events.push(OverlayEvent::SurfaceRemoved { monitor_id: id });
+            self.events
+                .push(OverlayEvent::SurfaceRemoved { monitor_id: id });
         }
     }
 }
@@ -459,7 +473,8 @@ impl LayerShellHandler for KdeWaylandState {
             && let Some(removed) = self.surfaces.remove(&id)
         {
             self.pending_destroy.insert(id, removed);
-            self.events.push(OverlayEvent::SurfaceRemoved { monitor_id: id });
+            self.events
+                .push(OverlayEvent::SurfaceRemoved { monitor_id: id });
         }
     }
 

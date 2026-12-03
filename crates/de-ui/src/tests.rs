@@ -4,11 +4,13 @@ use std::sync::{Arc, Mutex, mpsc};
 use de_core::config::Config;
 use de_core::ipc::IpcResponse;
 use de_core::presets::PresetKind;
-use de_core::types::{Language, RuntimeStatus, SceneMode};
+use de_core::types::{ClickEffectStyle, Language, RuntimeStatus, SceneMode};
 use iced::time::Instant;
 use iced::{Animation, window};
 
-use crate::state::{Derived, IpcOp, Message, SettingsApp, SwitchId, Tab, sanitize, wind_slider_pos};
+use crate::state::{
+    Derived, IpcOp, Message, SettingsApp, SwitchId, Tab, sanitize, wind_slider_pos,
+};
 
 #[test]
 fn settings_app_updates_sliders_and_blacklist_cleanly() {
@@ -24,6 +26,8 @@ fn settings_app_updates_sliders_and_blacklist_cleanly() {
         blacklist_input: "  mpv  ".to_string(),
         whitelist_input: "  steam_app_1  ".to_string(),
         open_window_classes: vec![],
+        audio_devices: vec![],
+        audio_devices_loaded: true,
         dirty_unsaved: false,
         saved: Config::default(),
         disk_mtime: None,
@@ -57,7 +61,10 @@ fn settings_app_updates_sliders_and_blacklist_cleanly() {
     assert!(app.config.scene.has_rain());
 
     let _ = app.update(Message::AddWhitelistEntry);
-    assert_eq!(app.config.performance.fullscreen_whitelist, vec!["steam_app_1"]);
+    assert_eq!(
+        app.config.performance.fullscreen_whitelist,
+        vec!["steam_app_1"]
+    );
 
     let _ = app.update(Message::OpacityChanged(0.55));
     assert!((app.config.snow.opacity - 0.55).abs() < 1e-4);
@@ -92,6 +99,8 @@ fn offline_app() -> SettingsApp {
         blacklist_input: String::new(),
         whitelist_input: String::new(),
         open_window_classes: vec![],
+        audio_devices: vec![],
+        audio_devices_loaded: true,
         dirty_unsaved: false,
         saved: Config::default(),
         disk_mtime: None,
@@ -182,6 +191,25 @@ fn modified_badge_clears_on_clean_preset() {
 }
 
 #[test]
+fn effects_keep_custom_settings_across_presets_and_reset_with_section() {
+    let mut app = offline_app();
+    let _ = app.update(Message::GarlandToggled(false));
+    let _ = app.update(Message::ClickStyleChanged(ClickEffectStyle::Snowflakes));
+    let _ = app.update(Message::AudioVolumeChanged(0.5));
+    let _ = app.update(Message::ApplyPreset(PresetKind::High));
+    assert!(!app.config.garland.enabled);
+    assert_eq!(app.config.click_effects.style, ClickEffectStyle::Snowflakes);
+    assert!((app.config.audio.volume - 0.5).abs() < 1e-6);
+
+    app.tab = Tab::Effects;
+    let _ = app.update(Message::ResetSection);
+    assert!(app.config.garland.enabled);
+    assert_eq!(app.config.click_effects.style, ClickEffectStyle::Fireworks);
+    assert!((app.config.audio.volume - 0.85).abs() < 1e-6);
+    assert!(!app.section_differs(Tab::Effects));
+}
+
+#[test]
 fn switch_click_applies_value_and_starts_animation() {
     let mut app = offline_app();
     let _ = app.update(Message::Switch {
@@ -257,10 +285,41 @@ fn reset_atmosphere_keeps_particle_budget() {
     app.tab = Tab::Atmosphere;
     app.config.quality.max_particles_per_monitor = 12_345;
     let _ = app.update(Message::IciclesToggled(false));
-    assert!(!app.config.quality.icicles_enabled);
+    assert!(!app.config.atmosphere.icicles_enabled);
     let _ = app.update(Message::ResetSection);
-    assert!(app.config.quality.icicles_enabled);
+    assert!(app.config.atmosphere.icicles_enabled);
     assert_eq!(app.config.quality.max_particles_per_monitor, 12_345);
+}
+
+#[test]
+fn window_icicles_enable_quality_without_screen_icicles() {
+    let mut app = offline_app();
+    app.config.atmosphere.icicles_enabled = false;
+    app.config.quality.icicles_enabled = false;
+    app.config.quality.icicles_detail_level = 0;
+    let _ = app.update(Message::WindowIciclesToggled(true));
+    assert!(app.config.atmosphere.window_icicles_enabled);
+    assert!(app.config.quality.icicles_enabled);
+    assert!(app.config.quality.icicles_detail_level > 0);
+}
+
+#[test]
+fn audio_device_selection_updates_config() {
+    let mut app = offline_app();
+    let _ = app.update(Message::AudioDeviceSelected(Some("pulse".into())));
+    assert_eq!(app.config.audio.device.as_deref(), Some("pulse"));
+    let _ = app.update(Message::AudioDeviceSelected(None));
+    assert_eq!(app.config.audio.device, None);
+}
+
+#[test]
+fn effects_tab_renders_audio_device_list() {
+    let mut app = offline_app();
+    app.config.audio.enabled = true;
+    app.config.audio.device = Some("hw:CARD=PCH,DEV=0".into());
+    app.audio_devices = vec!["hw:CARD=PCH,DEV=0".into(), "hdmi:CARD=HDMI,DEV=0".into()];
+    app.tab = Tab::Effects;
+    let _ = app.view();
 }
 
 #[test]
@@ -315,6 +374,7 @@ fn every_tab_renders_in_both_languages() {
             Tab::DriftsAndInput,
             Tab::Rain,
             Tab::Atmosphere,
+            Tab::Effects,
             Tab::Performance,
         ] {
             app.tab = tab;

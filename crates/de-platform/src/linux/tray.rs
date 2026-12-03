@@ -18,6 +18,8 @@ struct DesktopEffectsTray {
     paused: bool,
     preset: PresetKind,
     scene: SceneConfig,
+    garland: bool,
+    sound: bool,
     language: Language,
     tx: mpsc::Sender<TrayCommand>,
 }
@@ -65,10 +67,7 @@ impl ksni::Tray for DesktopEffectsTray {
             self.scene_label(self.scene.primary)
         };
         if self.paused {
-            format!(
-                "DesktopEffects — {mode} ({})",
-                self.tr("Paused", "Пауза")
-            )
+            format!("DesktopEffects — {mode} ({})", self.tr("Paused", "Пауза"))
         } else {
             format!("DesktopEffects — {mode} ({})", self.preset.label())
         }
@@ -115,6 +114,25 @@ impl ksni::Tray for DesktopEffectsTray {
             },
         ];
 
+        let icicle_actions = [
+            (
+                self.tr("Drop all icicles", "Сбросить все сосульки"),
+                TrayCommand::DropAllIcicles,
+            ),
+            (
+                self.tr("Regrow icicles", "Отрастить сосульки"),
+                TrayCommand::RegrowAllIcicles,
+            ),
+        ]
+        .map(|(label, command)| StandardItem {
+            label: label.into(),
+            activate: Box::new(move |this: &mut Self| {
+                let _ = this.tx.send(command);
+            }),
+            ..Default::default()
+        });
+        let [drop_icicles, regrow_icicles] = icicle_actions;
+
         vec![
             CheckmarkItem {
                 label: self.tr("Pause", "Пауза").to_string(),
@@ -160,6 +178,26 @@ impl ksni::Tray for DesktopEffectsTray {
                 icon_name: "weather-windy".to_string(),
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.tx.send(TrayCommand::BlowAway);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            drop_icicles.into(),
+            regrow_icicles.into(),
+            CheckmarkItem {
+                label: self.tr("Garland", "Гирлянда").into(),
+                checked: self.garland,
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.tx.send(TrayCommand::ToggleGarland);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            CheckmarkItem {
+                label: self.tr("Sound effects", "Звуки").into(),
+                checked: self.sound,
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.tx.send(TrayCommand::ToggleSound);
                 }),
                 ..Default::default()
             }
@@ -220,6 +258,8 @@ struct TraySnapshot {
     paused: bool,
     preset: PresetKind,
     scene: SceneConfig,
+    garland: bool,
+    sound: bool,
     language: Language,
 }
 
@@ -280,6 +320,27 @@ impl TrayHandle {
                 .await;
         });
     }
+
+    pub fn update_effects(&self, runtime: &Runtime, garland: bool, sound: bool) {
+        if let Ok(mut snapshot) = self.snapshot.lock() {
+            snapshot.garland = garland;
+            snapshot.sound = sound;
+        }
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let snapshot = Arc::clone(&self.snapshot);
+        runtime.spawn(async move {
+            handle
+                .update(move |tray: &mut DesktopEffectsTray| {
+                    if let Ok(latest) = snapshot.lock() {
+                        tray.garland = latest.garland;
+                        tray.sound = latest.sound;
+                    }
+                })
+                .await;
+        });
+    }
 }
 
 /// Spawns `ksni` tray icon with exponential backoff if `StatusNotifierWatcher` is not yet ready.
@@ -295,6 +356,8 @@ pub fn spawn_tray_with_backoff(
         paused: initial_paused,
         preset: initial_preset,
         scene: SceneConfig::default(),
+        garland: true,
+        sound: false,
         language: initial_language,
     }));
     let slot = Arc::new(Mutex::new(TrayHandle {
@@ -313,6 +376,8 @@ pub fn spawn_tray_with_backoff(
                     paused: state.paused,
                     preset: state.preset,
                     scene: state.scene.clone(),
+                    garland: state.garland,
+                    sound: state.sound,
                     language: state.language,
                     tx: cmd_tx.clone(),
                 };
@@ -323,13 +388,16 @@ pub fn spawn_tray_with_backoff(
                             guard.handle = Some(handle.clone());
                         }
                         // Apply anything that changed between the snapshot and registration.
-                        let state = snapshot.lock().map(|s| s.clone()).unwrap_or_default();
                         handle
                             .update(move |tray: &mut DesktopEffectsTray| {
-                                tray.paused = state.paused;
-                                tray.preset = state.preset;
-                                tray.scene = state.scene;
-                                tray.language = state.language;
+                                if let Ok(state) = snapshot.lock() {
+                                    tray.paused = state.paused;
+                                    tray.preset = state.preset;
+                                    tray.scene = state.scene.clone();
+                                    tray.language = state.language;
+                                    tray.garland = state.garland;
+                                    tray.sound = state.sound;
+                                }
                             })
                             .await;
                         return;
@@ -379,6 +447,8 @@ mod tests {
             paused: false,
             preset: PresetKind::Mid,
             scene: SceneConfig::default(),
+            garland: true,
+            sound: false,
             language,
             tx,
         }
@@ -402,6 +472,7 @@ mod tests {
             .build()
             .expect("test runtime");
         let handle = TrayHandle::default();
+        handle.update_effects(&runtime, false, true);
         handle.update_language(&runtime, Language::Rus);
         handle.update_scene(
             &runtime,
@@ -415,6 +486,7 @@ mod tests {
         assert_eq!(snapshot.language, Language::Rus);
         assert!(snapshot.scene.mix_enabled);
         assert_eq!(snapshot.scene.primary, SceneMode::Rain);
+        assert!(!snapshot.garland && snapshot.sound);
     }
 
     #[test]
@@ -423,14 +495,21 @@ mod tests {
         assert!(english.title().contains("Snow"));
         let english_labels = labels(&english.menu());
         assert!(english_labels.iter().any(|l| l == "Effect mode"));
-        assert!(!english_labels.iter().any(|l| {
-            l.chars()
-                .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
-        }));
+        assert!(english_labels.iter().any(|l| l == "Drop all icicles"));
+        assert!(english_labels.iter().any(|l| l == "Garland"));
+        assert!(english_labels.iter().any(|l| l == "Sound effects"));
+        assert!(
+            !english_labels
+                .iter()
+                .any(|l| { l.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)) })
+        );
 
         let russian = tray(Language::Rus);
         assert!(russian.title().contains("Снег"));
         let russian_labels = labels(&russian.menu());
         assert!(russian_labels.iter().any(|l| l == "Режим эффекта"));
+        assert!(russian_labels.iter().any(|l| l == "Сбросить все сосульки"));
+        assert!(russian_labels.iter().any(|l| l == "Гирлянда"));
+        assert!(russian_labels.iter().any(|l| l == "Звуки"));
     }
 }

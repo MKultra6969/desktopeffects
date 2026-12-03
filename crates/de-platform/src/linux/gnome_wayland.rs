@@ -169,7 +169,10 @@ impl GnomeWaylandState {
         }
     }
 
-    fn target_for(conn: &Connection, entry: &GnomeMonitorWindow) -> Result<OverlayTarget, PlatformError> {
+    fn target_for(
+        conn: &Connection,
+        entry: &GnomeMonitorWindow,
+    ) -> Result<OverlayTarget, PlatformError> {
         let (display_handle, window_handle) =
             wayland_surface_handles(conn, entry.window.wl_surface())?;
         Ok(OverlayTarget {
@@ -207,9 +210,8 @@ impl GnomeWaylandOverlayBackend {
 
         let registry_state = RegistryState::new(&globals);
         let output_state = OutputState::new(&globals, &qh);
-        let compositor_state = CompositorState::bind(&globals, &qh).map_err(|e| {
-            PlatformError::InitFailed(format!("wl_compositor bind failed: {e}"))
-        })?;
+        let compositor_state = CompositorState::bind(&globals, &qh)
+            .map_err(|e| PlatformError::InitFailed(format!("wl_compositor bind failed: {e}")))?;
         let xdg_shell = XdgShell::bind(&globals, &qh)
             .map_err(|e| PlatformError::InitFailed(format!("xdg_wm_base bind failed: {e}")))?;
         let fractional_scale_manager = globals.bind(&qh, 1..=1, FractionalManagerData).ok();
@@ -229,18 +231,18 @@ impl GnomeWaylandOverlayBackend {
             events: Vec::new(),
         };
 
-        event_queue
-            .roundtrip(&mut state)
-            .map_err(|e| PlatformError::InitFailed(format!("Wayland output roundtrip failed: {e}")))?;
+        event_queue.roundtrip(&mut state).map_err(|e| {
+            PlatformError::InitFailed(format!("Wayland output roundtrip failed: {e}"))
+        })?;
 
         let outputs: Vec<_> = state.output_state.outputs().collect();
         for output in &outputs {
             state.create_window_for_output(output);
         }
 
-        event_queue
-            .roundtrip(&mut state)
-            .map_err(|e| PlatformError::InitFailed(format!("Wayland configure roundtrip failed: {e}")))?;
+        event_queue.roundtrip(&mut state).map_err(|e| {
+            PlatformError::InitFailed(format!("Wayland configure roundtrip failed: {e}"))
+        })?;
 
         state.events.clear();
 
@@ -254,7 +256,10 @@ impl GnomeWaylandOverlayBackend {
         let gnome_bridge = match GnomeBridgeHandle::start(services.runtime(), gnome_tx, language) {
             Ok(bridge) => Some(bridge),
             Err(err) => {
-                tracing::warn!(?err, "GnomeBridge failed to start; window/cursor tracking disabled");
+                tracing::warn!(
+                    ?err,
+                    "GnomeBridge failed to start; window/cursor tracking disabled"
+                );
                 None
             }
         };
@@ -301,6 +306,12 @@ impl OverlayBackend for GnomeWaylandOverlayBackend {
                 GnomeBridgeUpdate::PickupSnowball => {
                     events.push(OverlayEvent::PickupSnowball);
                 }
+                GnomeBridgeUpdate::ReleaseSnowball => {
+                    events.push(OverlayEvent::ReleaseSnowball);
+                }
+                GnomeBridgeUpdate::ClickEffect { x, y } => {
+                    events.push(OverlayEvent::LeftClick { x, y });
+                }
                 GnomeBridgeUpdate::Command(cmd) => {
                     events.push(OverlayEvent::TrayCommand(cmd));
                 }
@@ -316,6 +327,10 @@ impl OverlayBackend for GnomeWaylandOverlayBackend {
 
     fn sync_tray_scene(&self, scene: &SceneConfig) {
         self.services.sync_tray_scene(scene);
+    }
+
+    fn sync_tray_effects(&self, garland: bool, sound: bool) {
+        self.services.sync_tray_effects(garland, sound);
     }
 
     fn sync_tray_language(&mut self, language: Language) {
@@ -382,11 +397,11 @@ pub fn ensure_gnome_extension_installed(language: Language) -> GnomeExtensionSta
             Ok(changed) => changed,
             Err(err) => return GnomeExtensionStatus::Error(format!("write metadata.json: {err}")),
         };
-    let extension_js_changed = match sync_file_if_changed(&user_dir.join("extension.js"), EXTENSION_JS)
-    {
-        Ok(changed) => changed,
-        Err(err) => return GnomeExtensionStatus::Error(format!("write extension.js: {err}")),
-    };
+    let extension_js_changed =
+        match sync_file_if_changed(&user_dir.join("extension.js"), EXTENSION_JS) {
+            Ok(changed) => changed,
+            Err(err) => return GnomeExtensionStatus::Error(format!("write extension.js: {err}")),
+        };
 
     enable_and_check_gnome_extension(
         first_install || metadata_changed || extension_js_changed,
@@ -405,7 +420,10 @@ fn sync_file_if_changed(path: &PathBuf, expected: &str) -> std::io::Result<bool>
     Ok(true)
 }
 
-fn enable_and_check_gnome_extension(needs_reload: bool, language: Language) -> GnomeExtensionStatus {
+fn enable_and_check_gnome_extension(
+    needs_reload: bool,
+    language: Language,
+) -> GnomeExtensionStatus {
     let _ = Command::new("gnome-extensions")
         .args(["enable", EXTENSION_UUID])
         .output();
@@ -577,7 +595,8 @@ impl OutputHandler for GnomeWaylandState {
             && let Some(removed) = self.windows.remove(&id)
         {
             self.pending_destroy.insert(id, removed);
-            self.events.push(OverlayEvent::SurfaceRemoved { monitor_id: id });
+            self.events
+                .push(OverlayEvent::SurfaceRemoved { monitor_id: id });
         }
     }
 }
@@ -593,7 +612,8 @@ impl WindowHandler for GnomeWaylandState {
             && let Some(removed) = self.windows.remove(&id)
         {
             self.pending_destroy.insert(id, removed);
-            self.events.push(OverlayEvent::SurfaceRemoved { monitor_id: id });
+            self.events
+                .push(OverlayEvent::SurfaceRemoved { monitor_id: id });
         }
     }
 

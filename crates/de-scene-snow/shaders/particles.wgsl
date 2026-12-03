@@ -51,6 +51,19 @@ struct SimUniforms {
     blow_gust_dir: f32,
     snow_enabled: u32,
     rain_mist_intensity: f32,
+    snow_style: u32,
+    snow_shape: u32,
+    garland_enabled: u32,
+    bulb_count: u32,
+    click_puff_pos: vec2<f32>,
+    click_puff_strength: f32,
+    weather_gust: f32,
+    corner_frost_growth: f32,
+    corner_frost_wide: u32,
+    has_melt_map: u32,
+    monitor_seed: f32,
+    frost_height_px: f32,
+    left_down: u32,
 };
 
 struct Particle {
@@ -118,8 +131,11 @@ const PARTICLE_ACTIVE: u32 = 1u;
 const PARTICLE_IS_SHARD: u32 = 2u;
 const PARTICLE_IS_CLUMP: u32 = 4u;
 const PARTICLE_IS_DUST: u32 = 8u;
+/// Set after a large flake ricochets once off a drift; cleared on respawn.
+const PARTICLE_BOUNCED: u32 = 0x00000100u;
 // Upper 8 bits carry the source ledge slot; its current Z rank is read at draw time.
 const PARTICLE_SLOT_MASK: u32 = 0x00FF0000u;
+const TAU: f32 = 6.2831853;
 
 @group(0) @binding(0) var<uniform> u: SimUniforms;
 @group(0) @binding(1) var<storage, read_write> particles: array<Particle>;
@@ -177,6 +193,145 @@ fn curl_turbulence(logical_pos: vec2<f32>, octaves: u32, t: f32) -> vec2<f32> {
         amp = amp * 0.52;
     }
     return accum;
+}
+
+fn hash12(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453123);
+}
+
+/// Three slow wandering eddies anchored in monitor-local logical space.
+fn ambient_eddy_flow(logical_pos: vec2<f32>, t: f32, seed: f32) -> vec2<f32> {
+    let lw = u.screen_size.x / max(u.scale_factor, 0.25);
+    let lh = u.screen_size.y / max(u.scale_factor, 0.25);
+    var acc = vec2<f32>(0.0, 0.0);
+    for (var i: u32 = 0u; i < 3u; i = i + 1u) {
+        let fi = f32(i);
+        let phase = seed * 1.7 + fi * 2.39;
+        let bx = hash12(vec2<f32>(seed + fi * 3.1, 1.7));
+        let by = hash12(vec2<f32>(seed * 2.3 + fi * 5.7, 8.4));
+        let center = vec2<f32>(bx * lw, by * lh)
+            + vec2<f32>(sin(t * 0.11 + phase) * 85.0, cos(t * 0.09 + phase * 1.3) * 65.0);
+        let radius = 170.0 + 95.0 * sin(t * 0.045 + phase);
+        let diff = logical_pos - center;
+        let r_sq = dot(diff, diff);
+        if (r_sq >= radius * radius || r_sq < 4.0) {
+            continue;
+        }
+        let dist = sqrt(r_sq);
+        let core = radius * 0.36;
+        let prof = (dist / (r_sq + core * core)) * core * 1.65 * (1.0 - dist / radius);
+        let pulse = 0.65 + 0.35 * sin(t * 0.65 + phase);
+        let swirl = select(-1.0, 1.0, (i & 1u) == 0u) * (78.0 + 42.0 * fi);
+        acc += vec2<f32>(-diff.y, diff.x) / max(dist, 0.001) * swirl * prof * pulse;
+    }
+    return acc;
+}
+
+/// Two trailing vortices derived analytically from the cursor segment. Replaces
+/// the reference's short `WakeVortex` list without adding a storage buffer.
+fn cursor_wake_flow(logical_pos: vec2<f32>) -> vec2<f32> {
+    let scale = max(u.scale_factor, 0.25);
+    let cur = u.cursor_pos / scale;
+    let prev = u.prev_cursor_pos / scale;
+    let vel = u.cursor_vel / scale;
+    let speed = length(vel);
+    if (speed < 150.0) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let dir = vel / speed;
+    let strength = clamp((speed - 150.0) / (speed + 360.0), 0.0, 1.0);
+    var acc = vec2<f32>(0.0, 0.0);
+    for (var i: u32 = 0u; i < 2u; i = i + 1u) {
+        // All values are logical pixels; `cur`/`prev` were divided by scale.
+        let back = select(6.0, 20.0, i == 0u);
+        let side = select(-12.0, 12.0, i == 0u);
+        let perp = vec2<f32>(-dir.y, dir.x);
+        let center = cur - dir * back + perp * side;
+        let radius = 52.0 + 26.0 * strength;
+        let diff = logical_pos - center;
+        let r_sq = dot(diff, diff);
+        if (r_sq >= radius * radius || r_sq < 4.0) {
+            continue;
+        }
+        let dist = sqrt(r_sq);
+        let core = radius * 0.30;
+        let prof = (dist / (r_sq + core * core)) * core * 1.85 * (1.0 - dist / radius);
+        let sign = select(-1.0, 1.0, i == 0u);
+        let swirl = sign * (140.0 + 90.0 * strength);
+        acc += vec2<f32>(-diff.y, diff.x) / max(dist, 0.001) * swirl * prof;
+    }
+    return acc;
+}
+
+/// Airflow deflection around a window's left/right top corner, plus a wake
+/// push when the window itself moves fast. Uses only mask + ledge meta data.
+fn window_edge_flow(px: vec2<f32>) -> vec2<f32> {
+    if (u.grid_size.x == 0u || u.grid_size.y == 0u) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let scale = max(u.scale_factor, 0.25);
+    let gx = i32(clamp(px.x / u.cell_px, 0.0, f32(u.grid_size.x - 1u)));
+    let gy = i32(clamp(px.y / u.cell_px, 0.0, f32(u.grid_size.y - 1u)));
+    var acc = vec2<f32>(0.0, 0.0);
+    var found = false;
+    for (var dy: i32 = 0; dy <= 1; dy = dy + 1) {
+        if (found) { break; }
+        let sy = gy + dy;
+        if (sy < 0 || sy >= i32(u.grid_size.y)) { continue; }
+        for (var k: i32 = -4; k <= 4; k = k + 1) {
+            let sx = gx + k;
+            if (sx < 0 || sx >= i32(u.grid_size.x)) { continue; }
+            let cell = mask_grid[u32(sy) * u.grid_size.x + u32(sx)];
+            if ((cell.flags & MASK_IS_SURFACE) == 0u) { continue; }
+            let slot = min(cell.slot_idx, 254u);
+            let lm = ledge_metas[slot];
+            let origin_x = lm.origin_x + lm.offset_x;
+            let top_y = lm.origin_y - lm.offset_y;
+            if (px.y < top_y - 40.0 * scale || px.y > top_y + 14.0 * scale) { continue; }
+            let d_left = px.x - origin_x;
+            let d_right = px.x - (origin_x + lm.width_px);
+            let band = 30.0 * scale;
+            if (abs(d_left) < band) {
+                let u01 = 1.0 - abs(d_left) / band;
+                let inward = select(-1.0, 1.0, d_left < 0.0);
+                acc += vec2<f32>(inward * 34.0, -22.0) * u01 * u01;
+            } else if (abs(d_right) < band) {
+                let u01 = 1.0 - abs(d_right) / band;
+                let inward = select(-1.0, 1.0, d_right > 0.0);
+                acc += vec2<f32>(inward * 34.0, -22.0) * u01 * u01;
+            }
+            let win_vel = vec2<f32>(lm.vel_x, lm.vel_y) / scale;
+            let win_speed = length(win_vel);
+            if (win_speed > 150.0 && px.x >= origin_x - 32.0 * scale && px.x <= origin_x + lm.width_px + 32.0 * scale) {
+                let vert = 1.0 - clamp(abs(px.y - (top_y + 18.0 * scale)) / (40.0 * scale), 0.0, 1.0);
+                let edge_norm = clamp((px.x - (origin_x + lm.width_px * 0.5)) / max(lm.width_px * 0.5, 40.0 * scale), -1.0, 1.0);
+                acc += vec2<f32>(
+                    clamp(win_vel.x * 0.24 + edge_norm * (-win_vel.y) * 0.16, -220.0, 220.0),
+                    clamp(win_vel.y * 0.17, -180.0, 140.0)
+                ) * vert * vert;
+            }
+            found = true;
+            break;
+        }
+    }
+    return acc;
+}
+
+/// Radial impulse after a click/firework (`click_puff_pos` is physical px).
+fn click_puff_flow(px: vec2<f32>) -> vec2<f32> {
+    let strength = clamp(u.click_puff_strength, 0.0, 1.0);
+    if (strength <= 0.002) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let radius = 115.0 * max(u.scale_factor, 0.25);
+    let diff = px - u.click_puff_pos;
+    let r_sq = dot(diff, diff);
+    if (r_sq >= radius * radius || r_sq < 1.0) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let dist = sqrt(r_sq);
+    let falloff = 1.0 - dist / radius;
+    return diff / max(dist, 0.001) * (620.0 * strength * falloff * falloff);
 }
 
 fn try_claim_spawn(ticket_out: ptr<function, u32>) -> bool {
@@ -253,7 +408,8 @@ fn respawn_particle(p: ptr<function, Particle>, rng: ptr<function, u32>, allow_b
     (*p).rotation = rr * 6.2831853;
     (*p).spin = (rand01(rng) - 0.5) * 2.4;
     (*p).style_id = rand01(rng);
-    (*p).life = 0.0;
+    // Plain flakes reuse `life` as the 3D tilt angle (see main()); debris uses age.
+    (*p).life = rand01(rng) * TAU;
     (*p).flags = PARTICLE_ACTIVE;
     (*p).vel = vec2<f32>(0.0, mix(42.0, 128.0, rz));
 }
@@ -350,7 +506,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let is_shard = (p.flags & PARTICLE_IS_SHARD) != 0u;
     let is_clump = (p.flags & PARTICLE_IS_CLUMP) != 0u;
     let is_dust = (p.flags & PARTICLE_IS_DUST) != 0u;
+    let is_plain = !is_shard && !is_clump && !is_dust;
     let logical_pos = p.pos / max(u.scale_factor, 0.25);
+    var tilt_boost: f32 = 0.0;
 
     if (is_shard) {
         p.vel.y = min(p.vel.y + 420.0 * dt, 520.0);
@@ -362,14 +520,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         p.vel.y = mix(p.vel.y, 75.0 + u.wind_vec.y * 0.2, clamp(dt * 3.0, 0.0, 1.0));
         p.vel.x = mix(p.vel.x, u.wind_vec.x * 0.9, clamp(dt * 2.5, 0.0, 1.0));
     } else {
+        // Live weather: one gust scalar drives wind, fall speed and turbulence.
+        let wg = clamp(u.weather_gust, 0.0, 1.0);
+        let gust_scale = 1.0 + 0.68 * wg;
+        let fall_scale = 1.0 + 0.20 * wg;
+        let turb_scale = 1.0 + 0.55 * wg;
         let depth_speed = mix(0.48, 1.25, p.z_depth);
         let base_fall = mix(46.0, 132.0, p.z_depth);
         let gust = select(1.0, 1.0 + u.gustiness * 0.45 * sin(u.time * 0.85 + logical_pos.y * 0.004), u.wind_gust_enabled != 0u);
         let turb = curl_turbulence(logical_pos, u.turbulence_octaves, u.time);
 
+        let eddy = ambient_eddy_flow(logical_pos, u.time, u.monitor_seed);
+        let wake = cursor_wake_flow(logical_pos);
+        let edge = window_edge_flow(p.pos);
+        let puff = click_puff_flow(p.pos);
+        let flow = eddy + wake + edge + puff;
+        tilt_boost = clamp(length(wake) * 0.010 + length(eddy) * 0.006 + wg * 0.4, 0.0, 1.5);
+
         let target_vel = vec2<f32>(
-            u.wind_vec.x * gust * depth_speed + turb.x,
-            base_fall + u.wind_vec.y * 0.25 + turb.y
+            u.wind_vec.x * gust * gust_scale * depth_speed + turb.x * turb_scale + flow.x,
+            base_fall * fall_scale + u.wind_vec.y * 0.25 + turb.y * turb_scale + flow.y
         );
         p.vel = mix(p.vel, target_vel, clamp(dt * 4.5, 0.0, 1.0));
     }
@@ -405,7 +575,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let prev_y = p.pos.y;
     p.pos = p.pos + p.vel * u.scale_factor * dt;
     p.rotation = p.rotation + p.spin * dt;
-    p.life = p.life + dt;
+    if (is_plain) {
+        let tilt_dir = select(-1.0, 1.0, (p.seed & 0x100u) != 0u);
+        let seed01 = f32(p.seed & 0xFFu) / 255.0;
+        let tilt_rate = tilt_dir * mix(0.55, 2.10, seed01) * (1.0 + 0.85 * tilt_boost);
+        p.life = fract(p.life / TAU + tilt_rate * dt / TAU) * TAU;
+    } else {
+        p.life = p.life + dt;
+    }
 
     // Dust fades out smoothly after burst
     if (is_dust && p.life > 0.85) {
@@ -455,6 +632,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let cur_mass = ledge_grid[slot * MAX_LEDGE_COLS + u32(col)].mass;
                     let max_phys_drift = u.max_drift_px * u.scale_factor;
                     let stick_prob = clamp(0.68 * u.accumulation_rate, 0.08, 0.96);
+
+                    // Large flakes ricochet once off a windy drift instead of
+                    // sticking, shedding a single dust puff back into the ring.
+                    let windy = u.weather_gust > 0.12 || abs(u.wind_vec.x) > 30.0;
+                    let bounce_speed = length(p.vel) > 110.0 * u.scale_factor;
+                    if (p.size > 1.02 && windy && bounce_speed
+                        && (p.flags & PARTICLE_BOUNCED) == 0u
+                        && rand01(&rng) < 0.34) {
+                        deposit_to_ledge(slot, p.pos.x, p.size * 0.35, u.accumulation_rate * 0.35, u.scale_factor);
+                        p.pos.y = f32(gy) * u.cell_px - 2.0 * u.scale_factor;
+                        p.vel.y = -max(38.0, abs(p.vel.y) * 0.34);
+                        p.vel.x = p.vel.x * 0.82 + u.wind_vec.x * 0.18;
+                        p.flags = p.flags | PARTICLE_BOUNCED;
+                        push_burst_particle(
+                            vec2<f32>(p.pos.x, p.pos.y - u.scale_factor),
+                            vec2<f32>(-p.vel.x * 0.10, -22.0),
+                            0.55,
+                            (p.flags & PARTICLE_SLOT_MASK) | 4u
+                        );
+                        p.seed = rng;
+                        particles[idx] = p;
+                        return;
+                    }
+
                     if (cur_mass < max_phys_drift && rand01(&rng) < stick_prob) {
                         deposit_to_ledge(slot, p.pos.x, p.size, u.accumulation_rate, u.scale_factor);
                         respawn_particle(&p, &rng, true);

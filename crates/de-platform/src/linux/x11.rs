@@ -7,12 +7,10 @@ use std::ptr::NonNull;
 use std::time::Instant;
 
 use de_core::config::SceneConfig;
-use de_core::policy::update_cursor_velocity;
+use de_core::policy::{is_own_overlay_class, update_cursor_velocity};
 use de_core::presets::PresetKind;
 use de_core::types::{CursorState, Language, MonitorInfo, SessionBackend, WindowRect};
-use raw_window_handle::{
-    RawDisplayHandle, RawWindowHandle, XcbDisplayHandle, XcbWindowHandle,
-};
+use raw_window_handle::{RawDisplayHandle, RawWindowHandle, XcbDisplayHandle, XcbWindowHandle};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::randr;
@@ -20,8 +18,8 @@ use x11rb::protocol::shape;
 use x11rb::protocol::xfixes;
 use x11rb::protocol::xinput;
 use x11rb::protocol::xproto::{
-    self, AtomEnum, ChangeWindowAttributesAux, ColormapAlloc, ConnectionExt as _,
-    CreateWindowAux, EventMask, MapState, PropMode, VisualClass, WindowClass,
+    self, AtomEnum, ChangeWindowAttributesAux, ColormapAlloc, ConnectionExt as _, CreateWindowAux,
+    EventMask, KeyButMask, MapState, PropMode, VisualClass, WindowClass,
 };
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::xcb_ffi::XCBConnection;
@@ -78,7 +76,7 @@ pub struct X11OverlayBackend {
     last_cursor_time: Instant,
     xinput2_enabled: bool,
     prev_secondary: bool,
-    prev_shift: bool,
+    shift_keys: u8,
     services: LinuxServices,
 }
 
@@ -118,7 +116,7 @@ impl X11OverlayBackend {
         );
 
         // Enable XInput2 XI_RawMotion on root window for zero-focus cursor tracking.
-        let xinput2_enabled = match xinput::xi_query_version(&conn, 2, 0)
+        let xinput2_enabled = match xinput::xi_query_version(&conn, 2, 1)
             .ok()
             .and_then(|c| c.reply().ok())
         {
@@ -128,10 +126,14 @@ impl X11OverlayBackend {
                     mask: vec![
                         xinput::XIEventMask::RAW_MOTION
                             | xinput::XIEventMask::RAW_BUTTON_PRESS
-                            | xinput::XIEventMask::RAW_KEY_PRESS,
+                            | xinput::XIEventMask::RAW_BUTTON_RELEASE
+                            | xinput::XIEventMask::RAW_KEY_PRESS
+                            | xinput::XIEventMask::RAW_KEY_RELEASE,
                     ],
                 }];
-                xinput::xi_select_events(&conn, root, &masks).is_ok()
+                xinput::xi_select_events(&conn, root, &masks)
+                    .ok()
+                    .is_some_and(|cookie| cookie.check().is_ok())
             }
             None => false,
         };
@@ -159,7 +161,7 @@ impl X11OverlayBackend {
             last_cursor_time: Instant::now(),
             xinput2_enabled,
             prev_secondary: false,
-            prev_shift: false,
+            shift_keys: 0,
             services,
         };
 
@@ -185,7 +187,12 @@ impl X11OverlayBackend {
             .generate_id()
             .map_err(|e| PlatformError::InitFailed(format!("generate colormap id: {e}")))?;
         self.conn
-            .create_colormap(ColormapAlloc::NONE, colormap_id, self.root, self.argb_visual)
+            .create_colormap(
+                ColormapAlloc::NONE,
+                colormap_id,
+                self.root,
+                self.argb_visual,
+            )
             .map_err(|e| PlatformError::InitFailed(format!("create_colormap: {e}")))?;
 
         let window_id = self
@@ -349,14 +356,7 @@ impl X11OverlayBackend {
 
         let state_atoms: Vec<u32> = self
             .conn
-            .get_property(
-                false,
-                xid,
-                self.atoms.net_wm_state,
-                AtomEnum::ATOM,
-                0,
-                32,
-            )
+            .get_property(false, xid, self.atoms.net_wm_state, AtomEnum::ATOM, 0, 32)
             .ok()
             .and_then(|c| c.reply().ok())
             .and_then(|r| r.value32().map(|it| it.collect()))
@@ -401,20 +401,69 @@ impl X11OverlayBackend {
         })
     }
 
-    fn query_cursor_state(&mut self) -> Option<CursorState> {
+    fn query_cursor_state(&mut self) -> Option<(CursorState, KeyButMask)> {
         let reply = self.conn.query_pointer(self.root).ok()?.reply().ok()?;
         let now = Instant::now();
         let dt = now.duration_since(self.last_cursor_time).as_secs_f32();
         self.last_cursor_time = now;
 
-        let next = update_cursor_velocity(
+        let mut next = update_cursor_velocity(
             self.prev_cursor,
             f32::from(reply.root_x),
             f32::from(reply.root_y),
             dt,
         );
+        if !self.xinput2_enabled {
+            next.left_down = reply.mask.contains(KeyButMask::BUTTON1);
+        }
         self.prev_cursor = next;
-        Some(next)
+        Some((next, reply.mask))
+    }
+
+    fn update_snowball_input(
+        &mut self,
+        secondary: bool,
+        shift_keys: u8,
+        events: &mut Vec<OverlayEvent>,
+    ) {
+        let was_down = self.prev_secondary || self.shift_keys != 0;
+        let down = secondary || shift_keys != 0;
+        self.prev_secondary = secondary;
+        self.shift_keys = shift_keys;
+        if down != was_down {
+            events.push(if down {
+                OverlayEvent::PickupSnowball
+            } else {
+                OverlayEvent::ReleaseSnowball
+            });
+        }
+    }
+
+    /// True when the pointer sits over this daemon's own settings window, where
+    /// overlay clicks (fireworks, icicle snaps) must not fire.
+    fn pointer_over_settings(&mut self, x: f32, y: f32) -> bool {
+        self.query_stacking_windows().iter().any(|w| {
+            !w.is_minimized
+                && is_own_overlay_class(&w.app_class)
+                && x >= w.x as f32
+                && y >= w.y as f32
+                && x < w.x as f32 + w.width as f32
+                && y < w.y as f32 + w.height as f32
+        })
+    }
+
+    fn update_shift_key(&mut self, detail: u32, down: bool, events: &mut Vec<OverlayEvent>) {
+        let bit = match detail {
+            50 => 1,
+            62 => 2,
+            _ => return,
+        };
+        let keys = if down {
+            self.shift_keys | bit
+        } else {
+            self.shift_keys & !bit
+        };
+        self.update_snowball_input(self.prev_secondary, keys, events);
     }
 }
 
@@ -482,11 +531,37 @@ impl OverlayBackend for X11OverlayBackend {
                 Event::XinputRawMotion(_) => {
                     cursor_dirty = true;
                 }
-                Event::XinputRawButtonPress(ev) if ev.detail == 3 => {
-                    events.push(OverlayEvent::PickupSnowball);
+                Event::XinputRawButtonPress(ev) if ev.detail == 1 => {
+                    if !self.prev_cursor.left_down {
+                        self.prev_cursor.left_down = true;
+                        cursor_dirty = true;
+                        if let Some((cursor, _)) = self.query_cursor_state()
+                            && !self.pointer_over_settings(cursor.x, cursor.y)
+                        {
+                            events.push(OverlayEvent::LeftClick {
+                                x: cursor.x,
+                                y: cursor.y,
+                            });
+                        }
+                    }
                 }
-                Event::XinputRawKeyPress(ev) if ev.detail == 50 || ev.detail == 62 => {
-                    events.push(OverlayEvent::PickupSnowball);
+                Event::XinputRawButtonRelease(ev) if ev.detail == 1 => {
+                    self.prev_cursor.left_down = false;
+                    cursor_dirty = true;
+                }
+                Event::XinputRawButtonPress(ev) if ev.detail == 3 => {
+                    cursor_dirty = true;
+                    self.update_snowball_input(true, self.shift_keys, &mut events);
+                }
+                Event::XinputRawButtonRelease(ev) if ev.detail == 3 => {
+                    self.update_snowball_input(false, self.shift_keys, &mut events);
+                }
+                Event::XinputRawKeyPress(ev) => {
+                    cursor_dirty = true;
+                    self.update_shift_key(ev.detail, true, &mut events);
+                }
+                Event::XinputRawKeyRelease(ev) => {
+                    self.update_shift_key(ev.detail, false, &mut events);
                 }
                 _ => {}
             }
@@ -497,33 +572,27 @@ impl OverlayBackend for X11OverlayBackend {
             events.push(OverlayEvent::WindowsUpdated(rects));
         }
 
+        let was_left_down = self.prev_cursor.left_down;
         if (cursor_dirty || !self.xinput2_enabled)
-            && let Some(cursor) = self.query_cursor_state()
+            && let Some((cursor, mask)) = self.query_cursor_state()
         {
             events.push(OverlayEvent::CursorUpdated(cursor));
-        }
-
-        if !self.xinput2_enabled {
-            let secondary = self
-                .conn
-                .query_pointer(self.root)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .is_some_and(|r| u16::from(r.mask) & 0x0400 != 0);
-            let shift = self
-                .conn
-                .query_keymap()
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .is_some_and(|r| {
-                    r.keys[50 / 8] & (1 << (50 % 8)) != 0
-                        || r.keys[62 / 8] & (1 << (62 % 8)) != 0
-                });
-            if (secondary && !self.prev_secondary) || (shift && !self.prev_shift) {
-                events.push(OverlayEvent::PickupSnowball);
+            if !self.xinput2_enabled {
+                if cursor.left_down
+                    && !was_left_down
+                    && !self.pointer_over_settings(cursor.x, cursor.y)
+                {
+                    events.push(OverlayEvent::LeftClick {
+                        x: cursor.x,
+                        y: cursor.y,
+                    });
+                }
+                self.update_snowball_input(
+                    mask.contains(KeyButMask::BUTTON3),
+                    u8::from(mask.contains(KeyButMask::SHIFT)),
+                    &mut events,
+                );
             }
-            self.prev_secondary = secondary;
-            self.prev_shift = shift;
         }
 
         self.services.drain_events(&mut events);
@@ -536,6 +605,10 @@ impl OverlayBackend for X11OverlayBackend {
 
     fn sync_tray_scene(&self, scene: &SceneConfig) {
         self.services.sync_tray_scene(scene);
+    }
+
+    fn sync_tray_effects(&self, garland: bool, sound: bool) {
+        self.services.sync_tray_effects(garland, sound);
     }
 
     fn sync_tray_language(&mut self, language: Language) {
