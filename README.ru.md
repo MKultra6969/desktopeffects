@@ -12,7 +12,7 @@
 [![License: WTFPL](https://img.shields.io/badge/License-WTFPL-brightgreen.svg?style=for-the-badge)](LICENSE)
 
 ![Linux](https://img.shields.io/badge/Linux-X11%20%7C%20KDE%20Wayland%20%7C%20GNOME%20Wayland-FCC624?style=flat-square&logo=linux&logoColor=black)
-![Windows](https://img.shields.io/badge/Windows-Win32%20Overlay-0078D6?style=flat-square&logo=windows&logoColor=white)
+![Windows](https://img.shields.io/badge/Windows-Experimental%20Win32-0078D6?style=flat-square&logo=windows&logoColor=white)
 
 
 <br />
@@ -26,6 +26,10 @@
 <br />
 
 [Возможности](#возможности) • [Поддержка платформ](#поддержка-платформ) • [Пресеты качества](#пресеты-качества) • [Установка](#установка) • [CLI и конфигурация](#cli-и-конфигурация) • [Планы](#планы) • [Лицензия](#лицензия)
+
+<br />
+
+<img src="assets/desktopeffects-preview.webp" alt="Оверлей desktopeffects в KDE Wayland" width="100%" />
 
 </div>
 
@@ -55,7 +59,10 @@
 | **Linux X11** | `x11rb` ARGB32 + XFixes/Shape для кликов насквозь | `_NET_CLIENT_LIST_STACKING`, RandR, `XIQueryPointer` | `StatusNotifierItem` (`ksni`) |
 | **Linux KDE Wayland** | `wlr-layer-shell` | Временный рантайм-скрипт KWin через D-Bus (выгружается при выходе) | `StatusNotifierItem` (`ksni`) |
 | **Linux GNOME Wayland** | `xdg-shell` + расширение GNOME Shell 45–50 | Встроенное D-Bus-расширение `GnomeBridge` (`desktopeffects@desktopeffects.org`) | Кнопка-снежинка в верхней панели (или AppIndicator) |
-| **Windows 10 / 11** | Win32 клики насквозь + Direct3D 12 / DirectComposition | `EnumDisplayMonitors`, `EnumWindows`, `GetCursorPos` | Нативный системный трей + статус питания |
+| **Windows 10 / 11 (экспериментально)** | Win32 клики насквозь + Direct3D 12 / DirectComposition | `EnumDisplayMonitors`, `EnumWindows`, `GetCursorPos` | Нативный системный трей + статус питания |
+
+> [!WARNING]
+> Поддержка Windows экспериментальная. Основная платформа — Linux; готовых `.exe`-релизов пока нет.
 
 ---
 
