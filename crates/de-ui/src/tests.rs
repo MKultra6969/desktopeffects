@@ -323,6 +323,17 @@ fn effects_tab_renders_audio_device_list() {
 }
 
 #[test]
+fn general_renders_available_update() {
+    let mut app = offline_app();
+    app.status.app_version = "0.1.0".into();
+    app.status.latest_version = Some("0.2.0".into());
+    app.status.update_url = Some("https://example.test/release".into());
+    app.status.update_available = true;
+    app.tab = Tab::General;
+    let _ = app.view();
+}
+
+#[test]
 fn close_request_without_changes_does_not_arm() {
     let mut app = offline_app();
     let _ = app.update(Message::CloseRequested(window::Id::unique()));

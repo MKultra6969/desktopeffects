@@ -193,6 +193,7 @@ pub enum Message {
     IpcReply(IpcOp, Result<IpcResponse, String>),
     /// Live-update rate limit elapsed; `drive_live` decides whether to send.
     FlushLive,
+    OpenReleasePage(String),
 }
 
 /// Which request an `IpcReply` answers.
@@ -1039,6 +1040,7 @@ impl SettingsApp {
                 self.config.audio.device = device.filter(|name| !name.trim().is_empty());
                 self.push_live_config();
             }
+            Message::OpenReleasePage(url) => de_platform::open_url(&url),
             Message::PaceModeSelected(mode) => {
                 self.config.performance.pace_mode = mode;
                 self.push_live_config();

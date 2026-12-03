@@ -262,6 +262,7 @@ fn ipc_protocol_roundtrip_over_stream() {
             gnome_extension_status: GnomeExtensionStatus::NotApplicable,
             fullscreen_paused_by: None,
             current_pace: "Calm".into(),
+            ..RuntimeStatus::default()
         }),
     };
     let bytes = encode_message(&resp).expect("encode response");

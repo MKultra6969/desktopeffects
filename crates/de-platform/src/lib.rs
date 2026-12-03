@@ -165,6 +165,59 @@ pub fn notify_battery_saver(preset: PresetKind, language: Language) {
     }
 }
 
+/// Sends a non-fatal desktop notification when a newer GitHub release exists.
+pub fn notify_update_available(version: &str, url: &str, language: Language) {
+    let body = match language {
+        Language::Eng => format!(
+            "Version {version} is available. Open the release page to download the update:\n{url}"
+        ),
+        Language::Rus => {
+            format!("Доступна версия {version}. Страница релиза для скачивания обновления:\n{url}")
+        }
+    };
+    if let Err(err) = notify_rust::Notification::new()
+        .summary(language.t(
+            "DesktopEffects: update available",
+            "DesktopEffects: доступно обновление",
+        ))
+        .body(&body)
+        .appname("desktopeffects")
+        .show()
+    {
+        tracing::warn!(?err, "Failed to display update notification");
+    }
+}
+
+/// Opens a URL with the platform's default browser.
+pub fn open_url(url: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Err(err) = std::process::Command::new("xdg-open").arg(url).spawn() {
+            tracing::warn!(?err, %url, "Failed to open URL");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Err(err) = std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(url)
+            .spawn()
+        {
+            tracing::warn!(?err, %url, "Failed to open URL");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Err(err) = std::process::Command::new("open").arg(url).spawn() {
+            tracing::warn!(?err, %url, "Failed to open URL");
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        let _ = url;
+    }
+}
+
 /// Instantiates the active OS overlay backend (`Linux` or `Windows`).
 pub fn create_platform_overlay_backend(
     override_backend: Option<SessionBackend>,

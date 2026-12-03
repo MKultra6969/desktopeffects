@@ -132,9 +132,17 @@ desktopeffects --settings
 | `--backend=<BACKEND>` | Force backend: `auto`, `x11`, `kde-wayland` (`kde`), `gnome-wayland` (`gnome`), or `windows` (`win32`). |
 | `--preset=<PRESET>` | Override startup preset: `pentium`, `low`, `mid`, `high`, or `supermegaultra` (`ultra`). |
 | `--debug` | Enable verbose `debug` logging and translucent diagnostic overlay border. |
+| `--version`, `-V` | Print the current version. |
+| `--check-update` | Check the latest GitHub Release and print whether an update is available. |
 | `-h`, `--help` | Print CLI usage. |
 
 Configuration is stored at `~/.config/desktopeffects/config.toml` and supports live hot-reload as well as real-time updates from `--settings`.
+
+### Updates
+
+Updates are installed manually: download the new release bundle (or `git pull` and rebuild), then run the same `install.sh` again. Your configuration is preserved.
+
+The running daemon also checks the latest GitHub Release every 6 hours and sends a desktop notification when a newer version exists. Use `desktopeffects --check-update` for a manual check.
 
 ---
 

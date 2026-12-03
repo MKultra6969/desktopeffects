@@ -19,9 +19,10 @@ use de_core::ipc::{IpcRequest, IpcResponse, ipc_endpoint_path};
 use de_core::policy::{BatteryTransition, RuntimePolicyController, visible_top_edge_segments};
 use de_core::presets::PresetKind;
 use de_core::types::{RuntimeStatus, SessionBackend, SoundEvent, WindowRect};
+use de_core::update::{UpdateInfo, check_latest_release, current_version};
 use de_platform::{
     OverlayBackend, OverlayEvent, OverlayTarget, TrayCommand, create_platform_overlay_backend,
-    notify_battery_saver,
+    notify_battery_saver, notify_update_available,
 };
 use de_render::{
     GpuContext, MonitorRenderWorker, SharedSceneState, SurfaceCommand, SurfaceHandles,
@@ -74,9 +75,41 @@ where
             parsed.preset_override = Some(parse_preset_name(value)?);
         } else if arg == "--help" || arg == "-h" {
             println!(
-                "desktopeffects\n\nUSAGE:\n  desktopeffects [OPTIONS]\n\nOPTIONS:\n  --settings            Launch the native settings window\n  --backend=<BACKEND>   Force backend (auto|x11|kde-wayland|gnome-wayland|windows)\n  --preset=<PRESET>     Override graphics preset (pentium|low|mid|high|supermegaultra)\n  --debug               Enable verbose debug logging and translucent border\n  -h, --help            Print help"
+                "desktopeffects {}\n\nUSAGE:\n  desktopeffects [OPTIONS]\n\nOPTIONS:\n  --settings            Launch the native settings window\n  --backend=<BACKEND>   Force backend (auto|x11|kde-wayland|gnome-wayland|windows)\n  --preset=<PRESET>     Override graphics preset (pentium|low|mid|high|supermegaultra)\n  --debug               Enable verbose debug logging and translucent border\n  --version, -V         Print the current version\n  --check-update        Check GitHub Releases for a newer version\n  -h, --help            Print help",
+                current_version()
             );
             std::process::exit(0);
+        } else if arg == "--version" || arg == "-V" {
+            println!("desktopeffects {}", current_version());
+            std::process::exit(0);
+        } else if arg == "--check-update" {
+            match check_latest_release() {
+                Ok(info) if info.update_available => {
+                    println!(
+                        "Update available: v{} (current {})\n{}",
+                        info.latest_version, info.current_version, info.url
+                    );
+                    std::process::exit(0);
+                }
+                Ok(info) => {
+                    println!(
+                        "Up to date: {} (latest v{})",
+                        info.current_version, info.latest_version
+                    );
+                    std::process::exit(0);
+                }
+                Err(de_core::update::UpdateError::NoReleases) => {
+                    println!(
+                        "No published GitHub releases yet (current {})",
+                        current_version()
+                    );
+                    std::process::exit(0);
+                }
+                Err(err) => {
+                    eprintln!("Update check failed: {err}");
+                    std::process::exit(1);
+                }
+            }
         } else {
             anyhow::bail!("unknown argument '{arg}' (try --help)");
         }
@@ -176,6 +209,22 @@ fn spawn_settings_process() {
     }
 }
 
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+fn spawn_update_checker(tx: mpsc::Sender<Result<UpdateInfo, String>>) {
+    let _ = thread::Builder::new()
+        .name("de-update-check".into())
+        .spawn(move || {
+            loop {
+                let result = check_latest_release().map_err(|err| err.to_string());
+                if tx.send(result).is_err() {
+                    break;
+                }
+                thread::sleep(UPDATE_CHECK_INTERVAL);
+            }
+        });
+}
+
 fn read_config_mtime() -> Option<SystemTime> {
     let path = Config::default_config_path().ok()?;
     fs::metadata(path).ok()?.modified().ok()
@@ -188,6 +237,7 @@ fn build_runtime_status(
     workers: &HashMap<u64, MonitorRenderWorker>,
     paused: bool,
     fullscreen_paused_by: &Option<String>,
+    latest_update: Option<&UpdateInfo>,
 ) -> RuntimeStatus {
     let mut per_monitor_fps: Vec<(String, f32)> = workers
         .values()
@@ -222,6 +272,10 @@ fn build_runtime_status(
         gnome_extension_status: backend.gnome_extension_status(),
         fullscreen_paused_by: fullscreen_paused_by.clone(),
         current_pace,
+        app_version: current_version().to_string(),
+        latest_version: latest_update.map(|info| info.latest_version.clone()),
+        update_url: latest_update.map(|info| info.url.clone()),
+        update_available: latest_update.is_some_and(|info| info.update_available),
     }
 }
 
@@ -305,6 +359,11 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
     sound.set_device(applied_audio_device.clone());
     sound.set_enabled(audio_requested);
     let mut applied_audio_volume = config.audio.volume;
+
+    let (update_tx, update_rx) = mpsc::channel::<Result<UpdateInfo, String>>();
+    spawn_update_checker(update_tx);
+    let mut latest_update: Option<UpdateInfo> = None;
+    let mut update_notified = false;
 
     let shared_state = Arc::new(RwLock::new(SharedSceneState {
         config: config.clone(),
@@ -590,6 +649,7 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
                         &workers,
                         applied_paused,
                         &applied_fullscreen_by,
+                        latest_update.as_ref(),
                     );
                     IpcResponse::State {
                         config: Box::new(config.clone()),
@@ -694,6 +754,25 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
 
         while let Ok(event) = sound_rx.try_recv() {
             sound.play(event);
+        }
+
+        while let Ok(result) = update_rx.try_recv() {
+            match result {
+                Ok(info) => {
+                    if info.update_available && !update_notified {
+                        update_notified = true;
+                        notify_update_available(&info.latest_version, &info.url, config.language);
+                    }
+                    tracing::info!(
+                        current = %info.current_version,
+                        latest = %info.latest_version,
+                        update_available = info.update_available,
+                        "Checked GitHub releases"
+                    );
+                    latest_update = Some(info);
+                }
+                Err(err) => tracing::debug!(error = %err, "Update check failed"),
+            }
         }
 
         // Hot-reload config.toml if modified externally by user

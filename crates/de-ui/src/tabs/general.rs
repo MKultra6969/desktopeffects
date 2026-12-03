@@ -8,10 +8,12 @@ use iced::{Alignment, Element, Font, Length};
 use crate::format::format_thousands;
 use crate::state::{Message, SettingsApp, SwitchId};
 use crate::theme::{
-    BG_CONTROL, BORDER_SUBTLE, TEXT_PRIMARY, TEXT_SECONDARY, SEMIBOLD, fill_style,
-    list_button_style, card_style,
+    BG_CONTROL, BORDER_SUBTLE, Kind, SEMIBOLD, TEXT_PRIMARY, TEXT_SECONDARY, card_style,
+    fill_style, list_button_style,
 };
-use crate::widgets::{divider, radio_mark, segmented, titled, group, hint, label_block, value_row};
+use crate::widgets::{
+    btn, control_row, divider, group, hint, label_block, radio_mark, segmented, titled, value_row,
+};
 
 impl SettingsApp {
     pub(crate) fn view_general(&self) -> Element<'_, Message> {
@@ -45,11 +47,10 @@ impl SettingsApp {
             if i > 0 {
                 presets = presets.push(divider());
             }
-            presets =
-                presets.push(self.preset_row(preset, table, i == 0, i == last, modified));
+            presets = presets.push(self.preset_row(preset, table, i == 0, i == last, modified));
         }
-        let mut quality = column![container(presets).style(card_style).width(Length::Fill)]
-            .spacing(8);
+        let mut quality =
+            column![container(presets).style(card_style).width(Length::Fill)].spacing(8);
         if self.config.active_preset == PresetKind::Custom {
             quality = quality.push(hint(self.t(
                 "Custom settings are in use. Choose a preset to restore its ready-made values.",
@@ -67,10 +68,45 @@ impl SettingsApp {
                 true,
             )]
         } else {
-            let mut rows = vec![value_row(
+            let mut rows = vec![];
+            let current = if self.status.app_version.is_empty() {
+                de_core::update::current_version()
+            } else {
+                &self.status.app_version
+            };
+            let version_text = if self.status.update_available {
+                match &self.status.latest_version {
+                    Some(latest) => format!("{current} → v{latest}"),
+                    None => format!(
+                        "{current} · {}",
+                        self.t("update available", "доступно обновление")
+                    ),
+                }
+            } else {
+                current.to_string()
+            };
+            rows.push(value_row(self.t("Version", "Версия"), version_text));
+            if self.status.update_available
+                && let Some(url) = self.status.update_url.clone()
+            {
+                rows.push(control_row(
+                    self.t("Update", "Обновление"),
+                    self.t(
+                        "A newer release is available on GitHub.",
+                        "На GitHub доступен новый релиз.",
+                    ),
+                    btn(
+                        self.t("Open release", "Открыть релиз"),
+                        Kind::Secondary,
+                        Some(Message::OpenReleasePage(url)),
+                    ),
+                    true,
+                ));
+            }
+            rows.push(value_row(
                 self.t("Environment", "Окружение"),
                 self.status.backend.display_name().to_string(),
-            )];
+            ));
             let gnome = match &self.status.gnome_extension_status {
                 GnomeExtensionStatus::NotApplicable => None,
                 GnomeExtensionStatus::Active => Some(self.t("Active", "Активно").to_string()),
@@ -81,9 +117,7 @@ impl SettingsApp {
                 GnomeExtensionStatus::NotInstalled => {
                     Some(self.t("Not installed", "Не установлено").to_string())
                 }
-                GnomeExtensionStatus::Disabled => {
-                    Some(self.t("Disabled", "Отключено").to_string())
-                }
+                GnomeExtensionStatus::Disabled => Some(self.t("Disabled", "Отключено").to_string()),
                 GnomeExtensionStatus::Error(err) => {
                     Some(format!("{} {err}", self.t("Error:", "Ошибка:")))
                 }
@@ -101,7 +135,10 @@ impl SettingsApp {
                 .to_string(),
             ));
             rows.push(value_row(
-                self.t("Paused by fullscreen window", "Пауза из-за полноэкранного окна"),
+                self.t(
+                    "Paused by fullscreen window",
+                    "Пауза из-за полноэкранного окна",
+                ),
                 self.status
                     .fullscreen_paused_by
                     .clone()
@@ -159,17 +196,16 @@ impl SettingsApp {
         let q = table.get(preset);
         let about = match preset {
             PresetKind::Pentium => self.t("Weak computers", "Слабые компьютеры"),
-            PresetKind::Low => {
-                self.t("Laptops and integrated graphics", "Ноутбуки и встроенная графика")
-            }
+            PresetKind::Low => self.t(
+                "Laptops and integrated graphics",
+                "Ноутбуки и встроенная графика",
+            ),
             PresetKind::Mid => self.t("Balanced: frost and icicles", "Баланс: иней и сосульки"),
             PresetKind::High => self.t(
                 "Powerful computers, blizzard and tint",
                 "Мощные компьютеры, вьюга и оттенок",
             ),
-            PresetKind::SuperMegaUltra => {
-                self.t("Maximum quality", "Максимальное качество")
-            }
+            PresetKind::SuperMegaUltra => self.t("Maximum quality", "Максимальное качество"),
             PresetKind::Custom => self.t("Custom settings", "Свои настройки"),
         };
         let fps = if q.target_max_fps == 0 {
@@ -193,9 +229,13 @@ impl SettingsApp {
         .align_y(Alignment::Center);
         if active && modified {
             name = name.push(
-                container(text(self.t("Modified", "Изменён")).size(11).color(TEXT_SECONDARY))
-                    .padding([1, 6])
-                    .style(fill_style(BG_CONTROL, BORDER_SUBTLE, 5.0)),
+                container(
+                    text(self.t("Modified", "Изменён"))
+                        .size(11)
+                        .color(TEXT_SECONDARY),
+                )
+                .padding([1, 6])
+                .style(fill_style(BG_CONTROL, BORDER_SUBTLE, 5.0)),
             );
         }
 

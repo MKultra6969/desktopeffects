@@ -284,4 +284,8 @@ pub struct RuntimeStatus {
     pub gnome_extension_status: GnomeExtensionStatus,
     pub fullscreen_paused_by: Option<String>,
     pub current_pace: String,
+    pub app_version: String,
+    pub latest_version: Option<String>,
+    pub update_url: Option<String>,
+    pub update_available: bool,
 }

@@ -7,6 +7,7 @@ pub mod math;
 pub mod policy;
 pub mod presets;
 pub mod types;
+pub mod update;
 
 pub use config::{
     AtmosphereConfig, AudioConfig, ClickEffectsConfig, Config, ConfigError, FullscreenAction,
@@ -23,3 +24,4 @@ pub use types::{
     PaceMode, RuntimeStatus, SceneMode, SessionBackend, SnowShape, SnowStyle, SoundEvent,
     SoundEventKind, WindowRect,
 };
+pub use update::{UpdateError, UpdateInfo, check_latest_release, current_version};
