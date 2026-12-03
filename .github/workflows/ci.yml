@@ -57,7 +57,9 @@ jobs:
             -w /src \
             rust:slim-bullseye bash -c "
               set -euo pipefail
-              apt-get update && apt-get install -y pkg-config libasound2-dev
+              sed -i 's|deb.debian.org|archive.debian.org|g; s|security.debian.org|archive.debian.org|g' /etc/apt/sources.list
+              apt-get -o Acquire::Check-Valid-Until=false update
+              apt-get install -y pkg-config libasound2-dev
               cargo build --release --locked --target-dir /src/.ci-cache/target-glibc
               strip /src/.ci-cache/target-glibc/release/desktopeffects
               cp /src/.ci-cache/target-glibc/release/desktopeffects /src/out/desktopeffects
