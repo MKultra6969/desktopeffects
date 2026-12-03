@@ -172,16 +172,40 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v4
         with:
           name: desktopeffects-linux-x86_64
           path: release-assets
 
-      - name: Create GitHub Release
+      - name: Generate release notes
+        run: |
+          python3 .github/scripts/generate-release-notes.py \
+            --tag "${GITHUB_REF_NAME}" \
+            --repo "${{ github.repository }}" \
+            --assets-dir release-assets \
+            --output release-notes.md
+          cat release-notes.md
+
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" release-assets/* \
-            --repo "${{ github.repository }}" \
-            --title "${GITHUB_REF_NAME}" \
-            --generate-notes
+          TITLE="❄️ DesktopEffects ${GITHUB_REF_NAME}"
+          if gh release view "${GITHUB_REF_NAME}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release-assets/* \
+              --repo "${{ github.repository }}" \
+              --clobber
+            gh release edit "${GITHUB_REF_NAME}" \
+              --repo "${{ github.repository }}" \
+              --title "${TITLE}" \
+              --notes-file release-notes.md
+          else
+            gh release create "${GITHUB_REF_NAME}" release-assets/* \
+              --repo "${{ github.repository }}" \
+              --title "${TITLE}" \
+              --notes-file release-notes.md
+          fi
