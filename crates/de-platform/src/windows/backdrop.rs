@@ -780,12 +780,10 @@ mod tests {
 
         // Lower quarter is warm red/orange ([220, 80, 40]), so red tint must be lifted above blue-only dark tint.
         let expected = harmonize_shadow_tint([220.0 / 255.0, 80.0 / 255.0, 40.0 / 255.0]);
-        for c in 0..3 {
+        for (c, (&got, &exp)) in decoded.shadow_tint.iter().zip(&expected).enumerate() {
             assert!(
-                (decoded.shadow_tint[c] - expected[c]).abs() < 0.03,
-                "channel {c}: got {}, expected {}",
-                decoded.shadow_tint[c],
-                expected[c]
+                (got - exp).abs() < 0.03,
+                "channel {c}: got {got}, expected {exp}",
             );
         }
     }

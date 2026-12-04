@@ -28,7 +28,7 @@ pub enum ConfigError {
     Parse {
         path: PathBuf,
         #[source]
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     #[error("failed to serialize TOML configuration: {0}")]
     Serialize(#[from] toml::ser::Error),
@@ -620,7 +620,7 @@ impl Config {
         })?;
         let mut cfg: Self = toml::from_str(&raw).map_err(|source| ConfigError::Parse {
             path: path.to_path_buf(),
-            source,
+            source: Box::new(source),
         })?;
         cfg.validate();
         Ok(cfg)
