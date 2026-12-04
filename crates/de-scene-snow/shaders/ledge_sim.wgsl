@@ -1,7 +1,8 @@
 // Pass 2: 1D Window & Floor Snow-Ledge Physics (`SnowLayer` model).
-// Handles subpixel inertial shifts, resize-stationary drift, vertical break-off into clumps,
-// oscillatory shake liquefaction, rounded corner bed slopes, screen-edge scraping,
-// blow-away wind gusts, cursor sweeping, Laplacian relaxation, avalanche, wind erosion, and melt.
+// Handles subpixel inertial shifts, resize-stationary drift, vertical free-fall break-off
+// into cohesive mass-conserving `SnowSlab` bodies, oscillatory shake shearing, rounded corner
+// bed slopes, screen-edge scraping, blow-away wind gusts, cursor sweeping, Laplacian
+// relaxation, avalanche, wind erosion, and melt.
 
 struct SimUniforms {
     screen_size: vec2<f32>,
@@ -105,8 +106,34 @@ struct SpawnCtrl {
     read_head: atomic<u32>,
 };
 
+struct SnowSlab {
+    pos: vec2<f32>,
+    vel: vec2<f32>,
+    half_size: vec2<f32>,
+    mass: f32,
+    angle: f32,
+    ang_vel: f32,
+    age: f32,
+    seed: f32,
+    alpha: f32,
+    flags: u32,
+    slope: f32,
+    wetness: f32,
+    _pad0: u32,
+};
+
+struct SlabPool {
+    alloc_head: atomic<u32>,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+    slabs: array<SnowSlab, 2048>,
+};
+
 const MAX_LEDGE_COLS: u32 = 1024u;
 const MAX_LEDGE_SLOTS: u32 = 256u;
+const MAX_SNOW_SLABS: u32 = 2048u;
+const SLAB_ACTIVE: u32 = 1u;
 
 const LEDGE_FLAG_BREAK_LOOSE: u32 = 1u;
 const LEDGE_FLAG_CLOSE_BURST: u32 = 2u;
@@ -127,6 +154,7 @@ const SCRAPE_PACKING: f32 = 0.60;
 @group(0) @binding(4) var<storage, read_write> ledge_deposit: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read_write> spawn_ctrl: SpawnCtrl;
 @group(0) @binding(6) var<storage, read_write> spawn_ring: array<SpawnParticle>;
+@group(0) @binding(7) var<storage, read_write> slab_pool: SlabPool;
 
 fn hash_u32(x: u32) -> u32 {
     var s = x * 747796405u + 2891336453u;
@@ -148,7 +176,39 @@ fn push_spawn(pos: vec2<f32>, vel: vec2<f32>, size: f32, flags: u32, source_slot
         return;
     }
     let slot = atomicAdd(&spawn_ctrl.write_head, 1u) % u.spawn_capacity;
-    spawn_ring[slot] = SpawnParticle(pos, vel, size, flags | (source_slot << 16u), 0u, 0u);
+    spawn_ring[slot] = SpawnParticle(pos, vel, size, flags | ((source_slot & 0xFFu) << 16u), 0u, 0u);
+}
+
+fn push_slab(
+    pos: vec2<f32>,
+    vel: vec2<f32>,
+    half_size: vec2<f32>,
+    mass: f32,
+    angle: f32,
+    ang_vel: f32,
+    slope: f32,
+    wetness: f32,
+    seed: f32,
+    source_slot: u32,
+    ledge_flags: u32,
+) {
+    let idx = atomicAdd(&slab_pool.alloc_head, 1u) % MAX_SNOW_SLABS;
+    let flags = SLAB_ACTIVE | ((source_slot & 0xFFu) << 8u) | (ledge_flags & 0xFFFF0000u);
+    slab_pool.slabs[idx] = SnowSlab(
+        pos,
+        vel,
+        half_size,
+        mass,
+        angle,
+        ang_vel,
+        0.0,
+        seed,
+        1.0,
+        flags,
+        slope,
+        wetness,
+        0u,
+    );
 }
 
 fn corner_bed_drop(col: u32, col_count: u32, col_w: f32, r: f32) -> f32 {
@@ -173,6 +233,111 @@ fn sample_in_mass(base_idx: u32, col_i: i32, col_count: u32) -> f32 {
     return ledge_in[base_idx + u32(col_i)].mass;
 }
 
+/// Groups columns `[col_start .. col_end)` into a single cohesive `SnowSlab` that
+/// conserves exact snow volume (`mass_area = sum(m * col_w)`) and drift slope.
+fn emit_span_slab(
+    slot: u32,
+    lm: GpuLedgeMeta,
+    col_start: u32,
+    col_end: u32,
+    col_count: u32,
+    col_w: f32,
+    scale: f32,
+    vel_scale: f32,
+    extra_vel: vec2<f32>,
+    scatter_px_s: f32,
+    ang_bias: f32,
+    mass_frac: f32,
+    seed_base: u32,
+) {
+    let base_idx = slot * MAX_LEDGE_COLS;
+    var sum_m: f32 = 0.0;
+    var sum_wx: f32 = 0.0;
+    var sum_bed: f32 = 0.0;
+    var sum_wet: f32 = 0.0;
+    var left_m: f32 = 0.0;
+    var right_m: f32 = 0.0;
+    var left_n: f32 = 0.0;
+    var right_n: f32 = 0.0;
+    var min_active_x: f32 = 1e9;
+    var max_active_x: f32 = -1e9;
+    var active_cols: f32 = 0.0;
+    let mid_col = (col_start + col_end) / 2u;
+
+    for (var k: u32 = col_start; k < col_end; k = k + 1u) {
+        if (k >= MAX_LEDGE_COLS) {
+            break;
+        }
+        let c = ledge_in[base_idx + k];
+        if (c.mass <= 0.15) {
+            continue;
+        }
+        let wx = lm.origin_x + lm.offset_x + (f32(k) + 0.5) * col_w;
+        let bed = corner_bed_drop(min(k, col_count - 1u), col_count, col_w, lm.corner_radius_px);
+        sum_m = sum_m + c.mass;
+        sum_wx = sum_wx + wx * c.mass;
+        sum_bed = sum_bed + bed * c.mass;
+        sum_wet = sum_wet + c.wetness * c.mass;
+        min_active_x = min(min_active_x, wx - col_w * 0.5);
+        max_active_x = max(max_active_x, wx + col_w * 0.5);
+        active_cols = active_cols + 1.0;
+        if (k < mid_col) {
+            left_m = left_m + c.mass;
+            left_n = left_n + 1.0;
+        } else {
+            right_m = right_m + c.mass;
+            right_n = right_n + 1.0;
+        }
+    }
+
+    let mass_area = sum_m * col_w * mass_frac;
+    if (active_cols < 0.5 || mass_area < 4.5 * scale * scale) {
+        return;
+    }
+
+    let center_x = sum_wx / max(sum_m, 1e-4);
+    let avg_bed = sum_bed / max(sum_m, 1e-4);
+    let avg_wet = sum_wet / max(sum_m, 1e-4);
+    let avg_h = (sum_m / active_cols) * mass_frac;
+    let span_w = max(max_active_x - min_active_x, col_w * 2.5);
+
+    let lh = select(avg_h, (left_m / max(left_n, 1.0)) * mass_frac, left_n > 0.0);
+    let rh = select(avg_h, (right_m / max(right_n, 1.0)) * mass_frac, right_n > 0.0);
+    let slope = clamp((rh - lh) / max(avg_h, 2.5 * scale), -0.80, 0.80);
+
+    // Non-overlapping chunk width so adjacent fractured slabs never create double-rim seams.
+    let half_w = clamp(span_w * 0.50, 4.0 * scale, 32.0 * scale);
+    let half_h = clamp(avg_h * 0.54, 2.4 * scale, max(lm.max_drift_px * 0.65, 6.0 * scale));
+    let pos_y = lm.origin_y - lm.offset_y + avg_bed - avg_h * 0.5;
+
+    let r1 = rand01(seed_base + 101u) - 0.5;
+    let r2 = rand01(seed_base + 102u);
+    let r3 = rand01(seed_base + 103u) - 0.5;
+    let seed = rand01(seed_base + 104u);
+
+    // Subtle edge-tilt torque so chunks near window ends naturally pitch outward.
+    let norm_x = clamp((f32(mid_col) / max(f32(col_count), 1.0)) * 2.0 - 1.0, -1.0, 1.0);
+    let vel = vec2<f32>(
+        lm.vel_x * vel_scale + extra_vel.x + r1 * scatter_px_s * scale,
+        lm.vel_y * vel_scale + extra_vel.y + r2 * 16.0 * scale,
+    );
+    let ang_vel = ang_bias + norm_x * 0.45 + r3 * 1.15;
+
+    push_slab(
+        vec2<f32>(center_x, pos_y),
+        vel,
+        vec2<f32>(half_w, half_h),
+        mass_area,
+        slope * 0.12,
+        ang_vel,
+        slope,
+        avg_wet,
+        seed,
+        slot,
+        lm.flags,
+    );
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let col = gid.x;
@@ -192,82 +357,207 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let col_count = clamp(lm.col_count, 1u, MAX_LEDGE_COLS);
+    let col_w = max(lm.col_width_px, 1.0);
+    let scale = max(u.scale_factor, 0.25);
     let seed_base = cell_idx ^ u.frame_seed;
+    let chunk_cols = clamp(u32(round((22.0 * scale) / col_w)), 5u, 16u);
 
+    // Columns trimmed by shrinking window width fall off cleanly as cohesive slabs instead of vanishing.
     if (col >= col_count) {
+        let suppress_trim = (lm.flags & (LEDGE_FLAG_CLEAR_SLOT | LEDGE_FLAG_TELEPORTED | LEDGE_FLAG_CLOSE_BURST)) != 0u
+            || u.snow_enabled == 0u;
+        if (!suppress_trim && ledge_in[cell_idx].mass > 0.35 && ((col - col_count) % chunk_cols) == 0u) {
+            emit_span_slab(
+                slot,
+                lm,
+                col,
+                min(col + chunk_cols, MAX_LEDGE_COLS),
+                col_count,
+                col_w,
+                scale,
+                0.35,
+                vec2<f32>(18.0 * scale, 12.0 * scale),
+                16.0,
+                1.2,
+                1.0,
+                seed_base + 200u,
+            );
+        }
         ledge_out[cell_idx] = LedgeCell(0.0, 0.0);
         return;
     }
 
-    let col_w = max(lm.col_width_px, 1.0);
     let world_x = lm.origin_x + lm.offset_x + (f32(col) + 0.5) * col_w;
     let bed_drop = corner_bed_drop(col, col_count, col_w, lm.corner_radius_px);
     let world_y = lm.origin_y - lm.offset_y + bed_drop;
     let base_idx = slot * MAX_LEDGE_COLS;
 
-    // Close burst: drop cohesive 2..7-column rotating clumps when window truly closes
+    // Close burst: drop cohesive interlocking snow slabs when window truly closes.
     if ((lm.flags & LEDGE_FLAG_CLOSE_BURST) != 0u) {
-        let cur = ledge_in[cell_idx];
-        if (cur.mass > 0.75 && (col % 4u) == 0u) {
-            let clump_size = clamp(0.95 + cur.mass * 0.06, 0.9, 2.1);
-            let vx = lm.vel_x * 0.45 + (rand01(seed_base + 1u) - 0.5) * 115.0;
-            let vy = lm.vel_y * 0.35 + 25.0 + rand01(seed_base + 2u) * 55.0;
-            push_spawn(vec2<f32>(world_x, world_y - cur.mass * 0.5), vec2<f32>(vx, vy), clump_size, 2u, slot);
+        if ((col % chunk_cols) == 0u) {
+            emit_span_slab(
+                slot,
+                lm,
+                col,
+                min(col + chunk_cols, col_count),
+                col_count,
+                col_w,
+                scale,
+                0.70,
+                vec2<f32>(0.0, 14.0 * scale),
+                20.0,
+                0.0,
+                1.0,
+                seed_base + 1u,
+            );
         }
         ledge_out[cell_idx] = LedgeCell(0.0, 0.0);
         return;
     }
 
+    // Clear slot or teleport: on teleport, drop cohesive snow slabs at the window's PREVIOUS location.
     if ((lm.flags & LEDGE_FLAG_CLEAR_SLOT) != 0u || (lm.flags & LEDGE_FLAG_TELEPORTED) != 0u || u.snow_enabled == 0u) {
-        if ((lm.flags & LEDGE_FLAG_TELEPORTED) != 0u && ledge_in[cell_idx].mass > 1.2 && (col % 5u) == 0u) {
-            let vx = (rand01(seed_base + 3u) - 0.5) * 90.0;
-            let vy = 25.0 + rand01(seed_base + 4u) * 40.0;
-            push_spawn(vec2<f32>(world_x, world_y), vec2<f32>(vx, vy), 1.15, 2u, slot);
+        if ((lm.flags & LEDGE_FLAG_TELEPORTED) != 0u && u.snow_enabled != 0u && (col % chunk_cols) == 0u) {
+            emit_span_slab(
+                slot,
+                lm,
+                col,
+                min(col + chunk_cols, col_count),
+                col_count,
+                col_w,
+                scale,
+                0.60,
+                vec2<f32>(0.0, 12.0 * scale),
+                18.0,
+                0.0,
+                1.0,
+                seed_base + 3u,
+            );
         }
         ledge_out[cell_idx] = LedgeCell(0.0, 0.0);
         return;
     }
 
-    // Shift columns if window resized left edge or snowcap slid >= 1 column via inertia
+    // Vertical break-loose when window pulls away from the hovering snowcap:
+    // hand off seamlessly into cohesive interlocking `SnowSlab` bodies at exact airborne pos & vel.
+    if ((lm.flags & LEDGE_FLAG_BREAK_LOOSE) != 0u) {
+        if ((col % chunk_cols) == 0u) {
+            emit_span_slab(
+                slot,
+                lm,
+                col,
+                min(col + chunk_cols, col_count),
+                col_count,
+                col_w,
+                scale,
+                1.0,
+                vec2<f32>(0.0, 0.0),
+                14.0,
+                0.0,
+                1.0,
+                seed_base + 6u,
+            );
+        }
+        ledge_out[cell_idx] = LedgeCell(0.0, 0.0);
+        return;
+    }
+
+    // Shift columns if window resized left edge or snowcap slid horizontally via inertia.
     var cell = LedgeCell(0.0, 0.0);
     let src_col_i = i32(col) - lm.col_shift;
     if (src_col_i >= 0 && src_col_i < i32(col_count)) {
         cell = ledge_in[base_idx + u32(src_col_i)];
     }
 
-    // Overhanging edge columns fall off when snowcap slides horizontally
-    if (lm.col_shift != 0) {
-        let edge_check = i32(col) + lm.col_shift;
-        if (edge_check < 0 || edge_check >= i32(col_count)) {
-            let overhang = ledge_in[cell_idx];
-            if (overhang.mass > 0.75 && (col % 2u) == 0u) {
-                let side = select(1.0, -1.0, edge_check < 0);
-                let vx = lm.vel_x * 0.65 + side * (35.0 + rand01(seed_base + 5u) * 40.0);
-                let vy = lm.vel_y * 0.50 + 20.0;
-                push_spawn(vec2<f32>(world_x, world_y - overhang.mass * 0.5), vec2<f32>(vx, vy), clamp(0.9 + overhang.mass * 0.04, 0.9, 1.8), 2u, slot);
+    // Handle overhanging snow sliding past left/right edges with full mass conservation:
+    // - Fast slide (`|col_shift| >= 3`): shear overhanging columns off directly as cohesive slabs.
+    // - Slow slide (`|col_shift| < 3`): pack overhang onto the corner lip so it builds a real
+    //   snow cornice that breaks off in chunky slabs instead of 2px slivers.
+    if (lm.col_shift < 0) {
+        let over_n = min(u32(-lm.col_shift), col_count);
+        if (over_n >= 3u) {
+            if (col < over_n && (col % chunk_cols) == 0u) {
+                // Eject cleanly off the left trailing edge (never flying back over the window).
+                let eject_vx = min(lm.vel_x * 0.15, -24.0 * scale);
+                let eject_vy = max(lm.vel_y * 0.35, 16.0 * scale);
+                emit_span_slab(
+                    slot,
+                    lm,
+                    col,
+                    min(col + chunk_cols, over_n),
+                    col_count,
+                    col_w,
+                    scale,
+                    0.0,
+                    vec2<f32>(eject_vx, eject_vy),
+                    14.0,
+                    -1.45,
+                    1.0,
+                    seed_base + 5u,
+                );
             }
+        } else if (col == 0u) {
+            var packed_m: f32 = 0.0;
+            for (var k: u32 = 0u; k < over_n; k = k + 1u) {
+                packed_m = packed_m + ledge_in[base_idx + k].mass;
+            }
+            cell.mass = cell.mass + packed_m;
+        }
+    } else if (lm.col_shift > 0) {
+        let over_n = min(u32(lm.col_shift), col_count);
+        let over_start = col_count - over_n;
+        if (over_n >= 3u) {
+            if (col >= over_start && ((col - over_start) % chunk_cols) == 0u) {
+                // Eject cleanly off the right trailing edge (never flying back over the window).
+                let eject_vx = max(lm.vel_x * 0.15, 24.0 * scale);
+                let eject_vy = max(lm.vel_y * 0.35, 16.0 * scale);
+                emit_span_slab(
+                    slot,
+                    lm,
+                    col,
+                    min(col + chunk_cols, col_count),
+                    col_count,
+                    col_w,
+                    scale,
+                    0.0,
+                    vec2<f32>(eject_vx, eject_vy),
+                    14.0,
+                    1.45,
+                    1.0,
+                    seed_base + 5u,
+                );
+            }
+        } else if (col + 1u == col_count) {
+            var packed_m: f32 = 0.0;
+            for (var k: u32 = over_start; k < col_count; k = k + 1u) {
+                packed_m = packed_m + ledge_in[base_idx + k].mass;
+            }
+            cell.mass = cell.mass + packed_m;
         }
     }
 
-    // Vertical break-loose when window yanked downward > BREAK_LIFT
-    if ((lm.flags & LEDGE_FLAG_BREAK_LOOSE) != 0u) {
-        if (cell.mass > 0.8 && (col % 3u) == 0u) {
-            let vx = lm.vel_x * 0.35 + (rand01(seed_base + 6u) - 0.5) * 95.0;
-            let vy = (rand01(seed_base + 7u) - 0.2) * 40.0;
-            push_spawn(vec2<f32>(world_x, world_y - cell.mass * 0.5), vec2<f32>(vx, vy), clamp(1.05 + cell.mass * 0.05, 1.0, 2.2), 2u, slot);
-        }
-        ledge_out[cell_idx] = LedgeCell(0.0, 0.0);
-        return;
-    }
-
-    // Screen-edge scraping wedge packing (`PACKING = 0.6`) + crumbling (`0.4`)
+    // Screen-edge scraping wedge packing (`PACKING = 0.6`) + cohesive edge crumble (`0.4`).
     if ((lm.flags & LEDGE_FLAG_SCRAPE_LEFT) != 0u && lm.scrape_cols > 0u) {
         let wedge_cols = min(col_count / 3u, lm.scrape_cols * 3u + 6u);
         if (col < wedge_cols) {
             let frac = 1.0 - f32(col) / max(f32(wedge_cols), 1.0);
-            cell.mass = cell.mass + frac * SCRAPE_PACKING * 2.5 * u.scale_factor;
-            if (col < 3u && rand01(seed_base + 8u) < 0.35) {
-                push_spawn(vec2<f32>(max(2.0, world_x), world_y - cell.mass), vec2<f32>(45.0 + rand01(seed_base + 9u) * 55.0, -35.0), 1.0, 2u, slot);
+            cell.mass = cell.mass + frac * SCRAPE_PACKING * 2.5 * scale;
+            if (col == 0u && cell.mass > 3.5 * scale && rand01(seed_base + 8u) < 0.25) {
+                let take = min(cell.mass * 0.45, 7.0 * scale);
+                cell.mass = cell.mass - take;
+                push_slab(
+                    vec2<f32>(max(4.0 * scale, world_x), world_y - cell.mass),
+                    vec2<f32>((55.0 + rand01(seed_base + 9u) * 45.0) * scale, -40.0 * scale),
+                    vec2<f32>(6.5 * scale, max(take * 0.6, 3.0 * scale)),
+                    take * col_w * 4.0,
+                    0.0,
+                    1.8,
+                    0.2,
+                    cell.wetness,
+                    rand01(seed_base + 19u),
+                    slot,
+                    lm.flags,
+                );
             }
         }
     } else if ((lm.flags & LEDGE_FLAG_SCRAPE_RIGHT) != 0u && lm.scrape_cols > 0u) {
@@ -275,15 +565,29 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let dist_r = (col_count - 1u) - col;
         if (dist_r < wedge_cols) {
             let frac = 1.0 - f32(dist_r) / max(f32(wedge_cols), 1.0);
-            cell.mass = cell.mass + frac * SCRAPE_PACKING * 2.5 * u.scale_factor;
-            if (dist_r < 3u && rand01(seed_base + 10u) < 0.35) {
-                push_spawn(vec2<f32>(min(u.screen_size.x - 2.0, world_x), world_y - cell.mass), vec2<f32>(-45.0 - rand01(seed_base + 11u) * 55.0, -35.0), 1.0, 2u, slot);
+            cell.mass = cell.mass + frac * SCRAPE_PACKING * 2.5 * scale;
+            if (dist_r == 0u && cell.mass > 3.5 * scale && rand01(seed_base + 10u) < 0.25) {
+                let take = min(cell.mass * 0.45, 7.0 * scale);
+                cell.mass = cell.mass - take;
+                push_slab(
+                    vec2<f32>(min(u.screen_size.x - 4.0 * scale, world_x), world_y - cell.mass),
+                    vec2<f32>(-(55.0 + rand01(seed_base + 11u) * 45.0) * scale, -40.0 * scale),
+                    vec2<f32>(6.5 * scale, max(take * 0.6, 3.0 * scale)),
+                    take * col_w * 4.0,
+                    0.0,
+                    -1.8,
+                    -0.2,
+                    cell.wetness,
+                    rand01(seed_base + 29u),
+                    slot,
+                    lm.flags,
+                );
             }
         }
     }
 
-    // Organic dune cap profile
-    let lx = world_x / max(u.scale_factor, 0.25);
+    // Organic dune cap profile.
+    let lx = world_x / scale;
     let phase_seed = f32(slot) * 0.713;
     let wind_shift = u.time * clamp(u.wind_vec.x * 0.004, -0.8, 0.8);
     let dune_wave = 0.50
@@ -292,32 +596,48 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         + 0.08 * cos(lx * 0.110 - phase_seed * 0.6);
     let local_max_mass = lm.max_drift_px * clamp(0.40 + 0.60 * dune_wave, 0.36, 1.0);
 
-    // Add newly landed flakes
-    let gain = (f32(deposited_units) / 1000.0) * 1.85 * u.scale_factor;
+    // Add newly landed flakes and landed snow slabs.
+    let gain = (f32(deposited_units) / 1000.0) * 1.85 * scale;
     let base_mass = cell.mass;
     cell.mass = base_mass + gain;
 
-    // Oscillatory shake liquefaction & random clump shedding
-    if (lm.agitation > 0.25 && cell.mass > 0.8) {
-        let shed_prob = clamp((lm.agitation - 0.25) * 0.085, 0.0, 0.35);
-        if (rand01(seed_base + 12u) < shed_prob) {
-            let take = cell.mass * clamp(0.18 + lm.agitation * 0.12, 0.15, 0.55);
-            cell.mass = cell.mass - take;
-            if (take > 0.4 && (col % 2u) == 0u) {
-                let vx = lm.vel_x * 0.3 + (rand01(seed_base + 13u) - 0.5) * 140.0;
-                let vy = lm.vel_y * 0.2 + 25.0 + rand01(seed_base + 14u) * 45.0;
-                push_spawn(vec2<f32>(world_x, world_y - cell.mass * 0.5), vec2<f32>(vx, vy), clamp(0.9 + take * 0.08, 0.9, 1.8), 2u, slot);
+    // True oscillatory shake shearing: deterministic per-chunk roll so all columns in a
+    // chunk detach cleanly together (100% of chunk mass -> zero doubled drift/slab overlap!).
+    if (lm.agitation > 0.35 && cell.mass > 1.8 * scale) {
+        let chunk_id = col / chunk_cols;
+        let chunk_start = chunk_id * chunk_cols;
+        let chunk_end = min(chunk_start + chunk_cols, col_count);
+        let chunk_seed = (slot * 4093u + chunk_id * 131u) ^ u.frame_seed;
+        let shed_prob = clamp((lm.agitation - 0.35) * 0.045, 0.0, 0.14);
+        if (rand01(chunk_seed + 12u) < shed_prob) {
+            if (col == chunk_start) {
+                emit_span_slab(
+                    slot,
+                    lm,
+                    chunk_start,
+                    chunk_end,
+                    col_count,
+                    col_w,
+                    scale,
+                    0.25,
+                    vec2<f32>(0.0, 20.0 * scale),
+                    24.0,
+                    0.0,
+                    1.0,
+                    chunk_seed + 13u,
+                );
             }
+            cell.mass = 0.0;
         }
     }
 
-    // Blow-away wind gust wave (clears drifts cleanly across screen)
+    // Blow-away wind gust wave (clears drifts cleanly across screen).
     if (u.blow_gust_active != 0u && cell.mass > 0.05) {
         let dist_front = abs(world_x - u.blow_gust_x);
-        let front_w = 180.0 * u.scale_factor;
+        let front_w = 180.0 * scale;
         if (dist_front < front_w) {
             let strength = 1.0 - dist_front / front_w;
-            let lift = min(cell.mass, cell.mass * clamp(strength * u.dt * 18.0, 0.15, 0.85) + 2.5 * u.scale_factor * u.dt);
+            let lift = min(cell.mass, cell.mass * clamp(strength * u.dt * 18.0, 0.15, 0.85) + 2.5 * scale * u.dt);
             cell.mass = cell.mass - lift;
             if (lift > 0.35 && rand01(seed_base + 15u) < 0.40) {
                 let vx = u.blow_gust_dir * (380.0 + rand01(seed_base + 16u) * 260.0);
@@ -395,7 +715,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let h_l = l1_m - bed_l;
     let h_r = r1_m - bed_r;
 
-    // Agitation liquefies angle of repose (`repose * 0.35`)
+    // Agitation liquefies angle of repose (`repose * 0.35`).
     let agi_liquefy = mix(1.0, 0.35, clamp(lm.agitation, 0.0, 1.0));
     let base_repose = col_w * mix(1.05, 0.35, clamp(u.avalanche_rate * 0.45, 0.0, 0.88));
     let cling_cap = col_w * CLING_SLOPE;
@@ -419,7 +739,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         delta_m = delta_m + (h_r - h_here - repose_thresh) * av_k;
     }
 
-    // Wind advection + crest erosion
+    // Wind advection + crest erosion.
     let gust = select(1.0, 1.0 + u.gustiness * 0.55 * sin(u.time * 0.9 + world_x * 0.005), u.wind_gust_enabled != 0u);
     let wind_x = u.wind_vec.x * gust;
     if (abs(wind_x) > 10.0) {
@@ -439,8 +759,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 delta_m = delta_m - base_mass * flow;
             }
         }
-        if (base_mass > 2.0 * u.scale_factor && rand01(seed_base + 21u) < 0.025) {
-            let erode = min(base_mass * 0.08, (abs(wind_x) - 10.0) * 0.012 * u.dt * u.scale_factor);
+        if (base_mass > 2.0 * scale && rand01(seed_base + 21u) < 0.025) {
+            let erode = min(base_mass * 0.08, (abs(wind_x) - 10.0) * 0.012 * u.dt * scale);
             delta_m = delta_m - erode;
             if (erode > 0.04) {
                 push_spawn(vec2<f32>(world_x, world_y - base_mass), vec2<f32>(wind_x * 1.1, -14.0), 0.85, 0u, slot);
@@ -491,8 +811,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // Gentle melting
-    let melted = min(cell.mass, u.melt_rate * 0.12 * u.scale_factor * u.dt);
+    // Gentle melting.
+    let melted = min(cell.mass, u.melt_rate * 0.12 * scale * u.dt);
     cell.mass = clamp(cell.mass - melted, 0.0, lm.max_drift_px);
     cell.wetness = clamp(cell.wetness * (1.0 - u.dt * 0.20) + melted * 1.2 + u.accumulation_rate * 0.05 * u.dt, 0.0, 1.0);
 
@@ -500,16 +820,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ---------------------------------------------------------------------------
-// Snowball mass edits (Wave 2 wiring; not used by the existing `main` pipeline).
-//
-// Interface (must be mirrored by `snowball.rs::GpuSnowballImpulse`):
-//   group 0 -> the normal ledge bindings used above (`ledge_metas`, `ledge_out`)
-//   group 1 -> binding 0: storage<read> array<SnowballImpulse>
-//              binding 1: uniform SnowballImpulseHeader { count, _pad[3] }
-//
-// Dispatch AFTER `main`: (ceil(MAX_LEDGE_COLS / 64), 256, 1). Each impulse is a
-// Gaussian carve/deposit around `world_x` in the target slot. `delta_mass` is in
-// physical pixels of drift height; `< 0` scoops a snowball, `> 0` adds snow.
+// Snowball mass edits + snow presence bitset reduction.
+// Bound with a trimmed group 0 (`uniform`, `ledge_metas`, `ledge_out`) plus
+// group 1 (`snowball_impulses`, `snowball_header`, `snow_summary`) so total
+// storage buffers stay <= 4 (well below the 8-buffer WebGPU default limit).
 // ---------------------------------------------------------------------------
 
 struct SnowballImpulse {

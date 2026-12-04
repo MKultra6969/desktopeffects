@@ -28,13 +28,20 @@ pub const LEDGE_FLAG_SCRAPE_RIGHT: u32 = 1 << 6;
 pub const LEDGE_FLAG_ACTIVE: u32 = 1 << 7;
 pub const LEDGE_FLAG_IS_PANEL: u32 = 1 << 8;
 
-const TRACK_TIME_SECS: f32 = 0.05;
-const JUMP_SPEED_PX_S: f32 = 4500.0;
+const JUMP_SPEED_PX_S: f32 = 9000.0;
+const JUMP_MIN_DIST_PX: f32 = 360.0;
 const GRAVITY_PX_S2: f32 = 980.0;
-const GRIP: f32 = 0.55;
-const SLIP_DAMPING: f32 = 5.5;
-const ADHESION_PX_S2: f32 = 1600.0;
-const BREAK_LIFT_PX: f32 = 8.0;
+const GRIP: f32 = 1.6;
+const KINETIC_GRIP_RATIO: f32 = 0.72;
+const SLIP_DAMPING: f32 = 5.0;
+const ADHESION_PX_S2: f32 = 1400.0;
+/// Cohesive lift threshold (logical px) matching `composite.wgsl`'s existing drift scan window
+/// (zero extra fullscreen scan cost) before handing off cleanly into free-falling `SnowSlab`s.
+pub const DETACH_SLAB_LIFT_PX: f32 = 8.0;
+/// Short hold bridging a single 16..20 ms compositor tick on high-refresh displays without lag.
+const POS_STALE_HOLD_SECS: f32 = 0.024;
+const SHAKE_MIN_VEL_PX_S: f32 = 160.0;
+const REVERSAL_WINDOW_SECS: f32 = 0.35;
 const AGITATION_TAU_SECS: f32 = 0.35;
 const PARKING_GRACE_SECS: f32 = 0.25;
 const REGROWTH_SECS: f32 = 0.40;
@@ -94,17 +101,26 @@ struct LedgeState {
     z_rank: u32,
     raw_pos: Vec2,
     raw_size: Vec2,
-    track_pos: Vec2,
-    track_vel: Vec2,
-    prev_track_vel: Vec2,
+    last_distinct_pos: Vec2,
+    pos_stale_secs: f32,
+    smooth_vel: Vec2,
+    smooth_acc: Vec2,
     offset: Vec2,
     offset_vel: Vec2,
+    /// True while the intact snowcap has unstuck vertically and is free-falling under gravity.
+    airborne: bool,
+    /// World logical Y of the hovering snowcap base while `airborne == true`.
+    cap_world_y: f32,
+    /// World logical velocity of the hovering snowcap while `airborne == true`.
+    cap_vel: Vec2,
     resize_drift_px: f32,
     swing_dir: Vec2,
+    /// Counts down after a first velocity reversal; a second reversal within the window
+    /// confirms oscillatory shaking rather than a single normal drag-and-stop.
+    reversal_timer: f32,
     agitation: f32,
     shake_intensity: f32,
     regrowth_t: f32,
-    was_resting: bool,
     is_panel: bool,
     is_fullscreen: bool,
     is_maximized: bool,
@@ -130,6 +146,8 @@ pub struct LedgeStepOutput {
     pub deltas: Vec<GpuWindowDelta>,
     pub mask_dirty: bool,
     pub any_interactive: bool,
+    /// True when any window detached or shed cohesive snow slabs this frame.
+    pub any_slabs_emitted: bool,
 }
 
 /// Maps a 64-bit platform window ID into a non-reserved 32-bit GPU owner ID (`1..=0xFFFFFFFE`).
@@ -336,6 +354,7 @@ impl LedgeTracker {
         let mut metas = vec![GpuLedgeMeta::default(); MAX_LEDGE_SLOTS];
         let mut deltas = Vec::with_capacity(16);
         let mut any_interactive = false;
+        let mut any_slabs_emitted = false;
 
         for w in visible_sorted {
             let oid = window_owner_id(w.id);
@@ -359,20 +378,26 @@ impl LedgeTracker {
                 existing
             } else if let Some(parked) = self.parked.remove(&oid) {
                 let mut s = parked.state;
-                s.was_resting = true;
+                s.airborne = false;
+                s.reversal_timer = 0.0;
+                s.pos_stale_secs = POS_STALE_HOLD_SECS;
                 s
             } else if let Some(dormant) = self.dormant.remove(&oid) {
                 let mut s = dormant.state;
                 s.raw_pos = cur_pos;
                 s.raw_size = cur_size;
-                s.track_pos = cur_pos;
-                s.track_vel = Vec2::ZERO;
-                s.prev_track_vel = Vec2::ZERO;
+                s.last_distinct_pos = cur_pos;
+                s.pos_stale_secs = POS_STALE_HOLD_SECS;
+                s.smooth_vel = Vec2::ZERO;
+                s.smooth_acc = Vec2::ZERO;
                 s.offset = Vec2::ZERO;
                 s.offset_vel = Vec2::ZERO;
+                s.airborne = false;
+                s.cap_world_y = cur_pos.y;
+                s.cap_vel = Vec2::ZERO;
+                s.reversal_timer = 0.0;
                 s.agitation = 0.0;
                 s.regrowth_t = 0.0;
-                s.was_resting = true;
                 mask_dirty = true;
                 s
             } else {
@@ -385,17 +410,21 @@ impl LedgeTracker {
                     z_rank: 0,
                     raw_pos: cur_pos,
                     raw_size: cur_size,
-                    track_pos: cur_pos,
-                    track_vel: Vec2::ZERO,
-                    prev_track_vel: Vec2::ZERO,
+                    last_distinct_pos: cur_pos,
+                    pos_stale_secs: POS_STALE_HOLD_SECS,
+                    smooth_vel: Vec2::ZERO,
+                    smooth_acc: Vec2::ZERO,
                     offset: Vec2::ZERO,
                     offset_vel: Vec2::ZERO,
+                    airborne: false,
+                    cap_world_y: cur_pos.y,
+                    cap_vel: Vec2::ZERO,
                     resize_drift_px: 0.0,
                     swing_dir: Vec2::ZERO,
+                    reversal_timer: 0.0,
                     agitation: 0.0,
                     shake_intensity: 0.0,
                     regrowth_t: REGROWTH_SECS,
-                    was_resting: true,
                     is_panel: w.is_desktop_or_panel,
                     is_fullscreen: w.is_fullscreen,
                     is_maximized: w.is_maximized,
@@ -424,7 +453,14 @@ impl LedgeTracker {
             let prev_raw = st.raw_pos;
             let width_changed = (cur_size.x - st.raw_size.x).abs() > 0.5;
             let height_changed = (cur_size.y - st.raw_size.y).abs() > 0.5;
+            let width_shrank = cur_size.x + 0.5 < st.raw_size.x;
             let mut col_shift: i32 = 0;
+
+            // Emission transform (overridden on BREAK_LOOSE / TELEPORTED so detached
+            // snow slabs spawn at the exact hovering or pre-jump world coordinates & velocity).
+            let mut emit_origin = cur_pos;
+            let emit_offset;
+            let emit_vel;
 
             if width_changed || height_changed {
                 // Resize: keep snow stationary in world space via subpixel drift + column shift.
@@ -435,122 +471,249 @@ impl LedgeTracker {
                     col_shift -= shift;
                     st.resize_drift_px -= (shift as f32) * col_width_logical;
                 }
-                st.track_pos = cur_pos;
-                st.track_vel = Vec2::ZERO;
-                st.prev_track_vel = Vec2::ZERO;
+                if width_shrank || col_shift != 0 {
+                    any_slabs_emitted = true;
+                }
+                st.last_distinct_pos = cur_pos;
+                st.pos_stale_secs = POS_STALE_HOLD_SECS;
+                st.smooth_vel = Vec2::ZERO;
+                st.smooth_acc = Vec2::ZERO;
+                st.airborne = false;
+                st.offset = Vec2::ZERO;
+                st.offset_vel = Vec2::ZERO;
+                st.cap_world_y = cur_pos.y;
+                st.cap_vel = Vec2::ZERO;
+                st.reversal_timer = 0.0;
                 st.raw_pos = cur_pos;
                 st.raw_size = cur_size;
-                st.was_resting = true;
                 mask_dirty = true;
+                emit_origin = cur_pos;
+                emit_offset = Vec2::ZERO;
+                emit_vel = Vec2::ZERO;
             } else {
                 let raw_delta = cur_pos - st.raw_pos;
-                let track_err = cur_pos - st.track_pos;
                 let inst_speed = raw_delta.length() / dt;
 
-                if inst_speed > JUMP_SPEED_PX_S && raw_delta.length() > 160.0 {
-                    // Teleport / snap / tile: reset cap cleanly instead of streaking across screen.
+                if inst_speed > JUMP_SPEED_PX_S && raw_delta.length() > JUMP_MIN_DIST_PX {
+                    // Teleport / snap / tile: drop cohesive snow slabs at the window's PREVIOUS
+                    // world location instead of streaking across the screen or erasing them.
                     flags |= LEDGE_FLAG_TELEPORTED;
-                    st.track_pos = cur_pos;
-                    st.track_vel = Vec2::ZERO;
-                    st.prev_track_vel = Vec2::ZERO;
+                    emit_origin = prev_raw;
+                    emit_offset = st.offset;
+                    emit_vel = if st.airborne {
+                        st.cap_vel
+                    } else {
+                        st.smooth_vel * 0.25
+                    };
+                    st.last_distinct_pos = cur_pos;
+                    st.pos_stale_secs = POS_STALE_HOLD_SECS;
+                    st.smooth_vel = Vec2::ZERO;
+                    st.smooth_acc = Vec2::ZERO;
                     st.offset = Vec2::ZERO;
                     st.offset_vel = Vec2::ZERO;
+                    st.airborne = false;
+                    st.cap_world_y = cur_pos.y;
+                    st.cap_vel = Vec2::ZERO;
+                    st.reversal_timer = 0.0;
                     st.agitation = 0.0;
                     st.shake_intensity = 0.0;
-                    st.was_resting = true;
                     mask_dirty = true;
+                    any_slabs_emitted = true;
                 } else {
-                    // Smooth damp tracking strictly for jitter-free velocity/acceleration.
-                    // The visual window anchor itself stays locked to `cur_pos` (zero drag lag!).
-                    if st.was_resting && track_err.length() > 0.25 {
-                        st.track_vel = track_err / dt;
-                        st.prev_track_vel = st.track_vel;
-                        st.was_resting = false;
-                    }
-
-                    let prev_vel = st.track_vel;
-                    let new_track = smooth_damp_vec2(
-                        st.track_pos,
-                        cur_pos,
-                        &mut st.track_vel,
-                        TRACK_TIME_SECS,
-                        dt,
-                    );
-                    if (new_track - st.track_pos).length() < 0.02 && track_err.length() < 0.1 {
-                        st.track_pos = cur_pos;
-                        st.track_vel = Vec2::ZERO;
-                        st.was_resting = true;
-                    } else {
-                        st.track_pos = new_track;
-                        any_interactive = true;
-                    }
-
-                    let acc = (st.track_vel - prev_vel) / dt;
-                    st.prev_track_vel = prev_vel;
-
-                    // Oscillatory shake detection (direction reversal of acceleration)
-                    let acc_mag = acc.length();
-                    if acc_mag > 140.0 {
-                        let dir = acc / acc_mag;
-                        if st.swing_dir.length_squared() > 0.5 && dir.dot(st.swing_dir) < -0.10 {
-                            st.agitation = (st.agitation
-                                + (acc_mag / 1100.0) * shake_sensitivity)
-                                .min(4.0);
+                    // Staircase-proof velocity & acceleration tracking: measures velocity across
+                    // the real elapsed time between compositor snapshots (`accum_dt`) and holds
+                    // velocity steady during the 16..33 ms gap between snapshots so high-refresh
+                    // monitors (120..240 Hz) never suffer phantom acceleration spikes or jitter.
+                    let moved_delta = cur_pos - st.last_distinct_pos;
+                    let prev_vel = st.smooth_vel;
+                    if moved_delta.length_squared() > 0.01 {
+                        // When actively moving between compositor ticks, divide by the real
+                        // elapsed time since the previous snapshot (`pos_stale_secs + dt`).
+                        // After a genuine rest (`> POS_STALE_HOLD_SECS`), don't dilute the first
+                        // drag frame by seconds of idle time, and seed gentle drag starts so
+                        // calm 300 px/s dragging never produces a startup acceleration spike.
+                        let was_idle = st.pos_stale_secs >= POS_STALE_HOLD_SECS;
+                        let accum_dt = if was_idle {
+                            dt.max(0.016)
+                        } else {
+                            (st.pos_stale_secs + dt).max(0.012)
+                        };
+                        let inst_vel = (moved_delta / accum_dt).clamp_length_max(6000.0);
+                        if was_idle && inst_vel.length() <= 450.0 {
+                            st.smooth_vel = inst_vel;
+                            st.smooth_acc = Vec2::ZERO;
+                        } else {
+                            let vel_blend = (1.0 - (-accum_dt / 0.026).exp()).clamp(0.32, 0.90);
+                            st.smooth_vel = st.smooth_vel.lerp(inst_vel, vel_blend);
+                            let inst_acc =
+                                ((st.smooth_vel - prev_vel) / accum_dt).clamp_length_max(12_000.0);
+                            st.smooth_acc = st.smooth_acc.lerp(inst_acc, 0.45);
                         }
-                        st.swing_dir = dir;
+                        st.last_distinct_pos = cur_pos;
+                        st.pos_stale_secs = 0.0;
+                        any_interactive = true;
+                    } else {
+                        st.pos_stale_secs += dt;
+                        if st.pos_stale_secs <= POS_STALE_HOLD_SECS {
+                            st.smooth_acc *= (-dt * 16.0).exp();
+                            if st.smooth_vel.length_squared() > 1.0 {
+                                any_interactive = true;
+                            }
+                        } else {
+                            st.smooth_vel *= (-dt * 24.0).exp();
+                            if st.smooth_vel.length() < 2.0 {
+                                st.smooth_vel = Vec2::ZERO;
+                            } else {
+                                any_interactive = true;
+                            }
+                            let inst_acc =
+                                ((st.smooth_vel - prev_vel) / dt).clamp_length_max(12_000.0);
+                            st.smooth_acc = st.smooth_acc.lerp(inst_acc, 0.40);
+                            if st.smooth_vel == Vec2::ZERO {
+                                st.smooth_acc *= (-dt * 24.0).exp();
+                            }
+                        }
+                    }
+
+                    let acc = st.smooth_acc;
+
+                    // Oscillatory shake detection on *velocity* direction reversals:
+                    // a single linear drag-and-stop never reverses velocity, so it NEVER
+                    // falsely crumbles the snowcap; true back-and-forth shaking does.
+                    st.reversal_timer = (st.reversal_timer - dt).max(0.0);
+                    let acc_mag = acc.length();
+                    let vel_speed = st.smooth_vel.length();
+                    if vel_speed > SHAKE_MIN_VEL_PX_S {
+                        let v_dir = st.smooth_vel / vel_speed;
+                        if st.swing_dir.length_squared() > 0.5 && v_dir.dot(st.swing_dir) < -0.45 {
+                            if st.reversal_timer > 0.0 {
+                                let impulse =
+                                    ((acc_mag / 1400.0).max(vel_speed / 260.0)) * shake_sensitivity;
+                                st.agitation = (st.agitation + impulse).min(4.0);
+                            }
+                            st.reversal_timer = REVERSAL_WINDOW_SECS;
+                            st.swing_dir = v_dir;
+                        } else if st.swing_dir.length_squared() < 0.5 {
+                            st.swing_dir = v_dir;
+                        }
+                    } else if st.reversal_timer <= 0.0 {
+                        st.swing_dir = Vec2::ZERO;
                     }
                     st.agitation *= (-dt / AGITATION_TAU_SECS).exp();
                     if st.agitation < 0.01 {
                         st.agitation = 0.0;
                     }
+                    if st.agitation > 0.35 {
+                        any_slabs_emitted = true;
+                    }
                     st.shake_intensity = (st.agitation * 1.4
-                        + (acc_mag / 12_000.0) * shake_sensitivity)
+                        + (acc_mag / 14_000.0) * shake_sensitivity)
                         .clamp(0.0, 4.0);
 
-                    // Rigid-body snowcap inertia (GRIP/SLIP + ADHESION/BREAK_LIFT)
+                    // Rigid-body snowcap inertia & world-space free-fall detachment
                     let sens = shake_sensitivity.max(0.15);
                     let eff_grip = GRIP / sens;
                     let eff_adhesion = ADHESION_PX_S2 / sens;
-                    let pressure = (GRAVITY_PX_S2 - acc.y.min(0.0)).max(200.0);
-                    let inert_x = -acc.x;
-                    if inert_x.abs() > eff_grip * pressure {
-                        let excess = inert_x - inert_x.signum() * eff_grip * pressure;
-                        st.offset_vel.x += excess * 0.45 * dt;
-                    } else {
-                        st.offset_vel.x *= (-dt * SLIP_DAMPING).exp();
-                        // Gently recenter residual subpixel offset when resting
-                        st.offset.x *= (-dt * 2.5).exp();
-                    }
-                    st.offset.x += st.offset_vel.x * dt;
 
-                    let slide_cols = (st.offset.x / col_width_logical).trunc() as i32;
-                    if slide_cols != 0 {
-                        col_shift += slide_cols;
-                        st.offset.x -= (slide_cols as f32) * col_width_logical;
-                    }
-                    st.offset.x = st.offset.x.clamp(-col_width_logical, col_width_logical);
-                    if st.offset.x.abs() > 0.02 || st.offset_vel.x.abs() > 1.0 {
+                    if st.airborne {
+                        // Free-falling intact snowcap chasing the window under true gravity.
+                        // Keep `offset.x` within subpixel bounds so `fs_drifts` never clips at
+                        // the side edge while hovering.
+                        st.cap_vel.y = (st.cap_vel.y + GRAVITY_PX_S2 * dt).min(640.0);
+                        st.cap_vel.x *= (-dt * 1.6).exp();
+                        st.cap_world_y += st.cap_vel.y * dt;
+
+                        st.offset.y = cur_pos.y - st.cap_world_y;
+                        st.offset.x *= (-dt * 4.0).exp();
                         any_interactive = true;
-                    }
 
-                    // Vertical detachment & break-off
-                    let downward_pull = acc.y - (GRAVITY_PX_S2 + eff_adhesion);
-                    if downward_pull > 0.0 {
-                        st.offset_vel.y += downward_pull * dt;
+                        if st.offset.y <= 0.0 {
+                            // Caught up and landed softly back on top of the window!
+                            st.offset.y = 0.0;
+                            st.airborne = false;
+                            st.cap_world_y = cur_pos.y;
+                            st.offset_vel = Vec2::ZERO;
+                            emit_offset = st.offset;
+                            emit_vel = st.smooth_vel;
+                        } else if st.offset.y > DETACH_SLAB_LIFT_PX {
+                            // Window pulled away far enough: hand off seamlessly into cohesive
+                            // free-falling `SnowSlab` bodies at exact hovering Y & velocity!
+                            flags |= LEDGE_FLAG_BREAK_LOOSE;
+                            emit_origin = cur_pos;
+                            emit_offset = Vec2::new(0.0, st.offset.y);
+                            emit_vel = Vec2::new(st.cap_vel.x * 0.20, st.cap_vel.y);
+                            st.airborne = false;
+                            st.offset = Vec2::ZERO;
+                            st.offset_vel = Vec2::ZERO;
+                            st.cap_world_y = cur_pos.y;
+                            st.cap_vel = Vec2::ZERO;
+                            any_slabs_emitted = true;
+                        } else {
+                            emit_offset = st.offset;
+                            emit_vel = st.cap_vel;
+                        }
                     } else {
-                        st.offset_vel.y -= (GRAVITY_PX_S2 * 1.6) * dt;
-                    }
-                    st.offset.y = (st.offset.y + st.offset_vel.y * dt).max(0.0);
-                    if st.offset.y == 0.0 {
-                        st.offset_vel.y = st.offset_vel.y.max(0.0);
-                    } else {
-                        any_interactive = true;
-                    }
+                        // Attached to window top: horizontal static/kinetic friction + vertical lift test.
+                        let pressure = (GRAVITY_PX_S2 - acc.y).max(160.0);
+                        let inert_x = -acc.x;
+                        let static_thresh = eff_grip * pressure;
+                        if inert_x.abs() > static_thresh {
+                            let kinetic_thresh = static_thresh * KINETIC_GRIP_RATIO;
+                            let excess = inert_x - inert_x.signum() * kinetic_thresh;
+                            st.offset_vel.x += excess * 0.45 * dt;
+                        } else {
+                            st.offset_vel.x *= (-dt * SLIP_DAMPING).exp();
+                            if st.offset_vel.x.abs() < 4.0 {
+                                st.offset.x *= (-dt * 3.5).exp();
+                            }
+                        }
+                        st.offset.x += st.offset_vel.x * dt;
 
-                    if st.offset.y > BREAK_LIFT_PX {
-                        flags |= LEDGE_FLAG_BREAK_LOOSE;
-                        st.offset = Vec2::ZERO;
-                        st.offset_vel = Vec2::ZERO;
+                        let slide_cols = (st.offset.x / col_width_logical).trunc() as i32;
+                        if slide_cols != 0 {
+                            col_shift += slide_cols;
+                            st.offset.x -= (slide_cols as f32) * col_width_logical;
+                            any_slabs_emitted = true;
+                        }
+                        st.offset.x = st.offset.x.clamp(-col_width_logical, col_width_logical);
+                        if st.offset.x.abs() > 0.02 || st.offset_vel.x.abs() > 1.0 {
+                            any_interactive = true;
+                        }
+
+                        // Check vertical unsticking when window accelerates downward faster than g + adhesion.
+                        let downward_pull = acc.y - (GRAVITY_PX_S2 + eff_adhesion);
+                        if downward_pull > 0.0 && raw_delta.y > 0.25 {
+                            st.airborne = true;
+                            st.cap_vel = Vec2::new(
+                                prev_vel.x * 0.25,
+                                (prev_vel.y.max(0.0) * 0.35 + GRAVITY_PX_S2 * dt).min(640.0),
+                            );
+                            st.cap_world_y = prev_raw.y + st.cap_vel.y * dt;
+                            st.offset.y = (cur_pos.y - st.cap_world_y).max(0.5);
+                            st.offset.x = 0.0;
+                            any_interactive = true;
+                            if st.offset.y > DETACH_SLAB_LIFT_PX {
+                                flags |= LEDGE_FLAG_BREAK_LOOSE;
+                                emit_origin = cur_pos;
+                                emit_offset = Vec2::new(0.0, st.offset.y);
+                                emit_vel = st.cap_vel;
+                                st.airborne = false;
+                                st.offset = Vec2::ZERO;
+                                st.offset_vel = Vec2::ZERO;
+                                st.cap_world_y = cur_pos.y;
+                                st.cap_vel = Vec2::ZERO;
+                                any_slabs_emitted = true;
+                            } else {
+                                emit_offset = st.offset;
+                                emit_vel = st.cap_vel;
+                            }
+                        } else {
+                            st.offset.y = 0.0;
+                            st.offset_vel.y = 0.0;
+                            st.cap_world_y = cur_pos.y;
+                            emit_offset = st.offset;
+                            emit_vel = st.smooth_vel + st.offset_vel;
+                        }
                     }
                 }
                 st.raw_pos = cur_pos;
@@ -565,6 +728,7 @@ impl LedgeTracker {
                 if over_cols > 0 {
                     flags |= LEDGE_FLAG_SCRAPE_LEFT;
                     scrape_cols = over_cols.min(col_count / 2);
+                    any_slabs_emitted = true;
                 }
             } else if !has_right_neighbor
                 && cur_pos.x + cur_size.x > mon_logical_w
@@ -574,6 +738,7 @@ impl LedgeTracker {
                 if over_cols > 0 {
                     flags |= LEDGE_FLAG_SCRAPE_RIGHT;
                     scrape_cols = over_cols.min(col_count / 2);
+                    any_slabs_emitted = true;
                 }
             }
 
@@ -636,14 +801,14 @@ impl LedgeTracker {
                 });
             }
 
-            let combined_vel = (st.track_vel + st.offset_vel) * scale;
+            let combined_vel = emit_vel * scale;
             metas[st.slot_idx] = GpuLedgeMeta {
-                origin_x: min_x_phys,
-                origin_y: min_y_phys,
+                origin_x: emit_origin.x * scale,
+                origin_y: emit_origin.y * scale,
                 width_px: cur_size.x * scale,
                 col_width_px: col_width_logical * scale,
-                offset_x: st.offset.x * scale,
-                offset_y: st.offset.y * scale,
+                offset_x: emit_offset.x * scale,
+                offset_y: emit_offset.y * scale,
                 vel_x: combined_vel.x,
                 vel_y: combined_vel.y,
                 col_count,
@@ -652,7 +817,7 @@ impl LedgeTracker {
                 regrowth_alpha,
                 corner_radius_px: corner_phys,
                 scrape_cols,
-                // Upper 16 bits carry the window's mask rank so shed clumps/shard particles
+                // Upper 16 bits carry the window's mask rank so shed slabs/clumps/shard particles
                 // can be occluded by windows above their source.
                 flags: flags | (z_rank << 16),
                 max_drift_px: max_drift_px * scale,
@@ -684,15 +849,20 @@ impl LedgeTracker {
         for pid in expired_ids {
             if let Some(pk) = self.parked.remove(&pid) {
                 let (col_w_l, col_count) = col_width_for_logical_width(pk.state.raw_size.x);
+                let close_vel = if pk.state.airborne {
+                    pk.state.cap_vel
+                } else {
+                    pk.state.smooth_vel * 0.30
+                };
                 metas[pk.state.slot_idx] = GpuLedgeMeta {
-                    origin_x: pk.state.track_pos.x * scale,
-                    origin_y: pk.state.track_pos.y * scale,
+                    origin_x: pk.state.raw_pos.x * scale,
+                    origin_y: pk.state.raw_pos.y * scale,
                     width_px: pk.state.raw_size.x * scale,
                     col_width_px: col_w_l * scale,
                     offset_x: pk.state.offset.x * scale,
                     offset_y: pk.state.offset.y * scale,
-                    vel_x: pk.state.track_vel.x * scale,
-                    vel_y: pk.state.track_vel.y * scale,
+                    vel_x: close_vel.x * scale,
+                    vel_y: close_vel.y * scale,
                     col_count,
                     col_shift: 0,
                     agitation: 0.0,
@@ -717,6 +887,7 @@ impl LedgeTracker {
                 });
                 self.free_slots.push(pk.state.slot_idx);
                 any_interactive = true;
+                any_slabs_emitted = true;
             }
         }
 
@@ -754,6 +925,7 @@ impl LedgeTracker {
             deltas,
             mask_dirty,
             any_interactive,
+            any_slabs_emitted,
         }
     }
 }
@@ -989,9 +1161,266 @@ mod tests {
         for _ in 0..6 {
             let out_burst = tracker.step(&mon, std::slice::from_ref(&mon), &[], 0.05, 1.0, true, 6.0, 26.0, 3.0);
             if (out_burst.ledge_metas[slot].flags & LEDGE_FLAG_CLOSE_BURST) != 0 {
+                assert!(out_burst.any_slabs_emitted);
                 return;
             }
         }
         panic!("expected close burst after parking grace elapsed");
+    }
+
+    #[test]
+    fn single_linear_drag_and_stop_does_not_trigger_agitation() {
+        let mon = test_monitor();
+        let mut tracker = LedgeTracker::new();
+        let mut x = 200;
+        let _ = tracker.step(
+            &mon,
+            std::slice::from_ref(&mon),
+            &[win(11, x, 200, 480, 320)],
+            0.016,
+            1.0,
+            true,
+            6.0,
+            26.0,
+            3.0,
+        );
+        let slot = tracker.active.get(&window_owner_id(11)).unwrap().slot_idx;
+
+        // Smooth linear drag to the right, then stop cleanly (only 1 reversal: start -> stop).
+        for frame in 0..24 {
+            if frame < 14 {
+                x += 12;
+            }
+            let out = tracker.step(
+                &mon,
+                std::slice::from_ref(&mon),
+                &[win(11, x, 200, 480, 320)],
+                0.016,
+                1.0,
+                true,
+                6.0,
+                26.0,
+                3.0,
+            );
+            assert_eq!(
+                out.ledge_metas[slot].flags & LEDGE_FLAG_BREAK_LOOSE,
+                0,
+                "horizontal drag must not break cap loose vertically"
+            );
+            assert_eq!(
+                out.ledge_metas[slot].agitation, 0.0,
+                "single start-and-stop drag must not falsely trigger shake agitation (frame {frame})"
+            );
+        }
+    }
+
+    #[test]
+    fn downward_yank_hovers_then_hands_off_with_exact_offset_and_velocity() {
+        let mon = test_monitor();
+        let mut tracker = LedgeTracker::new();
+        let mut y = 120;
+        let _ = tracker.step(
+            &mon,
+            std::slice::from_ref(&mon),
+            &[win(22, 300, y, 480, 300)],
+            0.016,
+            1.0,
+            true,
+            6.0,
+            26.0,
+            3.0,
+        );
+        let slot = tracker.active.get(&window_owner_id(22)).unwrap().slot_idx;
+
+        let mut saw_hover = false;
+        let mut saw_handoff = false;
+        for step in 0..16 {
+            y += if step == 0 { 8 } else { 14 }; // brisk downward pull ramping past gravity
+            let out = tracker.step(
+                &mon,
+                std::slice::from_ref(&mon),
+                &[win(22, 300, y, 480, 300)],
+                0.016,
+                1.0,
+                true,
+                6.0,
+                26.0,
+                3.0,
+            );
+            let m = out.ledge_metas[slot];
+            if (m.flags & LEDGE_FLAG_BREAK_LOOSE) != 0 {
+                assert!(
+                    m.offset_y > DETACH_SLAB_LIFT_PX,
+                    "handoff frame must preserve hovering offset_y > {DETACH_SLAB_LIFT_PX}, got {}",
+                    m.offset_y
+                );
+                assert!(m.vel_y > 0.0, "handoff must preserve downward falling velocity");
+                assert!(out.any_slabs_emitted);
+                saw_handoff = true;
+                break;
+            } else if m.offset_y > 1.0 {
+                saw_hover = true;
+            }
+        }
+        assert!(saw_hover, "expected snowcap to visibly hover before slab handoff");
+        assert!(saw_handoff, "expected sustained downward yank to hand off into slabs");
+    }
+
+    #[test]
+    fn brief_downward_dip_lets_hovering_cap_land_back_intact() {
+        let mon = test_monitor();
+        let mut tracker = LedgeTracker::new();
+        let mut y = 120;
+        let _ = tracker.step(
+            &mon,
+            std::slice::from_ref(&mon),
+            &[win(33, 300, y, 480, 300)],
+            0.016,
+            1.0,
+            true,
+            6.0,
+            26.0,
+            3.0,
+        );
+        let slot = tracker.active.get(&window_owner_id(33)).unwrap().slot_idx;
+
+        // One quick 8px downward dip (hovers < DETACH_SLAB_LIFT_PX), then stop.
+        y += 8;
+        let out_dip = tracker.step(
+            &mon,
+            std::slice::from_ref(&mon),
+            &[win(33, 300, y, 480, 300)],
+            0.016,
+            1.0,
+            true,
+            6.0,
+            26.0,
+            3.0,
+        );
+        assert!(
+            out_dip.ledge_metas[slot].offset_y > 1.0,
+            "expected brief downward dip to lift cap off window"
+        );
+        assert_eq!(out_dip.ledge_metas[slot].flags & LEDGE_FLAG_BREAK_LOOSE, 0);
+
+        let mut landed = false;
+        for _ in 0..30 {
+            let out = tracker.step(
+                &mon,
+                std::slice::from_ref(&mon),
+                &[win(33, 300, y, 480, 300)],
+                0.016,
+                1.0,
+                true,
+                6.0,
+                26.0,
+                3.0,
+            );
+            assert_eq!(
+                out.ledge_metas[slot].flags & LEDGE_FLAG_BREAK_LOOSE,
+                0,
+                "hovering cap should settle back intact instead of shattering"
+            );
+            if out.ledge_metas[slot].offset_y == 0.0 {
+                landed = true;
+                break;
+            }
+        }
+        assert!(landed, "expected hovering cap to fall back onto window under gravity");
+    }
+
+    #[test]
+    fn teleport_emits_slabs_at_previous_window_origin() {
+        let mon = test_monitor();
+        let mut tracker = LedgeTracker::new();
+        let _ = tracker.step(
+            &mon,
+            std::slice::from_ref(&mon),
+            &[win(44, 120, 180, 400, 300)],
+            0.016,
+            1.0,
+            true,
+            6.0,
+            26.0,
+            3.0,
+        );
+        let slot = tracker.active.get(&window_owner_id(44)).unwrap().slot_idx;
+
+        // Snap instantaneously across the screen.
+        let out = tracker.step(
+            &mon,
+            std::slice::from_ref(&mon),
+            &[win(44, 920, 420, 400, 300)],
+            0.016,
+            1.0,
+            true,
+            6.0,
+            26.0,
+            3.0,
+        );
+        let m = out.ledge_metas[slot];
+        assert_ne!(m.flags & LEDGE_FLAG_TELEPORTED, 0);
+        assert!(out.any_slabs_emitted);
+        assert!(
+            (m.origin_x - 120.0).abs() < 1e-3 && (m.origin_y - 180.0).abs() < 1e-3,
+            "teleported snow slabs must drop from previous window origin (120, 180), got ({}, {})",
+            m.origin_x,
+            m.origin_y
+        );
+    }
+
+    #[test]
+    fn high_refresh_staircase_drag_never_jitters_or_false_detaches() {
+        // Simulate a 144 Hz display (dt = 7ms) receiving 60 Hz compositor window updates
+        // (cur_pos advances by +5px every 3rd frame -> steady ~240 px/s gentle diagonal drag).
+        let mon = test_monitor();
+        let mut tracker = LedgeTracker::new();
+        let mut x = 200;
+        let mut y = 120;
+        let _ = tracker.step(
+            &mon,
+            std::slice::from_ref(&mon),
+            &[win(55, x, y, 500, 320)],
+            0.007,
+            1.0,
+            true,
+            6.0,
+            26.0,
+            3.0,
+        );
+        let slot = tracker.active.get(&window_owner_id(55)).unwrap().slot_idx;
+
+        for frame in 0..60 {
+            if frame % 3 == 0 {
+                x += 5;
+                y += 5;
+            }
+            let out = tracker.step(
+                &mon,
+                std::slice::from_ref(&mon),
+                &[win(55, x, y, 500, 320)],
+                0.007,
+                1.0,
+                true,
+                6.0,
+                26.0,
+                3.0,
+            );
+            let m = out.ledge_metas[slot];
+            assert_eq!(
+                m.flags & LEDGE_FLAG_BREAK_LOOSE,
+                0,
+                "gentle 144Hz/60Hz staircase drag must never break loose (frame {frame})"
+            );
+            assert_eq!(
+                m.offset_y, 0.0,
+                "gentle 144Hz/60Hz staircase drag must never bounce offset_y (frame {frame}, got {})",
+                m.offset_y
+            );
+            assert_eq!(
+                m.agitation, 0.0,
+                "gentle 144Hz/60Hz staircase drag must never trigger agitation (frame {frame})"
+            );
+        }
     }
 }

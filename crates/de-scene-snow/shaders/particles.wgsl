@@ -126,6 +126,7 @@ struct SpawnCtrl {
 
 const MAX_LEDGE_COLS: u32 = 1024u;
 const FLOOR_LEDGE_SLOT: u32 = 255u;
+const BURST_PARTICLE_SLOTS: u32 = 2048u;
 const MASK_IS_SURFACE: u32 = 1u;
 const PARTICLE_ACTIVE: u32 = 1u;
 const PARTICLE_IS_SHARD: u32 = 2u;
@@ -380,22 +381,7 @@ fn map_spawn_flags(sp_flags: u32) -> u32 {
     return slot_bits | PARTICLE_ACTIVE;
 }
 
-fn respawn_particle(p: ptr<function, Particle>, rng: ptr<function, u32>, allow_burst_hijack: bool) {
-    var ticket: u32 = 0u;
-    if (allow_burst_hijack && try_claim_spawn(&ticket)) {
-        let sp = spawn_ring[ticket % u.spawn_capacity];
-        (*p).pos = sp.pos;
-        (*p).vel = sp.vel;
-        (*p).z_depth = mix(0.65, 1.0, rand01(rng));
-        (*p).size = sp.size;
-        (*p).rotation = rand01(rng) * 6.2831853;
-        (*p).spin = (rand01(rng) - 0.5) * 4.5;
-        (*p).style_id = rand01(rng);
-        (*p).life = 0.0;
-        (*p).flags = map_spawn_flags(sp.flags);
-        return;
-    }
-
+fn respawn_ambient_flake(p: ptr<function, Particle>, rng: ptr<function, u32>) {
     let rx = rand01(rng);
     let ry = rand01(rng);
     let rz = rand01(rng);
@@ -414,8 +400,36 @@ fn respawn_particle(p: ptr<function, Particle>, rng: ptr<function, u32>, allow_b
     (*p).vel = vec2<f32>(0.0, mix(42.0, 128.0, rz));
 }
 
+fn try_fill_burst_slot(p: ptr<function, Particle>, rng: ptr<function, u32>) -> bool {
+    var ticket: u32 = 0u;
+    if (try_claim_spawn(&ticket)) {
+        let sp = spawn_ring[ticket % u.spawn_capacity];
+        (*p).pos = sp.pos;
+        (*p).vel = sp.vel;
+        (*p).z_depth = mix(0.65, 1.0, rand01(rng));
+        (*p).size = sp.size;
+        (*p).rotation = rand01(rng) * 6.2831853;
+        (*p).spin = (rand01(rng) - 0.5) * 4.5;
+        (*p).style_id = rand01(rng);
+        (*p).life = 0.0;
+        (*p).flags = map_spawn_flags(sp.flags);
+        return true;
+    }
+    return false;
+}
+
+fn finish_particle(p: ptr<function, Particle>, rng: ptr<function, u32>, is_burst_slot: bool) {
+    if (is_burst_slot) {
+        if (!try_fill_burst_slot(p, rng)) {
+            (*p).flags = 0u;
+        }
+    } else {
+        respawn_ambient_flake(p, rng);
+    }
+}
+
 fn spawn_clump_impact_burst(pos: vec2<f32>, rng: ptr<function, u32>, scale: f32, slot_bits: u32) {
-    let count = 6u + (pcg_hash(*rng) % 4u);
+    let count = 3u + (pcg_hash(*rng) % 3u);
     for (var i: u32 = 0u; i < count; i = i + 1u) {
         let ang = -0.15 - rand01(rng) * 2.84;
         let spd = (45.0 + rand01(rng) * 115.0) * scale;
@@ -461,15 +475,30 @@ fn deposit_to_ledge(slot: u32, pos_x: f32, p_size: f32, accum_rate: f32, scale: 
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
-    if (idx >= u.active_particles) {
+    if (idx >= BURST_PARTICLE_SLOTS + u.active_particles) {
         return;
     }
 
+    let is_burst_slot = idx < BURST_PARTICLE_SLOTS;
     var p = particles[idx];
     var rng = p.seed ^ u.frame_seed ^ (idx * 1664525u + 1013904223u);
 
-    if ((p.flags & PARTICLE_ACTIVE) == 0u || u.screen_size.x <= 1.0 || u.screen_size.y <= 1.0) {
-        respawn_particle(&p, &rng, false);
+    if (u.screen_size.x <= 1.0 || u.screen_size.y <= 1.0) {
+        return;
+    }
+
+    if (is_burst_slot) {
+        // Dedicated burst/brush/dust/shard pool (`0..2048`): claims `spawn_ring` IMMEDIATELY
+        // with zero throttle and zero backlog, while ambient snowflakes are never touched.
+        if ((p.flags & PARTICLE_ACTIVE) == 0u) {
+            if (try_fill_burst_slot(&p, &rng)) {
+                p.seed = rng;
+                particles[idx] = p;
+            }
+            return;
+        }
+    } else if ((p.flags & PARTICLE_ACTIVE) == 0u) {
+        respawn_ambient_flake(&p, &rng);
         p.pos.y = rand01(&rng) * u.screen_size.y;
         p.seed = rng;
         particles[idx] = p;
@@ -481,32 +510,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    // Immediate burst spawn claiming for snappy reactions
-    let w_head = atomicLoad(&spawn_ctrl.write_head);
-    let r_head = atomicLoad(&spawn_ctrl.read_head);
-    if (w_head > r_head && ((idx ^ u.frame_seed) & 3u) == 0u) {
-        var ticket: u32 = 0u;
-        if (try_claim_spawn(&ticket)) {
-            let sp = spawn_ring[ticket % u.spawn_capacity];
-            p.pos = sp.pos;
-            p.vel = sp.vel;
-            p.z_depth = mix(0.65, 1.0, rand01(&rng));
-            p.size = sp.size;
-            p.rotation = rand01(&rng) * 6.2831853;
-            p.spin = (rand01(&rng) - 0.5) * 4.5;
-            p.style_id = rand01(&rng);
-            p.life = 0.0;
-            p.flags = map_spawn_flags(sp.flags);
+    let is_shard = (p.flags & PARTICLE_IS_SHARD) != 0u;
+    let is_clump = (p.flags & PARTICLE_IS_CLUMP) != 0u;
+    let is_dust = (p.flags & PARTICLE_IS_DUST) != 0u;
+    let is_plain = !is_shard && !is_clump && !is_dust;
+
+    // Recycle aging dust (or old clumps under heavy backlog) inside the burst pool
+    // immediately so `spawn_ring` NEVER accumulates a laggy FIFO queue behind the cursor.
+    if (is_burst_slot) {
+        let w_head = atomicLoad(&spawn_ctrl.write_head);
+        let r_head = atomicLoad(&spawn_ctrl.read_head);
+        let backlog = w_head - r_head;
+        let can_recycle = (is_dust && p.life > 0.25)
+            || (backlog > 128u && is_clump && p.life > 0.65);
+        if (w_head > r_head && can_recycle && try_fill_burst_slot(&p, &rng)) {
             p.seed = rng;
             particles[idx] = p;
             return;
         }
     }
 
-    let is_shard = (p.flags & PARTICLE_IS_SHARD) != 0u;
-    let is_clump = (p.flags & PARTICLE_IS_CLUMP) != 0u;
-    let is_dust = (p.flags & PARTICLE_IS_DUST) != 0u;
-    let is_plain = !is_shard && !is_clump && !is_dust;
     let logical_pos = p.pos / max(u.scale_factor, 0.25);
     var tilt_boost: f32 = 0.0;
 
@@ -586,7 +609,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Dust fades out smoothly after burst
     if (is_dust && p.life > 0.85) {
-        respawn_particle(&p, &rng, true);
+        finish_particle(&p, &rng, is_burst_slot);
         p.seed = rng;
         particles[idx] = p;
         return;
@@ -617,7 +640,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (u.accumulation_rate > 0.001) {
                         deposit_to_ledge(mask.slot_idx, p.pos.x, p.size * 1.15, u.accumulation_rate, u.scale_factor);
                     }
-                    respawn_particle(&p, &rng, true);
+                    finish_particle(&p, &rng, is_burst_slot);
                     p.seed = rng;
                     particles[idx] = p;
                     return;
@@ -658,7 +681,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
                     if (cur_mass < max_phys_drift && rand01(&rng) < stick_prob) {
                         deposit_to_ledge(slot, p.pos.x, p.size, u.accumulation_rate, u.scale_factor);
-                        respawn_particle(&p, &rng, true);
+                        finish_particle(&p, &rng, is_burst_slot);
                         p.seed = rng;
                         particles[idx] = p;
                         return;
@@ -668,11 +691,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    if (p.pos.y >= u.screen_size.y + 12.0) {
+    if (p.pos.y >= u.screen_size.y + 12.0 || (is_burst_slot && p.life > 8.0)) {
         if (is_clump && p.life > 0.12) {
+            if (u.accumulation_rate > 0.001) {
+                deposit_to_ledge(FLOOR_LEDGE_SLOT, p.pos.x, p.size * 1.15, u.accumulation_rate, u.scale_factor);
+            }
             spawn_clump_impact_burst(vec2<f32>(p.pos.x, u.screen_size.y - 2.0), &rng, u.scale_factor, p.flags & PARTICLE_SLOT_MASK);
         }
-        respawn_particle(&p, &rng, true);
+        finish_particle(&p, &rng, is_burst_slot);
     }
 
     p.seed = rng;

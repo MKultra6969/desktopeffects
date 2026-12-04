@@ -124,6 +124,7 @@ const MASK_IS_PANEL: u32 = 4u;
 const FLOOR_OWNER_ID: u32 = 0xFFFFFFFFu;
 const FLOOR_LEDGE_SLOT: u32 = 255u;
 const LEDGE_FLAG_IS_FLOOR: u32 = 16u;
+const PARTICLE_ACTIVE: u32 = 1u;
 const PARTICLE_IS_SHARD: u32 = 2u;
 const PARTICLE_IS_CLUMP: u32 = 4u;
 const PARTICLE_IS_DUST: u32 = 8u;
@@ -467,6 +468,11 @@ fn vs_flakes(
     );
 
     let p = particles[iid];
+    if ((p.flags & PARTICLE_ACTIVE) == 0u) {
+        var empty: FlakeVsOut;
+        empty.pos = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+        return empty;
+    }
     let corner = corners[vid];
     let is_plain = (p.flags & (PARTICLE_IS_SHARD | PARTICLE_IS_CLUMP | PARTICLE_IS_DUST)) == 0u;
 

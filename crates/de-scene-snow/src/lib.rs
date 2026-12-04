@@ -66,6 +66,8 @@ pub use snowball::{GpuSnowballSprite, SnowballSim};
 
 const WINDOW_MASK_WGSL: &str = include_str!("../shaders/window_mask.wgsl");
 const LEDGE_SIM_WGSL: &str = include_str!("../shaders/ledge_sim.wgsl");
+const SLAB_SIM_WGSL: &str = include_str!("../shaders/slab_sim.wgsl");
+const SLAB_RENDER_WGSL: &str = include_str!("../shaders/slab_render.wgsl");
 const PARTICLES_WGSL: &str = include_str!("../shaders/particles.wgsl");
 const COMPOSITE_WGSL: &str = include_str!("../shaders/composite.wgsl");
 const RAIN_STREAKS_WGSL: &str = include_str!("../shaders/rain_streaks.wgsl");
@@ -78,6 +80,8 @@ const CLICK_PARTICLES_WGSL: &str = include_str!("../shaders/click_particles.wgsl
 const DESKTOP_ICE_WGSL: &str = include_str!("../shaders/desktop_ice.wgsl");
 
 const MAX_GPU_WINDOWS: usize = 256;
+const MAX_SNOW_SLABS: usize = 2048;
+const BURST_PARTICLE_SLOTS: u32 = 2048;
 const SPAWN_RING_CAPACITY: u32 = 4096;
 const MAX_RAIN_STREAKS: usize = 4096;
 const MAX_GLASS_BLOBS: usize = 16384;
@@ -209,6 +213,28 @@ pub struct SpawnCtrl {
     pub write_head: u32,
     pub read_head: u32,
 }
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable, Debug, Default)]
+pub struct GpuSnowSlab {
+    pub pos: [f32; 2],
+    pub vel: [f32; 2],
+    pub half_size: [f32; 2],
+    pub mass: f32,
+    pub angle: f32,
+    pub ang_vel: f32,
+    pub age: f32,
+    pub seed: f32,
+    pub alpha: f32,
+    pub flags: u32,
+    pub slope: f32,
+    pub wetness: f32,
+    pub _pad0: u32,
+}
+
+const SLAB_POOL_HEADER_BYTES: u64 = 16;
+const SLAB_POOL_BYTES: u64 =
+    SLAB_POOL_HEADER_BYTES + (MAX_SNOW_SLABS * std::mem::size_of::<GpuSnowSlab>()) as u64;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -380,6 +406,7 @@ struct SnowGpuResources {
     _ledge_deposit_buf: Buffer,
     _spawn_ctrl_buf: Buffer,
     _spawn_ring_buf: Buffer,
+    _slab_pool_buf: Buffer,
     rain_uniform_buf: Buffer,
     rain_streak_buf: Buffer,
     glass_uniform_buf: Buffer,
@@ -426,6 +453,9 @@ struct SnowGpuResources {
     rain_field_sampler: Sampler,
     mask_bg: BindGroup,
     ledge_sim_bg: [BindGroup; 2],
+    ledge_edit_bg: [BindGroup; 2],
+    slab_sim_bg: BindGroup,
+    slab_render_bg: BindGroup,
     particles_bg: [BindGroup; 2],
     composite_bg: [BindGroup; 2],
     rain_streaks_bg: BindGroup,
@@ -439,6 +469,9 @@ struct SnowGpuResources {
 pub struct SnowMonitorScene {
     mask_bgl: BindGroupLayout,
     ledge_sim_bgl: BindGroupLayout,
+    ledge_edit_bgl: BindGroupLayout,
+    slab_sim_bgl: BindGroupLayout,
+    slab_render_bgl: BindGroupLayout,
     particles_bgl: BindGroupLayout,
     composite_bgl: BindGroupLayout,
     rain_streaks_bgl: BindGroupLayout,
@@ -454,6 +487,7 @@ pub struct SnowMonitorScene {
     snowball_impulse_bgl: BindGroupLayout,
     mask_pipeline: ComputePipeline,
     ledge_sim_pipeline: ComputePipeline,
+    slab_sim_pipeline: ComputePipeline,
     particles_pipeline: ComputePipeline,
     snowball_impulse_pipeline: ComputePipeline,
     snow_summary_pipeline: ComputePipeline,
@@ -470,6 +504,7 @@ pub struct SnowMonitorScene {
     click_particles_pipeline: RenderPipeline,
     atmosphere_pipeline: RenderPipeline,
     drifts_pipeline: RenderPipeline,
+    slab_render_pipeline: RenderPipeline,
     flakes_pipeline: RenderPipeline,
     rain_streaks_pipeline: RenderPipeline,
     rain_field_pipeline: RenderPipeline,
@@ -520,6 +555,7 @@ pub struct SnowMonitorScene {
     gust_timer: f32,
     interactive_hold_secs: f32,
     lively_hold_secs: f32,
+    slab_active_hold_secs: f32,
     prev_has_snow: Option<bool>,
 }
 
@@ -533,6 +569,14 @@ impl SnowMonitorScene {
         let ledge_sim_mod = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("snow-ledge-sim-wgsl"),
             source: ShaderSource::Wgsl(LEDGE_SIM_WGSL.into()),
+        });
+        let slab_sim_mod = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("snow-slab-sim-wgsl"),
+            source: ShaderSource::Wgsl(SLAB_SIM_WGSL.into()),
+        });
+        let slab_render_mod = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("snow-slab-render-wgsl"),
+            source: ShaderSource::Wgsl(SLAB_RENDER_WGSL.into()),
         });
         let particles_mod = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("snow-particles-wgsl"),
@@ -597,6 +641,39 @@ impl SnowMonitorScene {
                 storage_entry(4, ShaderStages::COMPUTE, false),
                 storage_entry(5, ShaderStages::COMPUTE, false),
                 storage_entry(6, ShaderStages::COMPUTE, false),
+                storage_entry(7, ShaderStages::COMPUTE, false),
+            ],
+        });
+        let ledge_edit_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("snow-ledge-edit-bgl"),
+            entries: &[
+                uniform_entry(0, ShaderStages::COMPUTE, std::mem::size_of::<SimUniforms>()),
+                storage_entry(1, ShaderStages::COMPUTE, true),
+                storage_entry(3, ShaderStages::COMPUTE, false),
+            ],
+        });
+        let slab_sim_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("snow-slab-sim-bgl"),
+            entries: &[
+                uniform_entry(0, ShaderStages::COMPUTE, std::mem::size_of::<SimUniforms>()),
+                storage_entry(1, ShaderStages::COMPUTE, false),
+                storage_entry(2, ShaderStages::COMPUTE, true),
+                storage_entry(3, ShaderStages::COMPUTE, true),
+                storage_entry(4, ShaderStages::COMPUTE, false),
+            ],
+        });
+        let slab_render_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("snow-slab-render-bgl"),
+            entries: &[
+                uniform_entry(
+                    0,
+                    ShaderStages::VERTEX_FRAGMENT,
+                    std::mem::size_of::<SimUniforms>(),
+                ),
+                storage_entry(1, ShaderStages::VERTEX, true),
+                storage_entry(2, ShaderStages::FRAGMENT, true),
+                storage_entry(3, ShaderStages::FRAGMENT, true),
+                storage_entry(4, ShaderStages::FRAGMENT, true),
             ],
         });
         let particles_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -792,6 +869,13 @@ impl SnowMonitorScene {
             &ledge_sim_mod,
             "main",
         );
+        let slab_sim_pipeline = create_compute_pipeline(
+            device,
+            "snow-slab-sim-pipeline",
+            &slab_sim_bgl,
+            &slab_sim_mod,
+            "main",
+        );
         let particles_pipeline = create_compute_pipeline(
             device,
             "snow-particles-pipeline",
@@ -802,7 +886,7 @@ impl SnowMonitorScene {
         let snowball_impulse_pipeline = create_compute_pipeline2(
             device,
             "snowball-impulse-pipeline",
-            &ledge_sim_bgl,
+            &ledge_edit_bgl,
             &snowball_impulse_bgl,
             &ledge_sim_mod,
             "cs_apply_snowball_impulses",
@@ -810,7 +894,7 @@ impl SnowMonitorScene {
         let snow_summary_pipeline = create_compute_pipeline2(
             device,
             "snow-summary-pipeline",
-            &ledge_sim_bgl,
+            &ledge_edit_bgl,
             &snowball_impulse_bgl,
             &ledge_sim_mod,
             "cs_write_snow_summary",
@@ -833,6 +917,16 @@ impl SnowMonitorScene {
             &composite_mod,
             "vs_drifts",
             "fs_drifts",
+            surface_format,
+            BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        );
+        let slab_render_pipeline = create_render_pipeline(
+            device,
+            "snow-slab-render-pipeline",
+            &slab_render_bgl,
+            &slab_render_mod,
+            "vs_slabs",
+            "fs_slabs",
             surface_format,
             BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
@@ -1012,6 +1106,9 @@ impl SnowMonitorScene {
         Self {
             mask_bgl,
             ledge_sim_bgl,
+            ledge_edit_bgl,
+            slab_sim_bgl,
+            slab_render_bgl,
             particles_bgl,
             composite_bgl,
             rain_streaks_bgl,
@@ -1027,6 +1124,7 @@ impl SnowMonitorScene {
             snowball_impulse_bgl,
             mask_pipeline,
             ledge_sim_pipeline,
+            slab_sim_pipeline,
             particles_pipeline,
             snowball_impulse_pipeline,
             snow_summary_pipeline,
@@ -1043,6 +1141,7 @@ impl SnowMonitorScene {
             click_particles_pipeline,
             atmosphere_pipeline,
             drifts_pipeline,
+            slab_render_pipeline,
             flakes_pipeline,
             rain_streaks_pipeline,
             rain_field_pipeline,
@@ -1093,6 +1192,7 @@ impl SnowMonitorScene {
             gust_timer: 0.0,
             interactive_hold_secs: 0.0,
             lively_hold_secs: 0.0,
+            slab_active_hold_secs: 0.0,
             prev_has_snow: None,
         }
     }
@@ -1218,7 +1318,8 @@ impl SnowMonitorScene {
         });
         let particle_buf = device.create_buffer(&BufferDescriptor {
             label: Some("snow-particles"),
-            size: (particle_cap as usize * std::mem::size_of::<Particle>()) as u64,
+            size: ((particle_cap + BURST_PARTICLE_SLOTS) as usize * std::mem::size_of::<Particle>())
+                as u64,
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1255,6 +1356,12 @@ impl SnowMonitorScene {
         let spawn_ring_buf = device.create_buffer(&BufferDescriptor {
             label: Some("snow-spawn-ring"),
             size: (SPAWN_RING_CAPACITY as usize * std::mem::size_of::<SpawnParticle>()) as u64,
+            usage: BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let slab_pool_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("snow-slab-pool"),
+            size: SLAB_POOL_BYTES,
             usage: BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
@@ -1518,6 +1625,7 @@ impl SnowMonitorScene {
                 &ledge_deposit_buf,
                 &spawn_ctrl_buf,
                 &spawn_ring_buf,
+                &slab_pool_buf,
             ),
             make_ledge_sim_bg(
                 device,
@@ -1529,8 +1637,80 @@ impl SnowMonitorScene {
                 &ledge_deposit_buf,
                 &spawn_ctrl_buf,
                 &spawn_ring_buf,
+                &slab_pool_buf,
             ),
         ];
+
+        let ledge_edit_bg = [
+            make_ledge_edit_bg(
+                device,
+                &self.ledge_edit_bgl,
+                &uniform_buf,
+                &ledge_meta_buf,
+                &ledge_b_buf,
+            ),
+            make_ledge_edit_bg(
+                device,
+                &self.ledge_edit_bgl,
+                &uniform_buf,
+                &ledge_meta_buf,
+                &ledge_a_buf,
+            ),
+        ];
+
+        let slab_sim_bg = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("snow-slab-sim-bg"),
+            layout: &self.slab_sim_bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: slab_pool_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: mask_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: ledge_meta_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: ledge_deposit_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let slab_render_bg = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("snow-slab-render-bg"),
+            layout: &self.slab_render_bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: slab_pool_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: mask_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: ledge_meta_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: garland_bulb_buf.as_entire_binding(),
+                },
+            ],
+        });
 
         let particles_bg = [
             make_particles_bg(
@@ -1783,6 +1963,7 @@ impl SnowMonitorScene {
             _ledge_deposit_buf: ledge_deposit_buf,
             _spawn_ctrl_buf: spawn_ctrl_buf,
             _spawn_ring_buf: spawn_ring_buf,
+            _slab_pool_buf: slab_pool_buf,
             rain_uniform_buf,
             rain_streak_buf,
             glass_uniform_buf,
@@ -1829,6 +2010,9 @@ impl SnowMonitorScene {
             rain_field_sampler,
             mask_bg,
             ledge_sim_bg,
+            ledge_edit_bg,
+            slab_sim_bg,
+            slab_render_bg,
             particles_bg,
             composite_bg,
             rain_streaks_bg,
@@ -1954,6 +2138,7 @@ impl OverlaySceneRenderer for SnowMonitorScene {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         self.interactive_hold_secs = (self.interactive_hold_secs - ctx.dt_secs).max(0.0);
         self.lively_hold_secs = (self.lively_hold_secs - ctx.dt_secs).max(0.0);
+        self.slab_active_hold_secs = (self.slab_active_hold_secs - ctx.dt_secs).max(0.0);
 
         if self.last_hour_check.elapsed().as_secs() >= 5 {
             self.cached_hour = local_hour_of_day();
@@ -2144,6 +2329,11 @@ impl OverlaySceneRenderer for SnowMonitorScene {
 
         if ledge_out.any_interactive {
             self.interactive_hold_secs = self.interactive_hold_secs.max(0.45);
+        }
+        if ledge_out.any_slabs_emitted {
+            self.interactive_hold_secs = self.interactive_hold_secs.max(1.20);
+            self.lively_hold_secs = self.lively_hold_secs.max(2.00);
+            self.slab_active_hold_secs = 4.50;
         }
 
         if !ledge_out.gpu_windows.is_empty() {
@@ -2813,12 +3003,17 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             }
 
             if has_snow {
-                if self.active_particles > 0 {
-                    cpass.set_pipeline(&self.particles_pipeline);
-                    cpass.set_bind_group(0, &res.particles_bg[read_idx], &[]);
-                    cpass.dispatch_workgroups(self.active_particles.div_ceil(64), 1, 1);
+                // 1. Step airborne snow slabs BEFORE `ledge_sim` only while slabs can be alive
+                //    (zero GPU cost when idle). Landed slabs deposit into `ledge_deposit` and
+                //    `ledge_sim` merges them on the exact same frame.
+                if self.slab_active_hold_secs > 0.0 {
+                    cpass.set_pipeline(&self.slab_sim_pipeline);
+                    cpass.set_bind_group(0, &res.slab_sim_bg, &[]);
+                    cpass.dispatch_workgroups((MAX_SNOW_SLABS as u32).div_ceil(64), 1, 1);
                 }
 
+                // 2. Update 1D window/floor snow ledges (consumes `ledge_deposit`, handles
+                //    cursor brushing -> `spawn_ring`, and detaches cohesive `SnowSlab`s).
                 cpass.set_pipeline(&self.ledge_sim_pipeline);
                 cpass.set_bind_group(0, &res.ledge_sim_bg[read_idx], &[]);
                 cpass.dispatch_workgroups(
@@ -2827,9 +3022,17 @@ impl OverlaySceneRenderer for SnowMonitorScene {
                     1,
                 );
 
+                // 3. Step dedicated burst pool (`0..2048`) + ambient flakes (`2048..`) AFTER
+                //    `ledge_sim` (reading freshly written `ledge_out` via `read_idx ^ 1`) so
+                //    cursor-brushed snow appears on the EXACT SAME FRAME with 0-frame latency!
+                let total_particles = BURST_PARTICLE_SLOTS + self.active_particles;
+                cpass.set_pipeline(&self.particles_pipeline);
+                cpass.set_bind_group(0, &res.particles_bg[read_idx ^ 1], &[]);
+                cpass.dispatch_workgroups(total_particles.div_ceil(64), 1, 1);
+
                 if impulse_count > 0 {
                     cpass.set_pipeline(&self.snowball_impulse_pipeline);
-                    cpass.set_bind_group(0, &res.ledge_sim_bg[read_idx], &[]);
+                    cpass.set_bind_group(0, &res.ledge_edit_bg[read_idx], &[]);
                     cpass.set_bind_group(1, &res.snowball_impulse_bg, &[]);
                     cpass.dispatch_workgroups(
                         (MAX_LEDGE_COLS as u32).div_ceil(64),
@@ -2840,7 +3043,7 @@ impl OverlaySceneRenderer for SnowMonitorScene {
 
                 // Presence summary: 64 lanes per slot OR the occupied column bits.
                 cpass.set_pipeline(&self.snow_summary_pipeline);
-                cpass.set_bind_group(0, &res.ledge_sim_bg[read_idx], &[]);
+                cpass.set_bind_group(0, &res.ledge_edit_bg[read_idx], &[]);
                 cpass.set_bind_group(1, &res.snowball_impulse_bg, &[]);
                 cpass.dispatch_workgroups(1, MAX_LEDGE_SLOTS as u32, 1);
             }
@@ -3090,11 +3293,17 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             pass.draw(0..3, 0..1);
         }
 
-        // 3. Snowdrifts on windows & floor
+        // 3. Snowdrifts on windows & floor + detached cohesive falling snow slabs
         if has_snow {
             pass.set_pipeline(&self.drifts_pipeline);
             pass.set_bind_group(0, bg, &[]);
             pass.draw(0..3, 0..1);
+
+            if self.slab_active_hold_secs > 0.0 {
+                pass.set_pipeline(&self.slab_render_pipeline);
+                pass.set_bind_group(0, &res.slab_render_bg, &[]);
+                pass.draw(0..6, 0..MAX_SNOW_SLABS as u32);
+            }
         }
 
         // 4. Interactive glass condensation + Frosted Backdrop
@@ -3143,11 +3352,12 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             }
         }
 
-        // 9. Falling snowflakes + snowballs
-        if has_snow && self.active_particles > 0 {
+        // 9. Falling snowflakes + dedicated burst pool + snowballs
+        if has_snow {
+            let total_particles = BURST_PARTICLE_SLOTS + self.active_particles;
             pass.set_pipeline(&self.flakes_pipeline);
             pass.set_bind_group(0, bg, &[]);
-            pass.draw(0..6, 0..self.active_particles);
+            pass.draw(0..6, 0..total_particles);
         }
 
         if has_snow && self.snowball_count > 0 {
@@ -3339,6 +3549,7 @@ fn make_ledge_sim_bg(
     ledge_deposit_buf: &Buffer,
     spawn_ctrl_buf: &Buffer,
     spawn_ring_buf: &Buffer,
+    slab_pool_buf: &Buffer,
 ) -> BindGroup {
     device.create_bind_group(&BindGroupDescriptor {
         label: Some("snow-ledge-sim-bg"),
@@ -3371,6 +3582,37 @@ fn make_ledge_sim_bg(
             BindGroupEntry {
                 binding: 6,
                 resource: spawn_ring_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 7,
+                resource: slab_pool_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+fn make_ledge_edit_bg(
+    device: &Device,
+    bgl: &BindGroupLayout,
+    uniform_buf: &Buffer,
+    ledge_meta_buf: &Buffer,
+    ledge_out: &Buffer,
+) -> BindGroup {
+    device.create_bind_group(&BindGroupDescriptor {
+        label: Some("snow-ledge-edit-bg"),
+        layout: bgl,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: ledge_meta_buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 3,
+                resource: ledge_out.as_entire_binding(),
             },
         ],
     })
@@ -3630,6 +3872,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Particle>(), 48);
         assert_eq!(std::mem::size_of::<SpawnParticle>(), 32);
         assert_eq!(std::mem::size_of::<SpawnCtrl>(), 8);
+        assert_eq!(std::mem::size_of::<GpuSnowSlab>(), 64);
         assert_eq!(std::mem::size_of::<RainUniforms>(), 32);
         assert_eq!(std::mem::size_of::<GpuRainStreak>(), 32);
         assert_eq!(std::mem::size_of::<GlassUniforms>(), 96);
@@ -3681,6 +3924,8 @@ mod tests {
         for src in [
             WINDOW_MASK_WGSL,
             LEDGE_SIM_WGSL,
+            SLAB_SIM_WGSL,
+            SLAB_RENDER_WGSL,
             PARTICLES_WGSL,
             COMPOSITE_WGSL,
         ] {
@@ -3709,6 +3954,8 @@ mod tests {
         for (name, src) in [
             ("window_mask.wgsl", WINDOW_MASK_WGSL),
             ("ledge_sim.wgsl", LEDGE_SIM_WGSL),
+            ("slab_sim.wgsl", SLAB_SIM_WGSL),
+            ("slab_render.wgsl", SLAB_RENDER_WGSL),
             ("particles.wgsl", PARTICLES_WGSL),
             ("composite.wgsl", COMPOSITE_WGSL),
             ("rain_streaks.wgsl", RAIN_STREAKS_WGSL),
@@ -3998,7 +4245,7 @@ mod tests {
             };
             state.revision += 1;
 
-            for frame in 0..10 {
+            for frame in 0..16 {
                 if frame % 4 == 0 {
                     state.record_click(120.0 + frame as f32 * 4.0, 70.0);
                 }
@@ -4018,6 +4265,25 @@ mod tests {
                     state.cursor.vx = 900.0;
                     state.snowball_release_seq = state.snowball_release_seq.wrapping_add(1);
                 }
+                // Exercise live window drag + downward yank -> hovering cap -> slab detachment -> landing.
+                let win_y = if frame < 8 {
+                    120
+                } else if frame < 12 {
+                    120 + (frame - 7) * 20
+                } else {
+                    200
+                };
+                let win_x = if frame < 8 { 80 } else { 80 + (frame - 7) * 6 };
+                state.windows = std::sync::Arc::new(vec![WindowRect {
+                    id: 101,
+                    x: win_x,
+                    y: win_y,
+                    width: 480,
+                    height: 150,
+                    z_order: 1,
+                    app_class: "test".into(),
+                    ..Default::default()
+                }]);
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("test-frame"),
                 });
