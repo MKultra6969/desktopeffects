@@ -193,6 +193,9 @@ def build_notes(
         lines.append("")
 
     bundle_name = f"desktopeffects-{version}-linux-x86_64"
+    win_bundle_name = f"desktopeffects-{version}-windows-x86_64"
+    assets = collect_assets(assets_dir)
+    has_windows_asset = any(name.endswith(".zip") and "windows" in name.lower() for name, _, _ in assets)
     lines.extend(
         [
             "---",
@@ -200,7 +203,7 @@ def build_notes(
             "## 📦 Installation & Update",
             "",
             "### Automatic update",
-            "Existing user installs (`~/.local/bin`) update automatically in the background (can be toggled off in **Settings → Overview → Updates**), or run manually:",
+            "Existing user installs (`~/.local/bin` on Linux or portable folder on Windows) update automatically in the background (can be toggled off in **Settings → Overview → Updates**), or run manually:",
             "```bash",
             "desktopeffects --update",
             "```",
@@ -225,7 +228,15 @@ def build_notes(
         ]
     )
 
-    assets = collect_assets(assets_dir)
+    if has_windows_asset:
+        lines.extend(
+            [
+                "### Windows `x86_64` portable archive",
+                f"Download `{win_bundle_name}.zip`, extract it, and run `desktopeffects.exe` (`desktopeffects.exe --settings` opens settings).",
+                "",
+            ]
+        )
+
     if assets:
         lines.extend(
             [

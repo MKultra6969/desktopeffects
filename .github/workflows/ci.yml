@@ -164,9 +164,65 @@ jobs:
             dist-ci/*.tar.gz.sha256
           if-no-files-found: error
 
+  build-windows:
+    name: Build & Test Windows x86_64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Assemble and verify Windows bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $versionMatch = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $versionMatch) {
+            throw "Failed to extract workspace version from Cargo.toml"
+          }
+          $version = $versionMatch.Matches.Groups[1].Value
+          $bundleName = "desktopeffects-$version-windows-x86_64"
+          $bundleDir = "dist-ci\$bundleName"
+
+          New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+          Copy-Item "target\release\desktopeffects.exe" "$bundleDir\desktopeffects.exe"
+          Copy-Item "LICENSE" "$bundleDir\LICENSE"
+          Copy-Item "README.md" "$bundleDir\README.md"
+
+          & "$bundleDir\desktopeffects.exe" --help
+          & "$bundleDir\desktopeffects.exe" --version
+
+          $zipPath = "dist-ci\$bundleName.zip"
+          Compress-Archive -Path $bundleDir -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$zipPath.sha256", "$hash  $bundleName.zip`n")
+          Get-Content "$zipPath.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktopeffects-windows-x86_64
+          path: |
+            dist-ci/*.zip
+            dist-ci/*.zip.sha256
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
-    needs: [package-linux-bundle]
+    needs: [package-linux-bundle, build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -179,6 +235,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: desktopeffects-linux-x86_64
+          path: release-assets
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktopeffects-windows-x86_64
           path: release-assets
 
       - name: Generate release notes
