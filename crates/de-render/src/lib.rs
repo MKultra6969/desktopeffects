@@ -109,9 +109,19 @@ impl GpuContext {
         let surface: Surface<'static> = unsafe { self.instance.create_surface_unsafe(target)? };
 
         if self.adapter.is_none() || self.device.is_none() || self.queue.is_none() {
+            // Respect `WGPU_POWER_PREF` when set; on Windows default to `None` so DXGI's
+            // per-app Graphics Settings (System -> Display -> Graphics) aren't overridden
+            // by `wgpu`'s `LowPower` re-sorting.
+            let default_pref = if cfg!(target_os = "windows") {
+                PowerPreference::None
+            } else {
+                PowerPreference::LowPower
+            };
+            let power_preference = PowerPreference::from_env().unwrap_or(default_pref);
+
             let adapter =
                 pollster::block_on(self.instance.request_adapter(&RequestAdapterOptions {
-                    power_preference: PowerPreference::LowPower,
+                    power_preference,
                     compatible_surface: Some(&surface),
                     force_fallback_adapter: false,
                     apply_limit_buckets: false,

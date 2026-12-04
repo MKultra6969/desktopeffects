@@ -501,11 +501,12 @@ fn vs_flakes(
         local_uv = vec2<f32>(corner.x * (extent_x / max(radius_px, 0.75)), corner.y);
         half_seg = half_len / max(radius_px, 0.75);
     } else {
-        let min_squash = select(
-            select(0.36, 0.56, mode == 0 && shape_idx != 0 && p.style_id >= 0.14),
-            0.62,
-            mode == 1 && short_style
-        );
+        var min_squash: f32 = 0.36;
+        if (mode == 1 && short_style) {
+            min_squash = 0.62;
+        } else if (mode == 0 && shape_idx != 0 && p.style_id >= 0.14) {
+            min_squash = 0.56;
+        }
         let squash_y = mix(select(1.0, min_squash, is_plain), 1.0, abs(tilt_cos));
         let squashed = vec2<f32>(corner.x, corner.y * squash_y);
         let c = cos(p.rotation);
