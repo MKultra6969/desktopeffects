@@ -150,6 +150,18 @@ pub trait PlatformBackend {
     fn poll_snapshot(&mut self) -> Result<DesktopSnapshot, PlatformError>;
 }
 
+fn show_notification(summary: &str, body: &str, context: &str) {
+    let mut notification = notify_rust::Notification::new();
+    notification.summary(summary).body(body).appname("desktopeffects");
+    #[cfg(target_os = "windows")]
+    if let Some(aumid) = windows::ensure_toast_aumid() {
+        notification.app_id(aumid);
+    }
+    if let Err(err) = notification.show() {
+        tracing::warn!(?err, "Failed to display {context} notification");
+    }
+}
+
 /// Sends a non-fatal desktop notification when Battery Saver lowers the graphics preset.
 pub fn notify_battery_saver(preset: PresetKind, language: Language) {
     let body = match language {
@@ -162,17 +174,14 @@ pub fn notify_battery_saver(preset: PresetKind, language: Language) {
             preset.label()
         ),
     };
-    if let Err(err) = notify_rust::Notification::new()
-        .summary(language.t(
+    show_notification(
+        language.t(
             "DesktopEffects: Battery saver",
             "DesktopEffects: Режим экономии батареи",
-        ))
-        .body(&body)
-        .appname("desktopeffects")
-        .show()
-    {
-        tracing::warn!(?err, "Failed to display battery saver notification");
-    }
+        ),
+        &body,
+        "battery saver",
+    );
 }
 
 /// Sends a non-fatal desktop notification when a newer GitHub release exists.
@@ -185,17 +194,14 @@ pub fn notify_update_available(version: &str, url: &str, language: Language) {
             format!("Доступна версия {version}. Страница релиза для скачивания обновления:\n{url}")
         }
     };
-    if let Err(err) = notify_rust::Notification::new()
-        .summary(language.t(
+    show_notification(
+        language.t(
             "DesktopEffects: update available",
             "DesktopEffects: доступно обновление",
-        ))
-        .body(&body)
-        .appname("desktopeffects")
-        .show()
-    {
-        tracing::warn!(?err, "Failed to display update notification");
-    }
+        ),
+        &body,
+        "update",
+    );
 }
 
 /// Sends a non-fatal desktop notification after an automatic update finishes installing.
@@ -208,17 +214,11 @@ pub fn notify_update_installed(version: &str, language: Language) {
             format!("DesktopEffects обновлён до v{version} и перезапускается для применения.")
         }
     };
-    if let Err(err) = notify_rust::Notification::new()
-        .summary(language.t(
-            "DesktopEffects updated",
-            "DesktopEffects обновлён",
-        ))
-        .body(&body)
-        .appname("desktopeffects")
-        .show()
-    {
-        tracing::warn!(?err, "Failed to display update installed notification");
-    }
+    show_notification(
+        language.t("DesktopEffects updated", "DesktopEffects обновлён"),
+        &body,
+        "update installed",
+    );
 }
 
 /// Opens a URL with the platform's default browser.
@@ -231,13 +231,7 @@ pub fn open_url(url: &str) {
     }
     #[cfg(target_os = "windows")]
     {
-        if let Err(err) = std::process::Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(url)
-            .spawn()
-        {
-            tracing::warn!(?err, %url, "Failed to open URL");
-        }
+        windows::open_url_win32(url);
     }
     #[cfg(target_os = "macos")]
     {
@@ -263,8 +257,11 @@ pub fn create_platform_overlay_backend(
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = (override_backend, initial_preset);
-        Ok(Box::new(windows::WindowsOverlayBackend::connect(language)?))
+        let _ = override_backend;
+        Ok(Box::new(windows::WindowsOverlayBackend::connect(
+            initial_preset,
+            language,
+        )?))
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
