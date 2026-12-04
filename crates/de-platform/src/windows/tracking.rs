@@ -22,20 +22,13 @@ pub fn is_win32_shell_class(class_name: &str) -> bool {
 /// Always keeps desktop/taskbar shell windows, while filtering out auxiliary tool windows
 /// (`WS_EX_TOOLWINDOW` without `WS_EX_APPWINDOW`) and third-party click-through layered overlays.
 pub const fn should_track_win32_window(ex_style: u32, is_desktop_or_panel: bool) -> bool {
-    if is_desktop_or_panel {
+    if is_desktop_or_panel || (ex_style & WS_EX_APPWINDOW_BIT) != 0 {
         return true;
     }
-    let is_app_window = (ex_style & WS_EX_APPWINDOW_BIT) != 0;
     let is_tool_window = (ex_style & WS_EX_TOOLWINDOW_BIT) != 0;
-    if is_tool_window && !is_app_window {
-        return false;
-    }
     let is_clickthrough_overlay =
         (ex_style & WS_EX_TRANSPARENT_BIT) != 0 && (ex_style & WS_EX_LAYERED_BIT) != 0;
-    if is_clickthrough_overlay && !is_app_window {
-        return false;
-    }
-    true
+    !is_tool_window && !is_clickthrough_overlay
 }
 
 /// Determines whether a Win32 window is truly fullscreen on its monitor.
@@ -141,17 +134,14 @@ pub(super) mod win32 {
         if String::from_utf16_lossy(&title[..len]) == "DesktopEffects — Settings" {
             return true;
         }
-        if let Some(expected_exe) = current_exe_name {
-            let mut pid = 0u32;
-            let _ = unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
-            if pid != 0
-                && let Some(exe) = cached_process_exe_name(pid, pid_exe_cache)
-                && exe.eq_ignore_ascii_case(expected_exe)
-            {
-                return true;
-            }
-        }
-        false
+        let Some(expected_exe) = current_exe_name else {
+            return false;
+        };
+        let mut pid = 0u32;
+        let _ = unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+        pid != 0
+            && cached_process_exe_name(pid, pid_exe_cache)
+                .is_some_and(|exe| exe.eq_ignore_ascii_case(expected_exe))
     }
 
     fn cached_process_exe_name(
