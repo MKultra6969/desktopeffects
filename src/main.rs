@@ -255,6 +255,39 @@ fn attach_overlay_worker(
     match unsafe { gpu.create_monitor_surface(target.monitor, handles, debug_visual) } {
         Ok(mut surface) => {
             let scene = SnowMonitorScene::new(surface.device(), surface.surface_format());
+            #[cfg(target_os = "macos")]
+            let scene = {
+                let mut scene = scene;
+                if let Some(window_handle) = target.wallpaper_window_handle {
+                    let wallpaper_handles = SurfaceHandles {
+                        display_handle: target.display_handle,
+                        window_handle,
+                    };
+                    // Both AppKit panels are retained until the monitor worker is stopped.
+                    match unsafe {
+                        gpu.create_monitor_surface(
+                            surface.monitor().clone(),
+                            wallpaper_handles,
+                            false,
+                        )
+                    } {
+                        Ok(wallpaper) if wallpaper.surface_format() == surface.surface_format() => {
+                            surface.attach_wallpaper(wallpaper);
+                            scene.set_ice_below_windows();
+                        }
+                        Ok(_) => tracing::warn!(
+                            monitor_id,
+                            "Wallpaper surface format differs from overlay"
+                        ),
+                        Err(err) => tracing::warn!(
+                            monitor_id,
+                            ?err,
+                            "Could not initialize wallpaper surface"
+                        ),
+                    }
+                }
+                scene
+            };
             surface.attach_scene(Box::new(scene));
             let worker = MonitorRenderWorker::spawn(surface, fps_cap, Arc::clone(shared_state));
             if !enabled {

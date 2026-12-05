@@ -256,6 +256,8 @@ impl GpuContext {
             configure_gate: Arc::clone(&self.configure_gate),
             debug_pipeline,
             scene: None,
+            wallpaper: None,
+            wallpaper_visible: false,
         })
     }
 }
@@ -397,6 +399,12 @@ pub trait OverlaySceneRenderer: Send {
         state: &SharedSceneState,
     );
 
+    fn wallpaper_visible(&self) -> bool {
+        false
+    }
+
+    fn render_wallpaper(&self, _pass: &mut wgpu::RenderPass<'_>) {}
+
     /// Reports the adaptive pacing tier needed by the current simulation activity.
     fn desired_pace(&self) -> PaceHint {
         PaceHint::Interactive
@@ -413,6 +421,8 @@ pub struct MonitorSurface {
     configure_gate: Arc<RwLock<()>>,
     debug_pipeline: Option<RenderPipeline>,
     scene: Option<Box<dyn OverlaySceneRenderer>>,
+    wallpaper: Option<Box<MonitorSurface>>,
+    wallpaper_visible: bool,
 }
 
 impl MonitorSurface {
@@ -444,6 +454,10 @@ impl MonitorSurface {
         self.scene = Some(scene);
     }
 
+    pub fn attach_wallpaper(&mut self, surface: MonitorSurface) {
+        self.wallpaper = Some(Box::new(surface));
+    }
+
     pub fn desired_pace(&self) -> PaceHint {
         self.scene
             .as_ref()
@@ -453,6 +467,9 @@ impl MonitorSurface {
 
     /// Updates swapchain dimensions after compositor configure or output resize.
     pub fn resize(&mut self, width: u32, height: u32) {
+        if let Some(wallpaper) = self.wallpaper.as_mut() {
+            wallpaper.resize(width, height);
+        }
         let w = width.max(1);
         let h = height.max(1);
         if self.config.width == w && self.config.height == h {
@@ -480,6 +497,16 @@ impl MonitorSurface {
     /// Returns `Ok(true)` if a transparent frame was presented, or `Ok(false)` if the swapchain
     /// was temporarily unavailable (`Timeout`/`Occluded`/`Outdated` after reconfigure) and should be retried.
     pub fn clear_transparent(&mut self) -> Result<bool, RenderError> {
+        let overlay_cleared = self.clear_surface()?;
+        if self.wallpaper_visible
+            && let Some(wallpaper) = &mut self.wallpaper
+        {
+            self.wallpaper_visible = !wallpaper.clear_surface()?;
+        }
+        Ok(overlay_cleared && !self.wallpaper_visible)
+    }
+
+    fn clear_surface(&mut self) -> Result<bool, RenderError> {
         for attempt in 0..2 {
             let needs_reconfigure = {
                 let _read_guard = self
@@ -552,6 +579,33 @@ impl MonitorSurface {
         dt_secs: f32,
         shared_state: &SharedSceneState,
     ) -> Result<(), RenderError> {
+        let mut scene = self.scene.take();
+        let result = (|| {
+            self.render_surface(dt_secs, shared_state, &mut scene, false)?;
+            if let Some(wallpaper) = &mut self.wallpaper {
+                if scene
+                    .as_ref()
+                    .is_some_and(|scene| scene.wallpaper_visible())
+                {
+                    self.wallpaper_visible = true;
+                    wallpaper.render_surface(dt_secs, shared_state, &mut scene, true)?;
+                } else if self.wallpaper_visible && wallpaper.clear_surface()? {
+                    self.wallpaper_visible = false;
+                }
+            }
+            Ok(())
+        })();
+        self.scene = scene;
+        result
+    }
+
+    fn render_surface(
+        &mut self,
+        dt_secs: f32,
+        shared_state: &SharedSceneState,
+        scene: &mut Option<Box<dyn OverlaySceneRenderer>>,
+        wallpaper_only: bool,
+    ) -> Result<(), RenderError> {
         let mut reconfigure_after = false;
         let mut needs_reconfigure_now = false;
         {
@@ -593,7 +647,7 @@ impl MonitorSurface {
                     state: shared_state,
                 };
 
-                if let Some(scene) = self.scene.as_mut() {
+                if !wallpaper_only && let Some(scene) = scene.as_mut() {
                     scene.prepare_and_simulate(&mut ctx);
                 }
 
@@ -615,8 +669,12 @@ impl MonitorSurface {
                         multiview_mask: None,
                     });
 
-                    if let Some(scene) = self.scene.as_mut() {
-                        scene.render_into_pass(&mut pass, ctx.monitor, ctx.state);
+                    if let Some(scene) = scene.as_mut() {
+                        if wallpaper_only {
+                            scene.render_wallpaper(&mut pass);
+                        } else {
+                            scene.render_into_pass(&mut pass, ctx.monitor, ctx.state);
+                        }
                     }
 
                     if let Some(pipeline) = &self.debug_pipeline {

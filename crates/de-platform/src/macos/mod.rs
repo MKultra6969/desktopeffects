@@ -79,6 +79,7 @@ mod appkit_impl {
         NSColor, NSEventMask, NSPanel, NSView, NSWindowCollectionBehavior, NSWindowLevel,
         NSWindowSharingType, NSWindowStyleMask,
     };
+    use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
     use objc2_foundation::{
         NSDate, NSDefaultRunLoopMode, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
     };
@@ -157,6 +158,26 @@ mod appkit_impl {
         panel: Retained<NSPanel>,
         content_view: Retained<NSView>,
         metal_layer: Retained<CAMetalLayer>,
+        wallpaper: Option<Box<MacOverlayWindow>>,
+    }
+
+    impl MacOverlayWindow {
+        fn panels(&self) -> impl Iterator<Item = &Self> {
+            std::iter::once(self).chain(self.wallpaper.as_deref())
+        }
+
+        fn close(&self) {
+            for win in self.panels() {
+                win.panel.orderOut(None);
+                win.panel.close();
+            }
+        }
+
+        fn window_handle(&self) -> RawWindowHandle {
+            RawWindowHandle::AppKit(AppKitWindowHandle::new(
+                NonNull::from(&*self.content_view).cast(),
+            ))
+        }
     }
 
     fn create_overlay_window(
@@ -219,7 +240,28 @@ mod appkit_impl {
             panel,
             content_view,
             metal_layer,
+            wallpaper: None,
         })
+    }
+
+    fn create_monitor_windows(
+        mtm: MainThreadMarker,
+        mapping: &MacMonitorMapping,
+        window_level: i64,
+        show_in_screenshots: bool,
+    ) -> Result<MacOverlayWindow, PlatformError> {
+        let mut overlay = create_overlay_window(mtm, mapping, window_level, show_in_screenshots)?;
+        // WindowServer clips wallpaper ice against windows and desktop icons in the same frame.
+        let wallpaper_level =
+            i64::from(CGWindowLevelForKey(CGWindowLevelKey::DesktopWindowLevelKey)) + 1;
+        match create_overlay_window(mtm, mapping, wallpaper_level, show_in_screenshots) {
+            Ok(wallpaper) => overlay.wallpaper = Some(Box::new(wallpaper)),
+            Err(err) => tracing::warn!(
+                ?err,
+                "Could not create wallpaper panel; using overlay cutouts"
+            ),
+        }
+        Ok(overlay)
     }
 
     /// Native macOS overlay backend backed by borderless click-through `NSPanel`s + `CAMetalLayer`.
@@ -284,14 +326,13 @@ mod appkit_impl {
                 let mut windows = HashMap::with_capacity(monitors.len());
 
                 for mapping in &monitors {
-                    match create_overlay_window(mtm, mapping, window_level, show_in_screenshots) {
+                    match create_monitor_windows(mtm, mapping, window_level, show_in_screenshots) {
                         Ok(win) => {
                             windows.insert(mapping.monitor.id, win);
                         }
                         Err(err) => {
                             for (_, win) in windows.drain() {
-                                win.panel.orderOut(None);
-                                win.panel.close();
+                                win.close();
                             }
                             return Err(err);
                         }
@@ -360,11 +401,14 @@ mod appkit_impl {
         }
 
         fn make_target(&self, win: &MacOverlayWindow) -> OverlayTarget {
-            let ns_view_ptr = NonNull::from(&*win.content_view).cast();
             OverlayTarget {
                 monitor: win.monitor.clone(),
                 display_handle: RawDisplayHandle::AppKit(AppKitDisplayHandle::new()),
-                window_handle: RawWindowHandle::AppKit(AppKitWindowHandle::new(ns_view_ptr)),
+                window_handle: win.window_handle(),
+                wallpaper_window_handle: win
+                    .wallpaper
+                    .as_deref()
+                    .map(MacOverlayWindow::window_handle),
             }
         }
 
@@ -408,8 +452,7 @@ mod appkit_impl {
             {
                 if let Some(old_win) = self.windows.remove(&id) {
                     if let Some(stale) = self.pending_destroy.insert(id, old_win) {
-                        stale.panel.orderOut(None);
-                        stale.panel.close();
+                        stale.close();
                     }
                     events.push(OverlayEvent::SurfaceRemoved { monitor_id: id });
                 }
@@ -420,9 +463,12 @@ mod appkit_impl {
                 let id = mapping.monitor.id;
                 if let Some(win) = self.windows.get_mut(&id) {
                     let new_rect = cocoa_frame_to_ns_rect(mapping.cocoa_frame);
-                    win.panel.setFrame_display(new_rect, true);
-                    win.metal_layer
-                        .setContentsScale(f64::from(mapping.monitor.scale_factor));
+                    for panel in win.panels() {
+                        panel.panel.setFrame_display(new_rect, true);
+                        panel
+                            .metal_layer
+                            .setContentsScale(f64::from(mapping.monitor.scale_factor));
+                    }
                     win.monitor = mapping.monitor.clone();
                     events.push(OverlayEvent::SurfaceResized {
                         monitor_id: id,
@@ -435,7 +481,7 @@ mod appkit_impl {
 
             for mapping in diff.recreated.into_iter().chain(diff.added) {
                 let id = mapping.monitor.id;
-                match create_overlay_window(
+                match create_monitor_windows(
                     self.mtm,
                     &mapping,
                     self.window_level,
@@ -613,7 +659,7 @@ mod appkit_impl {
         fn set_show_in_screenshots(&mut self, show: bool) {
             self.show_in_screenshots = show;
             let sharing = ns_window_sharing_type(show);
-            for win in self.windows.values() {
+            for win in self.windows.values().flat_map(MacOverlayWindow::panels) {
                 win.panel.setSharingType(sharing);
             }
             self.backdrop.set_show_in_screenshots(show);
@@ -630,8 +676,7 @@ mod appkit_impl {
         fn ack_surface_destroyed(&mut self, monitor_id: u64) {
             if let Some(win) = self.pending_destroy.remove(&monitor_id) {
                 autoreleasepool(|_| {
-                    win.panel.orderOut(None);
-                    win.panel.close();
+                    win.close();
                 });
             }
         }
@@ -642,8 +687,7 @@ mod appkit_impl {
             autoreleasepool(|_| {
                 self.app.setDelegate(None);
                 for (_, win) in self.windows.drain().chain(self.pending_destroy.drain()) {
-                    win.panel.orderOut(None);
-                    win.panel.close();
+                    win.close();
                 }
             });
         }
