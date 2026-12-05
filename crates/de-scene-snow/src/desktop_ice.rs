@@ -12,6 +12,97 @@ use de_core::policy::is_own_overlay_class;
 use de_core::types::{DesktopIceStyle, MonitorInfo, WindowRect};
 use glam::Vec2;
 
+use wgpu::{
+    BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindingResource, Color,
+    CommandEncoder, Device, Extent3d, LoadOp, Operations, RenderPassColorAttachment,
+    RenderPassDescriptor, RenderPipeline, StoreOp, TextureDescriptor, TextureDimension,
+    TextureFormat, TextureUsages, TextureViewDescriptor, TextureViewDimension,
+};
+
+pub(super) struct DesktopIceMaterial {
+    pub(super) key: [u32; 3],
+    pub(super) bind_group: BindGroup,
+}
+
+impl DesktopIceMaterial {
+    pub(super) const FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+
+    pub(super) fn key(monitor: &MonitorInfo) -> [u32; 3] {
+        [
+            monitor.width.max(1),
+            monitor.height.max(1),
+            monitor.scale_factor.max(0.25).to_bits(),
+        ]
+    }
+
+    pub(super) fn bake(
+        device: &Device,
+        encoder: &mut CommandEncoder,
+        key: [u32; 3],
+        pipeline: &RenderPipeline,
+        ice_bind_group: &BindGroup,
+        material_layout: &BindGroupLayout,
+    ) -> Self {
+        // Bound the cache to 53 MiB per monitor. Larger targets interpolate the material.
+        let scale = (1920.0 / key[0] as f32)
+            .min(1200.0 / key[1] as f32)
+            .min(1.0);
+        let texture = device.create_texture(&TextureDescriptor {
+            label: Some("desktop-ice-material"),
+            size: Extent3d {
+                width: (key[0] as f32 * scale).round().max(1.0) as u32,
+                height: (key[1] as f32 * scale).round().max(1.0) as u32,
+                depth_or_array_layers: 3,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: Self::FORMAT,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let views = [0, 1, 2].map(|layer| {
+            texture.create_view(&TextureViewDescriptor {
+                dimension: Some(TextureViewDimension::D2),
+                base_array_layer: layer,
+                array_layer_count: Some(1),
+                ..Default::default()
+            })
+        });
+        let color_attachments = views.each_ref().map(|view| {
+            Some(RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Clear(Color::TRANSPARENT),
+                    store: StoreOp::Store,
+                },
+            })
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("desktop-ice-bake"),
+                color_attachments: &color_attachments,
+                ..Default::default()
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, ice_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        let view = texture.create_view(&TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("desktop-ice-material-bg"),
+            layout: material_layout,
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::TextureView(&view),
+            }],
+        });
+        Self { key, bind_group }
+    }
+}
+
 const CELL_LOGICAL: f32 = 7.0;
 const MAX_GRID_W: usize = 512;
 const MAX_GRID_H: usize = 320;
