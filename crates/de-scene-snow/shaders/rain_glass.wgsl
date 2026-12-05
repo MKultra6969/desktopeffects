@@ -332,14 +332,14 @@ fn fs_glass(in: FullVsOut) -> @location(0) vec4<f32> {
             * a_sh * caustic_gain;
 
         // Soft dark shadow rim around a focused bright caustic interior spot.
-        let shadow_alpha = shadow_mask * (1.0 - caustic_spot * 0.72) * 0.22;
-        let shadow_rgb = vec3<f32>(0.02, 0.04, 0.08);
+        let shadow_alpha = shadow_mask * (1.0 - caustic_spot * 0.68) * 0.28;
+        let shadow_rgb = vec3<f32>(0.02, 0.04, 0.09);
 
-        let caustic_alpha = caustic_spot * 0.34;
-        let caustic_rgb = clamp(vec3<f32>(0.92, 0.97, 1.0) * tod + garland.color * garland.intensity * 0.45, vec3<f32>(0.0), vec3<f32>(1.0));
+        let caustic_alpha = caustic_spot * 0.46;
+        let caustic_rgb = clamp(vec3<f32>(0.93, 0.98, 1.0) * tod + garland.color * garland.intensity * 0.50, vec3<f32>(0.0), vec3<f32>(1.0));
 
         // Glossy wet-film trail with subtle environment & garland reflection.
-        let film_alpha = smoothstep(0.0, 0.018, film) * clamp(film, 0.0, 1.0) * 0.34;
+        let film_alpha = smoothstep(0.0, 0.016, film) * clamp(film, 0.0, 1.0) * 0.40;
         let env_base = mix(vec3<f32>(0.76, 0.88, 1.0), clamp(u.wallpaper_tint * 0.55 + vec3<f32>(0.45), vec3<f32>(0.0), vec3<f32>(1.0)), 0.35);
         let film_rgb = clamp(env_base * tod + garland.color * garland.intensity * 0.55, vec3<f32>(0.0), vec3<f32>(1.0));
 
@@ -464,33 +464,84 @@ fn fs_glass(in: FullVsOut) -> @location(0) vec4<f32> {
         return format_output_raw(col, alpha);
     }
 
-    // Tier 1 Procedural Liquid Glass (synthetic hemispherical IBL from wallpaper_tint + ToD + garland).
-    let wp = clamp(u.wallpaper_tint, vec3<f32>(0.06), vec3<f32>(0.96));
-    let sky_ibl = clamp(mix(vec3<f32>(0.84, 0.93, 1.0), wp * 0.65 + vec3<f32>(0.42), 0.32) * tod, vec3<f32>(0.0), vec3<f32>(1.0));
-    let ground_ibl = clamp(mix(vec3<f32>(0.06, 0.10, 0.17), wp * 0.38, 0.45) * tod, vec3<f32>(0.0), vec3<f32>(1.0));
+    // Tier 1 / Over-Window Physical Liquid Glass:
+    // Without live window capture, we cannot read underlying window pixels directly, so we
+    // synthesize crisp convex water-lens optics (IOR 1.333): a clear center that keeps window
+    // text legible, a dark grazing TIR meniscus, darkened upper internal dome, a bright focused
+    // lower caustic lens arc, soft spherical ambient reflection, prismatic RGB dispersion, and
+    // dual specular highlights that read convincingly on both light and dark windows.
+    let refract_gain = clamp(u.refraction_strength, 0.0, 1.5);
+    let wp = clamp(u.wallpaper_tint, vec3<f32>(0.08), vec3<f32>(0.96));
 
-    // Inverted lens mapping: refract_vec.y < 0 at bottom (samples sky), > 0 at top (samples ground).
-    let ibl_t = clamp(0.5 - refract_vec.y * (1.35 + 0.45 * clamp(u.refraction_strength, 0.0, 1.5)), 0.0, 1.0);
-    var rgb = mix(ground_ibl, sky_ibl, smoothstep(0.15, 0.88, ibl_t));
+    // Soft spherical environment reflection: when a wallpaper backdrop exists, average two wide
+    // refracted/reflected taps so droplets over windows catch living ambient hues on their
+    // Fresnel rim & caustic arc without revealing sharp wallpaper details through windows.
+    var env_ambient = wp;
+    if (u.has_backdrop != 0u) {
+        let refl_uv_a = clamp(in.uv + refract_vec.xy * 0.16, vec2<f32>(0.01), vec2<f32>(0.99));
+        let refl_uv_b = clamp(in.uv - refract_vec.xy * 0.12 + vec2<f32>(0.0, -0.08), vec2<f32>(0.01), vec2<f32>(0.99));
+        let tap_a = textureSampleLevel(backdrop_sharp_tex, field_sampler, refl_uv_a, 0.0).rgb;
+        let tap_b = textureSampleLevel(backdrop_sharp_tex, field_sampler, refl_uv_b, 0.0).rgb;
+        env_ambient = mix(wp, 0.5 * (tap_a + tap_b), 0.55);
+    }
 
-    // Dark TIR contour rim (crisp on white windows without muddying dark terminals).
-    let rim_tint = vec3<f32>(0.03, 0.06, 0.11);
-    rgb = mix(rgb, rim_tint, clamp(dark_rim * 0.72 + upper_shade * 0.24, 0.0, 0.82));
+    let sky_ibl = clamp(
+        mix(vec3<f32>(0.84, 0.93, 1.0), env_ambient * 0.62 + vec3<f32>(0.46), 0.42) * tod,
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+    let ground_ibl = clamp(
+        mix(vec3<f32>(0.04, 0.08, 0.15), env_ambient * 0.30, 0.40) * tod,
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
 
-    // Focused lower caustic crescent, Fresnel sheen, prismatic edge fringe, garland & dual specular.
-    let caustic_col = clamp(vec3<f32>(0.90, 0.96, 1.0) * tod, vec3<f32>(0.0), vec3<f32>(1.0));
-    let light_w = clamp(crescent * (0.68 + 0.34 * caustic_gain) + fresnel * 0.58 + spec_secondary * 0.75, 0.0, 1.0);
-    rgb = mix(rgb, caustic_col, light_w * 0.78);
-    rgb += prism_tint * 0.55 + g_glow * 0.72;
-    rgb = mix(rgb, spec_col, clamp(spec_primary * 1.25 + spec_secondary * 0.38, 0.0, 1.0));
+    // Inverted convex-lens mapping: upper dome bends rays downward (dark internal meniscus),
+    // lower slope focuses upper ambient light into a luminous internal caustic crescent.
+    let ibl_t = clamp(0.46 - refract_vec.y * (1.45 + 0.65 * refract_gain), 0.0, 1.0);
+    let lens_caustic = pow(smoothstep(0.04, 0.66, -refract_vec.y), 1.55)
+        * (0.42 + 0.58 * edge_zone)
+        * (0.65 + 0.35 * refract_gain);
+    let upper_meniscus = upper_shade * (0.62 + 0.38 * refract_gain);
+
+    var rgb = mix(ground_ibl, sky_ibl, smoothstep(0.12, 0.86, ibl_t));
+
+    // Crisp dark TIR outer silhouette + upper internal lens shading (pops cleanly on white windows).
+    let rim_tint = vec3<f32>(0.02, 0.05, 0.10);
+    rgb = mix(rgb, rim_tint, clamp(dark_rim * 0.86 + upper_meniscus * 0.44, 0.0, 0.88));
+
+    // Luminous focused lower caustic crescent + Fresnel grazing reflection.
+    let caustic_col = clamp(
+        mix(vec3<f32>(0.90, 0.97, 1.0), env_ambient * 0.35 + vec3<f32>(0.72), 0.30) * tod,
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+    let caustic_focus = clamp(
+        crescent * (0.72 + 0.40 * caustic_gain) + lens_caustic * (0.58 + 0.42 * caustic_gain),
+        0.0,
+        1.25,
+    );
+    let light_w = clamp(caustic_focus * 0.82 + fresnel * 0.68 + spec_secondary * 0.85, 0.0, 1.0);
+    rgb = mix(rgb, caustic_col, light_w * 0.84);
+
+    // Prismatic RGB dispersion along curved lens edges + garland reflection + dual specular glints.
+    let disp_boost = prism_tint * (0.72 + 0.48 * refract_gain);
+    rgb += disp_boost + g_glow * 0.80;
+    rgb = mix(rgb, spec_col, clamp(spec_primary * 1.35 + spec_secondary * 0.48, 0.0, 1.0));
     rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 
-    let body = 0.08 + dark_rim * 0.26 + upper_shade * 0.08 + fresnel * 0.16;
-    let glint = crescent * (0.30 + 0.14 * caustic_gain)
-        + spec_primary * 0.86
-        + spec_secondary * 0.30
-        + garland.intensity * 0.10;
-    let alpha = clamp(body + glint, 0.0, 0.96) * eff_alpha * edge_aa * u.opacity;
+    // Clear center (keeps window text crisp) with high-contrast volumetric glass rim & caustics.
+    let prism_alpha = clamp((disp_boost.r + disp_boost.g + disp_boost.b) * 0.24, 0.0, 0.26);
+    let body = 0.13
+        + dark_rim * (0.44 + 0.10 * refract_gain)
+        + upper_meniscus * 0.24
+        + fresnel * 0.34
+        + prism_alpha;
+    let glint = caustic_focus * (0.38 + 0.18 * caustic_gain)
+        + spec_primary * 0.92
+        + spec_secondary * 0.42
+        + garland.intensity * 0.14;
+    let alpha = clamp(body + glint, 0.0, 0.97) * eff_alpha * edge_aa * u.opacity;
 
     return format_output_raw(rgb, alpha);
 }

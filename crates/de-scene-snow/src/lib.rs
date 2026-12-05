@@ -2140,7 +2140,11 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             return;
         };
 
-        let premultiplied = ctx.alpha_mode == CompositeAlphaMode::PreMultiplied;
+        // On macOS, `wgpu-hal` Metal reports `PostMultiplied` for transparent `CAMetalLayer`s
+        // (`opaque = false`), while both our pipelines (`PREMULTIPLIED_ALPHA_BLENDING`) and Apple
+        // CoreAnimation expect premultiplied RGB output.
+        let premultiplied =
+            cfg!(target_os = "macos") || ctx.alpha_mode == CompositeAlphaMode::PreMultiplied;
         let premult_u32 = u32::from(premultiplied);
 
         self.active_particles = active_particles.min(res.particle_cap);
