@@ -50,14 +50,35 @@ pub struct SurfaceHandles {
 // callers ensure the underlying platform objects outlive the created `wgpu::Surface`.
 unsafe impl Send for SurfaceHandles {}
 
+/// Configures `surface` under the exclusive `configure_gate` write lock, waiting for any
+/// prior submissions to drain and catching validation errors instead of panicking.
+fn configure_surface_guarded(
+    device: &Device,
+    surface: &Surface<'static>,
+    config: &SurfaceConfiguration,
+    configure_gate: &RwLock<()>,
+) -> Result<(), RenderError> {
+    let _write_guard = configure_gate
+        .write()
+        .unwrap_or_else(|err| err.into_inner());
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    surface.configure(device, config);
+    if let Some(err) = pollster::block_on(scope.pop()) {
+        return Err(RenderError::SurfaceConfig(err.to_string()));
+    }
+    Ok(())
+}
+
 /// Shared GPU instance, adapter, logical device, and queue.
 pub struct GpuContext {
     instance: Instance,
     adapter: Option<wgpu::Adapter>,
     device: Option<Arc<Device>>,
     queue: Option<Arc<Queue>>,
-    /// Shared read/write gate: render threads take `.read()`, `surface.configure()` takes `.write()`
-    /// so `wgpu_core` never hits `GpuWaitTimeout` due to concurrent `queue.submit()` on another monitor.
+    /// Shared read/write gate: render threads take `.read()` across `queue.submit()` and
+    /// `queue.present()` (which also allocates a transition submission in `wgpu_core`), while
+    /// `surface.configure()` takes `.write()` so `wgpu_core` never hits `GpuWaitTimeout`.
     configure_gate: Arc<RwLock<()>>,
 }
 
@@ -188,13 +209,7 @@ impl GpuContext {
             alpha_mode,
             view_formats: vec![],
         };
-        {
-            let _write_guard = self
-                .configure_gate
-                .write()
-                .expect("configure_gate poisoned");
-            surface.configure(&device, &config);
-        }
+        configure_surface_guarded(&device, &surface, &config, &self.configure_gate)?;
 
         tracing::info!(
             monitor = %monitor.name,
@@ -433,11 +448,18 @@ impl MonitorSurface {
         self.config.height = h;
         self.monitor.width = w;
         self.monitor.height = h;
-        let _write_guard = self
-            .configure_gate
-            .write()
-            .expect("configure_gate poisoned");
-        self.surface.configure(&self.device, &self.config);
+        if let Err(err) = configure_surface_guarded(
+            &self.device,
+            &self.surface,
+            &self.config,
+            &self.configure_gate,
+        ) {
+            tracing::warn!(
+                monitor = %self.monitor.name,
+                ?err,
+                "Failed to reconfigure overlay surface on resize"
+            );
+        }
     }
 
     /// Clears the overlay surface immediately to full transparency and presents.
@@ -445,23 +467,15 @@ impl MonitorSurface {
     /// was temporarily unavailable (`Timeout`/`Occluded`/`Outdated` after reconfigure) and should be retried.
     pub fn clear_transparent(&mut self) -> Result<bool, RenderError> {
         for attempt in 0..2 {
-            let frame = {
-                let _read_guard = self.configure_gate.read().expect("configure_gate poisoned");
+            let needs_reconfigure = {
+                let _read_guard = self
+                    .configure_gate
+                    .read()
+                    .unwrap_or_else(|err| err.into_inner());
                 let frame = match self.surface.get_current_texture() {
                     CurrentSurfaceTexture::Success(frame)
-                    | CurrentSurfaceTexture::Suboptimal(frame) => frame,
-                    CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Lost => {
-                        drop(_read_guard);
-                        let _write_guard = self
-                            .configure_gate
-                            .write()
-                            .expect("configure_gate poisoned");
-                        self.surface.configure(&self.device, &self.config);
-                        if attempt == 0 {
-                            continue;
-                        }
-                        return Ok(false);
-                    }
+                    | CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
+                    CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Lost => None,
                     CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => {
                         return Ok(false);
                     }
@@ -469,34 +483,50 @@ impl MonitorSurface {
                         return Err(RenderError::SurfaceValidation);
                     }
                 };
-                let view = frame.texture.create_view(&TextureViewDescriptor::default());
-                let mut encoder = self
-                    .device
-                    .create_command_encoder(&CommandEncoderDescriptor {
-                        label: Some("overlay-clear-transparent"),
-                    });
-                {
-                    let _pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                        label: Some("overlay-clear-transparent-pass"),
-                        color_attachments: &[Some(RenderPassColorAttachment {
-                            view: &view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: Operations {
-                                load: LoadOp::Clear(Color::TRANSPARENT),
-                                store: StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
+                if let Some(frame) = frame {
+                    let view = frame.texture.create_view(&TextureViewDescriptor::default());
+                    let mut encoder =
+                        self.device
+                            .create_command_encoder(&CommandEncoderDescriptor {
+                                label: Some("overlay-clear-transparent"),
+                            });
+                    {
+                        let _pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                            label: Some("overlay-clear-transparent-pass"),
+                            color_attachments: &[Some(RenderPassColorAttachment {
+                                view: &view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: Operations {
+                                    load: LoadOp::Clear(Color::TRANSPARENT),
+                                    store: StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                    }
+                    self.queue.submit(Some(encoder.finish()));
+                    self.queue.present(frame);
+                    false
+                } else {
+                    true
                 }
-                self.queue.submit(Some(encoder.finish()));
-                frame
             };
-            self.queue.present(frame);
+            if needs_reconfigure {
+                configure_surface_guarded(
+                    &self.device,
+                    &self.surface,
+                    &self.config,
+                    &self.configure_gate,
+                )?;
+                if attempt == 0 {
+                    continue;
+                }
+                return Ok(false);
+            }
             return Ok(true);
         }
         Ok(false)
@@ -509,89 +539,90 @@ impl MonitorSurface {
         shared_state: &SharedSceneState,
     ) -> Result<(), RenderError> {
         let mut reconfigure_after = false;
-        let frame = {
-            let _read_guard = self.configure_gate.read().expect("configure_gate poisoned");
+        let mut needs_reconfigure_now = false;
+        {
+            let _read_guard = self
+                .configure_gate
+                .read()
+                .unwrap_or_else(|err| err.into_inner());
             let frame = match self.surface.get_current_texture() {
-                CurrentSurfaceTexture::Success(frame) => frame,
+                CurrentSurfaceTexture::Success(frame) => Some(frame),
                 CurrentSurfaceTexture::Suboptimal(frame) => {
                     reconfigure_after = true;
-                    frame
+                    Some(frame)
                 }
                 CurrentSurfaceTexture::Outdated | CurrentSurfaceTexture::Lost => {
-                    drop(_read_guard);
-                    let _write_guard = self
-                        .configure_gate
-                        .write()
-                        .expect("configure_gate poisoned");
-                    self.surface.configure(&self.device, &self.config);
-                    return Ok(());
+                    needs_reconfigure_now = true;
+                    None
                 }
                 CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => return Ok(()),
                 CurrentSurfaceTexture::Validation => return Err(RenderError::SurfaceValidation),
             };
 
-            let view = frame.texture.create_view(&TextureViewDescriptor::default());
-            let mut encoder = self
-                .device
-                .create_command_encoder(&CommandEncoderDescriptor {
-                    label: Some("overlay-frame-encoder"),
-                });
+            if let Some(frame) = frame {
+                let view = frame.texture.create_view(&TextureViewDescriptor::default());
+                let mut encoder =
+                    self.device
+                        .create_command_encoder(&CommandEncoderDescriptor {
+                            label: Some("overlay-frame-encoder"),
+                        });
 
-            let mut ctx = SceneRenderContext {
-                device: &self.device,
-                queue: &self.queue,
-                encoder: &mut encoder,
-                target_view: &view,
-                surface_format: self.config.format,
-                alpha_mode: self.config.alpha_mode,
-                monitor: &self.monitor,
-                dt_secs: clamp_dt(dt_secs),
-                state: shared_state,
-            };
-
-            if let Some(scene) = self.scene.as_mut() {
-                scene.prepare_and_simulate(&mut ctx);
-            }
-
-            {
-                let mut pass = ctx.encoder.begin_render_pass(&RenderPassDescriptor {
-                    label: Some("overlay-composite-pass"),
-                    color_attachments: &[Some(RenderPassColorAttachment {
-                        view: ctx.target_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: Operations {
-                            load: LoadOp::Clear(Color::TRANSPARENT),
-                            store: StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
+                let mut ctx = SceneRenderContext {
+                    device: &self.device,
+                    queue: &self.queue,
+                    encoder: &mut encoder,
+                    target_view: &view,
+                    surface_format: self.config.format,
+                    alpha_mode: self.config.alpha_mode,
+                    monitor: &self.monitor,
+                    dt_secs: clamp_dt(dt_secs),
+                    state: shared_state,
+                };
 
                 if let Some(scene) = self.scene.as_mut() {
-                    scene.render_into_pass(&mut pass, ctx.monitor, ctx.state);
+                    scene.prepare_and_simulate(&mut ctx);
                 }
 
-                if let Some(pipeline) = &self.debug_pipeline {
-                    pass.set_pipeline(pipeline);
-                    pass.draw(0..3, 0..1);
+                {
+                    let mut pass = ctx.encoder.begin_render_pass(&RenderPassDescriptor {
+                        label: Some("overlay-composite-pass"),
+                        color_attachments: &[Some(RenderPassColorAttachment {
+                            view: ctx.target_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: Operations {
+                                load: LoadOp::Clear(Color::TRANSPARENT),
+                                store: StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+
+                    if let Some(scene) = self.scene.as_mut() {
+                        scene.render_into_pass(&mut pass, ctx.monitor, ctx.state);
+                    }
+
+                    if let Some(pipeline) = &self.debug_pipeline {
+                        pass.set_pipeline(pipeline);
+                        pass.draw(0..3, 0..1);
+                    }
                 }
+
+                self.queue.submit(Some(encoder.finish()));
+                self.queue.present(frame);
             }
+        }
 
-            self.queue.submit(Some(encoder.finish()));
-            frame
-        };
-
-        self.queue.present(frame);
-        if reconfigure_after {
-            let _write_guard = self
-                .configure_gate
-                .write()
-                .expect("configure_gate poisoned");
-            self.surface.configure(&self.device, &self.config);
+        if needs_reconfigure_now || reconfigure_after {
+            configure_surface_guarded(
+                &self.device,
+                &self.surface,
+                &self.config,
+                &self.configure_gate,
+            )?;
         }
         Ok(())
     }

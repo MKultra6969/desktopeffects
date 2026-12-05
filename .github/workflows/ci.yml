@@ -202,8 +202,10 @@ jobs:
           Copy-Item "LICENSE" "$bundleDir\LICENSE"
           Copy-Item "README.md" "$bundleDir\README.md"
 
-          & "$bundleDir\desktopeffects.exe" --help
-          & "$bundleDir\desktopeffects.exe" --version
+          & "$bundleDir\desktopeffects.exe" --help | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "desktopeffects.exe --help failed with exit code $LASTEXITCODE" }
+          & "$bundleDir\desktopeffects.exe" --version | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "desktopeffects.exe --version failed with exit code $LASTEXITCODE" }
 
           $zipPath = "dist-ci\$bundleName.zip"
           Compress-Archive -Path $bundleDir -DestinationPath $zipPath -Force

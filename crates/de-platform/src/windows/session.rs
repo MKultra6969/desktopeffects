@@ -9,8 +9,8 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, RegisterClassExW,
-    WINDOW_EX_STYLE, WM_ENDSESSION, WM_QUERYENDSESSION, WM_WTSSESSION_CHANGE, WNDCLASSEXW,
-    WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    WINDOW_EX_STYLE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_QUERYENDSESSION,
+    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::w;
 
@@ -19,6 +19,7 @@ use crate::PlatformError;
 pub(super) enum SessionWindowEvent {
     ScreenLocked(bool),
     SessionEnding,
+    DisplayChanged,
 }
 
 /// RAII wrapper around the hidden top-level session message window.
@@ -168,6 +169,14 @@ unsafe extern "system" fn session_wnd_proc(
                 }
             }
             LRESULT(0)
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            let ptr =
+                unsafe { get_window_userdata(hwnd) } as *const mpsc::Sender<SessionWindowEvent>;
+            if let Some(tx) = unsafe { ptr.as_ref() } {
+                let _ = tx.send(SessionWindowEvent::DisplayChanged);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }

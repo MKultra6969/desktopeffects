@@ -24,6 +24,86 @@ pub struct Win32MonitorMapping {
     pub monitor: MonitorInfo,
 }
 
+/// Topology changes between two enumerated Win32 monitor layouts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MonitorLayoutDiff {
+    /// Monitor IDs removed from the active display topology.
+    pub removed: Vec<u64>,
+    /// Monitors whose physical/logical origin, DPI, refresh rate, and name stayed the same
+    /// and only physical width/height changed (can be resized in place).
+    pub resized: Vec<Win32MonitorMapping>,
+    /// Monitors whose ID persisted, but origin, DPI scale, refresh rate, or device name changed
+    /// (require recreating the overlay window & render worker so `MonitorInfo` updates cleanly).
+    pub recreated: Vec<Win32MonitorMapping>,
+    /// Newly connected monitors.
+    pub added: Vec<Win32MonitorMapping>,
+}
+
+impl MonitorLayoutDiff {
+    pub fn is_empty(&self) -> bool {
+        self.removed.is_empty()
+            && self.resized.is_empty()
+            && self.recreated.is_empty()
+            && self.added.is_empty()
+    }
+}
+
+/// Computes the surface lifecycle operations needed to transition from `old` to `new` monitors.
+pub fn diff_win32_monitors(
+    old: &[Win32MonitorMapping],
+    new: &[Win32MonitorMapping],
+) -> MonitorLayoutDiff {
+    let mut diff = MonitorLayoutDiff::default();
+
+    for old_m in old {
+        if !new.iter().any(|n| n.monitor.id == old_m.monitor.id) {
+            diff.removed.push(old_m.monitor.id);
+        }
+    }
+
+    for new_m in new {
+        match old.iter().find(|o| o.monitor.id == new_m.monitor.id) {
+            None => diff.added.push(new_m.clone()),
+            Some(old_m) => {
+                let same_phys_origin = old_m.phys_bounds[0] == new_m.phys_bounds[0]
+                    && old_m.phys_bounds[1] == new_m.phys_bounds[1];
+                let same_size = old_m.monitor.width == new_m.monitor.width
+                    && old_m.monitor.height == new_m.monitor.height;
+                let same_logical_origin =
+                    old_m.monitor.x == new_m.monitor.x && old_m.monitor.y == new_m.monitor.y;
+                let same_scale =
+                    (old_m.monitor.scale_factor - new_m.monitor.scale_factor).abs() < 1e-4;
+                let same_refresh =
+                    (old_m.monitor.refresh_hz - new_m.monitor.refresh_hz).abs() < 0.25;
+                let same_name = old_m.monitor.name == new_m.monitor.name;
+
+                if same_phys_origin
+                    && same_size
+                    && same_logical_origin
+                    && same_scale
+                    && same_refresh
+                    && same_name
+                {
+                    continue;
+                }
+
+                if same_phys_origin
+                    && same_logical_origin
+                    && same_scale
+                    && same_refresh
+                    && same_name
+                {
+                    diff.resized.push(new_m.clone());
+                } else {
+                    diff.recreated.push(new_m.clone());
+                }
+            }
+        }
+    }
+
+    diff
+}
+
 /// Normalizes a Win32 RECT `(left, top, right, bottom)` into `(x, y, width, height)`.
 pub fn normalize_win32_rect(left: i32, top: i32, right: i32, bottom: i32) -> (i32, i32, u32, u32) {
     let w = (right - left).max(0) as u32;
@@ -433,5 +513,86 @@ mod tests {
         // Window entirely on 100% right monitor maps relative to 1707.
         let (rx, ry, rw, rh) = physical_rect_to_logical([2660, 100, 3460, 700], &layout);
         assert_eq!((rx, ry, rw, rh), (1807, 100, 800, 600));
+    }
+
+    #[test]
+    fn diff_win32_monitors_detects_unchanged_resize_recreate_add_and_remove() {
+        let base = layout_win32_monitors(&[
+            Win32MonitorSpec {
+                id: 1,
+                name: "\\\\.\\DISPLAY1".into(),
+                phys_bounds: [0, 0, 1920, 1080],
+                work_bounds: [0, 0, 1920, 1040],
+                dpi: 96,
+                refresh_hz: 60.0,
+            },
+            Win32MonitorSpec {
+                id: 2,
+                name: "\\\\.\\DISPLAY2".into(),
+                phys_bounds: [1920, 0, 3840, 1080],
+                work_bounds: [1920, 0, 3840, 1080],
+                dpi: 96,
+                refresh_hz: 60.0,
+            },
+        ]);
+
+        // Unchanged (except work_bounds taskbar height) produces an empty surface diff.
+        let mut taskbar_only = base.clone();
+        taskbar_only[0].work_bounds = [0, 0, 1920, 1000];
+        assert!(diff_win32_monitors(&base, &taskbar_only).is_empty());
+
+        // Pure resolution change on DISPLAY1 -> resized in place; DISPLAY2 shifted -> recreated.
+        let resized_primary = layout_win32_monitors(&[
+            Win32MonitorSpec {
+                id: 1,
+                name: "\\\\.\\DISPLAY1".into(),
+                phys_bounds: [0, 0, 2560, 1440],
+                work_bounds: [0, 0, 2560, 1400],
+                dpi: 96,
+                refresh_hz: 60.0,
+            },
+            Win32MonitorSpec {
+                id: 2,
+                name: "\\\\.\\DISPLAY2".into(),
+                phys_bounds: [2560, 0, 4480, 1080],
+                work_bounds: [2560, 0, 4480, 1080],
+                dpi: 96,
+                refresh_hz: 60.0,
+            },
+        ]);
+        let diff = diff_win32_monitors(&base, &resized_primary);
+        assert!(diff.removed.is_empty());
+        assert!(diff.added.is_empty());
+        assert_eq!(diff.resized.len(), 1);
+        assert_eq!(diff.resized[0].monitor.id, 1);
+        assert_eq!(diff.recreated.len(), 1);
+        assert_eq!(diff.recreated[0].monitor.id, 2);
+
+        // DPI change on DISPLAY1, DISPLAY2 unplugged, DISPLAY3 plugged in.
+        let hotplug = layout_win32_monitors(&[
+            Win32MonitorSpec {
+                id: 1,
+                name: "\\\\.\\DISPLAY1".into(),
+                phys_bounds: [0, 0, 1920, 1080],
+                work_bounds: [0, 0, 1920, 1040],
+                dpi: 144,
+                refresh_hz: 60.0,
+            },
+            Win32MonitorSpec {
+                id: 3,
+                name: "\\\\.\\DISPLAY3".into(),
+                phys_bounds: [1920, 0, 3840, 1080],
+                work_bounds: [1920, 0, 3840, 1080],
+                dpi: 96,
+                refresh_hz: 144.0,
+            },
+        ]);
+        let diff2 = diff_win32_monitors(&base, &hotplug);
+        assert_eq!(diff2.removed, vec![2]);
+        assert!(diff2.resized.is_empty());
+        assert_eq!(diff2.recreated.len(), 1);
+        assert_eq!(diff2.recreated[0].monitor.id, 1);
+        assert_eq!(diff2.added.len(), 1);
+        assert_eq!(diff2.added[0].monitor.id, 3);
     }
 }

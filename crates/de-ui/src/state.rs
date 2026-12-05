@@ -666,7 +666,10 @@ impl SettingsApp {
                 if should_focus {
                     tasks.push(iced::window::oldest().then(|maybe_id| {
                         if let Some(id) = maybe_id {
-                            iced::window::gain_focus(id)
+                            Task::batch([
+                                iced::window::minimize(id, false),
+                                iced::window::gain_focus(id),
+                            ])
                         } else {
                             Task::none()
                         }

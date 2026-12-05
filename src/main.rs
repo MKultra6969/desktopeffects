@@ -1,5 +1,9 @@
 //! Entry point for `desktopeffects`: dispatches either the background overlay daemon
 //! or the on-demand `--settings` `iced` configuration window.
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
 
 mod ipc_server;
 
@@ -1179,16 +1183,63 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn crash_log_path() -> Option<PathBuf> {
+    let dir = Config::default_config_path().ok()?.parent()?.to_path_buf();
+    Some(dir.join("crash.log"))
+}
+
+#[cfg(target_os = "windows")]
+fn append_crash_log(text: &str) {
+    use std::io::Write;
+    let Some(path) = crash_log_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{text}");
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn install_windows_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>");
+        let bt = std::backtrace::Backtrace::force_capture();
+        append_crash_log(&format!(
+            "=== PANIC on thread '{name}' ===\n{info}\nBacktrace:\n{bt}\n"
+        ));
+        prev(info);
+    }));
+}
+
 fn main() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        de_platform::windows::attach_parent_console_if_needed();
+        install_windows_panic_hook();
+    }
+
     cleanup_stale_update_backup();
     let cli = parse_args(std::env::args().skip(1))?;
     init_tracing(cli.debug);
 
-    if cli.settings {
-        return de_ui::run_settings_ui();
+    let result = if cli.settings {
+        de_ui::run_settings_ui()
+    } else {
+        run_daemon(cli)
+    };
+
+    #[cfg(target_os = "windows")]
+    if let Err(ref err) = result {
+        append_crash_log(&format!("=== FATAL ERROR ===\n{err:?}\n"));
     }
 
-    run_daemon(cli)
+    result
 }
 
 #[cfg(test)]

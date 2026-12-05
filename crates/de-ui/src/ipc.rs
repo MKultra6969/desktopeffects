@@ -4,6 +4,8 @@
 use std::fs;
 #[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(windows)]
+use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(unix)]
@@ -13,7 +15,7 @@ use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::thread;
 use std::time::Duration;
 
@@ -115,7 +117,33 @@ pub(crate) fn try_focus_existing_settings() -> bool {
     stream.write_all(b"focus\n").is_ok()
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+const SETTINGS_PIPE_PATH: &str = r"\\.\pipe\desktopeffects-settings";
+
+#[cfg(windows)]
+fn try_focus_existing_settings_at(path: &str) -> bool {
+    const ERROR_PIPE_BUSY: i32 = 231;
+
+    for attempt in 0..5 {
+        match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+            Ok(mut pipe) => {
+                return pipe.write_all(b"focus\n").is_ok() && pipe.flush().is_ok();
+            }
+            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempt < 4 => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+pub(crate) fn try_focus_existing_settings() -> bool {
+    try_focus_existing_settings_at(SETTINGS_PIPE_PATH)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn try_focus_existing_settings() -> bool {
     false
 }
@@ -180,12 +208,156 @@ impl Drop for SettingsSingleInstanceGuard {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) struct SettingsSingleInstanceGuard {
+    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl SettingsSingleInstanceGuard {
+    pub(crate) fn start(focus_tx: mpsc::Sender<()>) -> Option<Self> {
+        Self::start_at(SETTINGS_PIPE_PATH.to_string(), focus_tx)
+    }
+
+    fn start_at(path: String, focus_tx: mpsc::Sender<()>) -> Option<Self> {
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let join = thread::Builder::new()
+            .name("de-ui-focus-listener".to_string())
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .enable_time()
+                    .build()
+                else {
+                    let _ = ready_tx.send(false);
+                    return;
+                };
+
+                runtime.block_on(async move {
+                    let Ok(mut server) = de_core::ipc::windows::create_server(&path, true) else {
+                        let _ = ready_tx.send(false);
+                        return;
+                    };
+                    let _ = ready_tx.send(true);
+
+                    loop {
+                        tokio::select! {
+                            _ = &mut stop_rx => break,
+                            res = server.connect() => {
+                                if res.is_err() {
+                                    break;
+                                }
+                                let next_server =
+                                    de_core::ipc::windows::create_server(&path, false).ok();
+                                let connected = server;
+                                let mut buf = [0u8; 64];
+                                let read_result = tokio::time::timeout(
+                                    Duration::from_millis(300),
+                                    async {
+                                        let mut total = 0usize;
+                                        while total < buf.len() {
+                                            connected.readable().await.ok()?;
+                                            match connected.try_read(&mut buf[total..]) {
+                                                Ok(0) => break,
+                                                Ok(n) => {
+                                                    total += n;
+                                                    if buf[..total].contains(&b'\n') {
+                                                        break;
+                                                    }
+                                                }
+                                                Err(err)
+                                                    if err.kind()
+                                                        == std::io::ErrorKind::WouldBlock =>
+                                                {
+                                                    continue;
+                                                }
+                                                Err(_) => return None,
+                                            }
+                                        }
+                                        Some(total)
+                                    },
+                                )
+                                .await;
+
+                                if let Ok(Some(n)) = read_result
+                                    && let Ok(text) = std::str::from_utf8(&buf[..n])
+                                    && text.trim() == "focus"
+                                {
+                                    let _ = focus_tx.send(());
+                                }
+                                drop(connected);
+                                match next_server {
+                                    Some(next) => server = next,
+                                    None => break,
+                                }
+                            }
+                        }
+                    }
+                });
+            })
+            .ok()?;
+
+        if ready_rx.recv().unwrap_or(false) {
+            Some(Self {
+                stop_tx: Some(stop_tx),
+                join: Some(join),
+            })
+        } else {
+            let _ = join.join();
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SettingsSingleInstanceGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) struct SettingsSingleInstanceGuard;
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl SettingsSingleInstanceGuard {
     pub(crate) fn start(_focus_tx: mpsc::Sender<()>) -> Option<Self> {
         Some(Self)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn windows_single_instance_guard_receives_focus_and_blocks_duplicate() {
+        let pipe = format!(
+            r"\\.\pipe\desktopeffects-settings-test-{}",
+            std::process::id()
+        );
+        assert!(!try_focus_existing_settings_at(&pipe));
+
+        let (tx, rx) = mpsc::channel();
+        let guard = SettingsSingleInstanceGuard::start_at(pipe.clone(), tx)
+            .expect("first settings instance should bind named pipe");
+
+        // Second guard on the same pipe must fail because first_pipe_instance is enforced.
+        let (tx2, _rx2) = mpsc::channel();
+        assert!(SettingsSingleInstanceGuard::start_at(pipe.clone(), tx2).is_none());
+
+        assert!(try_focus_existing_settings_at(&pipe));
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("focus signal should arrive over named pipe");
+
+        drop(guard);
     }
 }
