@@ -32,11 +32,17 @@
         return [];
     }
 
-    function isOwnOverlay(w, appClass, caption) {
+    function isOwnOverlay(w, appClass, resourceName, caption) {
+        const ac = String(appClass || "");
+        const rn = String(resourceName || "");
+        const cap = String(caption || "");
         if (
-            appClass === "desktopeffects" ||
-            appClass === "org.desktopeffects.overlay" ||
-            caption.indexOf("desktopeffects-overlay-") === 0
+            ac === "desktopeffects" ||
+            ac === "org.desktopeffects.overlay" ||
+            ac === "desktopeffects-overlay" ||
+            rn === "desktopeffects" ||
+            rn === "desktopeffects-overlay" ||
+            cap.indexOf("desktopeffects-overlay") === 0
         ) {
             return true;
         }
@@ -90,9 +96,10 @@
                 continue;
             }
 
-            const appClass = String(w.resourceClass || w.resourceName || "");
+            const resourceName = String(w.resourceName || "");
+            const appClass = String(w.resourceClass || resourceName || "");
             const caption = String(w.caption || "");
-            if (isOwnOverlay(w, appClass, caption)) {
+            if (isOwnOverlay(w, appClass, resourceName, caption)) {
                 applyCapturePrivacy(w);
                 continue;
             }
@@ -148,9 +155,10 @@
                     for (let j = 0; j < all.length; j++) {
                         const win = all[j];
                         if (!win || win.deleted) continue;
-                        const ac = String(win.resourceClass || win.resourceName || "");
+                        const rn = String(win.resourceName || "");
+                        const ac = String(win.resourceClass || rn || "");
                         const cap = String(win.caption || "");
-                        if (isOwnOverlay(win, ac, cap)) {
+                        if (isOwnOverlay(win, ac, rn, cap)) {
                             applyCapturePrivacy(win);
                         }
                     }
@@ -198,9 +206,10 @@
         if (!w) {
             return;
         }
-        const appClass = String(w.resourceClass || w.resourceName || "");
+        const resourceName = String(w.resourceName || "");
+        const appClass = String(w.resourceClass || resourceName || "");
         const caption = String(w.caption || "");
-        if (isOwnOverlay(w, appClass, caption)) {
+        if (isOwnOverlay(w, appClass, resourceName, caption)) {
             applyCapturePrivacy(w);
         }
 

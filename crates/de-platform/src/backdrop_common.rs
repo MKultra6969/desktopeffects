@@ -42,12 +42,12 @@ pub struct LiveCapturePolicyDecision {
 
 /// Evaluates the unified anti-feedback-loop policy before starting live screen capture.
 ///
-/// Live capture is **never** permitted when `show_in_screenshots == true` (which would capture
-/// the overlay itself and create an infinite feedback loop) or when the platform backend cannot
-/// guarantee per-window capture exclusion.
+/// Live capture is permitted whenever the platform backend guarantees per-window capture
+/// exclusion for our own overlays. Backends automatically enforce capture exclusion while
+/// live capture is active so users do not need to manually toggle screenshot settings.
 pub fn evaluate_live_capture_policy(
     requested: bool,
-    show_in_screenshots: bool,
+    _show_in_screenshots: bool,
     backend_supports_exclusion: bool,
     has_wallpaper: bool,
     unsupported_reason: &str,
@@ -57,19 +57,6 @@ pub fn evaluate_live_capture_policy(
             BackdropStatus::WallpaperActive
         } else {
             BackdropStatus::ProceduralOnly
-        };
-        return LiveCapturePolicyDecision {
-            can_run_live_capture: false,
-            status,
-        };
-    }
-
-    if show_in_screenshots {
-        let reason = "Hide overlay from screenshots to enable Live screen".to_string();
-        let status = if has_wallpaper {
-            BackdropStatus::FallbackToWallpaper(reason)
-        } else {
-            BackdropStatus::FallbackToProcedural(reason)
         };
         return LiveCapturePolicyDecision {
             can_run_live_capture: false,
@@ -157,6 +144,7 @@ pub fn decode_wallpaper_bytes(bytes: &[u8], revision: u64) -> Option<DecodedWall
             rgba8: Arc::from(rgba.into_raw()),
             revision,
             is_live: false,
+            includes_overlay: false,
         },
         shadow_tint,
     })
@@ -345,26 +333,25 @@ mod tests {
     }
 
     #[test]
-    fn anti_feedback_loop_policy_never_allows_capture_when_shown_in_screenshots() {
-        let with_wp = evaluate_live_capture_policy(true, true, true, true, "");
-        assert!(!with_wp.can_run_live_capture);
-        assert!(matches!(
-            with_wp.status,
-            BackdropStatus::FallbackToWallpaper(ref msg) if msg.contains("screenshots")
-        ));
+    fn live_capture_policy_requires_backend_exclusion_regardless_of_screenshot_toggle() {
+        let with_ss_flag = evaluate_live_capture_policy(true, true, true, true, "");
+        assert!(with_ss_flag.can_run_live_capture);
+        assert_eq!(with_ss_flag.status, BackdropStatus::LiveCaptureActive);
 
-        let without_wp = evaluate_live_capture_policy(true, true, true, false, "");
-        assert!(!without_wp.can_run_live_capture);
-        assert!(matches!(
-            without_wp.status,
-            BackdropStatus::FallbackToProcedural(ref msg) if msg.contains("screenshots")
-        ));
-
-        let unsupported = evaluate_live_capture_policy(true, false, false, true, "No exclusion");
-        assert!(!unsupported.can_run_live_capture);
+        let unsupported_with_wp =
+            evaluate_live_capture_policy(true, false, false, true, "No exclusion");
+        assert!(!unsupported_with_wp.can_run_live_capture);
         assert_eq!(
-            unsupported.status,
+            unsupported_with_wp.status,
             BackdropStatus::FallbackToWallpaper("No exclusion".to_string())
+        );
+
+        let unsupported_no_wp =
+            evaluate_live_capture_policy(true, true, false, false, "No exclusion");
+        assert!(!unsupported_no_wp.can_run_live_capture);
+        assert_eq!(
+            unsupported_no_wp.status,
+            BackdropStatus::FallbackToProcedural("No exclusion".to_string())
         );
 
         let allowed = evaluate_live_capture_policy(true, false, true, true, "");

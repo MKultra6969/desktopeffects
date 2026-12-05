@@ -7,6 +7,8 @@ pub mod detect;
 mod gnome_bridge;
 pub mod gnome_wayland;
 mod kwin_bridge;
+#[cfg(feature = "pipewire-capture")]
+pub mod pipewire_capture;
 pub mod power;
 mod services;
 pub mod tray;

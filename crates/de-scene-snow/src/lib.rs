@@ -52,7 +52,7 @@ use icicles::{
     GpuDebrisInstance, GpuDropInstance, GpuIcicleInstance, IciclePassUniforms, IcicleState,
     IciclesConfig, IciclesSim, LightSample,
 };
-use liquid_glass::{BackdropPyramid, GpuGlassUniforms};
+use liquid_glass::{BackdropPyramid, GpuGlassUniforms, OverlayMaskViews};
 use rain::{ExternalGlassDrop, GpuRainUniforms};
 use snowball::{GpuSnowballImpulse, LEDGE_SUMMARY_WORDS, MAX_SNOWBALL_IMPULSES, SnowPresenceCache};
 
@@ -2109,13 +2109,27 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             .take()
             .unwrap_or_else(|| BackdropPyramid::new(ctx.device, ctx.queue));
         let (has_backdrop, backdrop_is_live) = {
-            let views = pyramid.sync_and_blur(
+            let overlay_mask = OverlayMaskViews {
+                rain_field: self
+                    .resources
+                    .as_ref()
+                    .filter(|_| has_rain && self.glass_blob_count > 0)
+                    .map(|r| &r.rain_field_view),
+                condensation: self
+                    .resources
+                    .as_ref()
+                    .filter(|_| cfg.condensation.enabled)
+                    .map(|r| &r.condensation_view),
+                dt_secs: ctx.dt_secs,
+            };
+            let views = pyramid.sync_and_blur_with_overlay_mask(
                 ctx.device,
                 ctx.queue,
                 ctx.encoder,
                 backdrop_source,
                 cfg.quality.blur_pyramid_levels,
                 cfg.liquid_glass.blur_strength,
+                overlay_mask,
             );
             let has_bg = views.has_backdrop;
             let is_live = views.is_live;
@@ -3982,6 +3996,7 @@ mod tests {
             ("desktop_ice.wgsl", DESKTOP_ICE_WGSL),
             ("condensation.wgsl", CONDENSATION_WGSL),
             ("kawase_blur.wgsl", KAWASE_BLUR_WGSL),
+            ("clean_backdrop.wgsl", liquid_glass::CLEAN_BACKDROP_WGSL),
         ] {
             let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| {
                 panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src))
@@ -4021,6 +4036,7 @@ mod tests {
             ("desktop_ice.wgsl", DESKTOP_ICE_WGSL),
             ("condensation.wgsl", CONDENSATION_WGSL),
             ("kawase_blur.wgsl", KAWASE_BLUR_WGSL),
+            ("clean_backdrop.wgsl", liquid_glass::CLEAN_BACKDROP_WGSL),
         ] {
             let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| {
                 panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src))
@@ -4248,6 +4264,7 @@ mod tests {
             rgba8: Arc::from(rgba.into_boxed_slice()),
             revision: 1,
             is_live: false,
+            includes_overlay: false,
         };
 
         let scenarios = [

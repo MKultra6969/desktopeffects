@@ -188,6 +188,7 @@ pub struct KdeWaylandOverlayBackend {
     kwin_rx: mpsc::Receiver<KWinBridgeUpdate>,
     _kwin_bridge: Option<KWinBridgeHandle>,
     backdrop_capture: LinuxBackdropCapture,
+    show_in_screenshots: bool,
 }
 
 impl KdeWaylandOverlayBackend {
@@ -252,10 +253,17 @@ impl KdeWaylandOverlayBackend {
         );
 
         let services = LinuxServices::start(initial_preset, language)?;
-        let backdrop_capture = LinuxBackdropCapture::new(
+        let mut backdrop_capture = LinuxBackdropCapture::new(
             LinuxCaptureCapability::KdeWayland,
             Some(services.runtime().clone()),
         );
+        let initial_monitors: Vec<MonitorInfo> = state
+            .surfaces
+            .values()
+            .filter(|entry| entry.configured)
+            .map(|entry| entry.monitor.clone())
+            .collect();
+        backdrop_capture.set_monitors(initial_monitors);
         let (kwin_tx, kwin_rx) = mpsc::channel();
         let kwin_bridge = match KWinBridgeHandle::start(services.runtime().clone(), kwin_tx) {
             Ok(bridge) => Some(bridge),
@@ -276,7 +284,17 @@ impl KdeWaylandOverlayBackend {
             kwin_rx,
             _kwin_bridge: kwin_bridge,
             backdrop_capture,
+            show_in_screenshots: false,
         })
+    }
+
+    fn sync_kwin_capture_privacy(&self) {
+        if let Some(bridge) = &self._kwin_bridge {
+            // Respect the user's screenshot visibility setting directly — when the overlay is
+            // visible in capture (or on KWin < 6.6 without `excludeFromCapture`), the GPU
+            // clean-backdrop pass strips our own droplets/condensation automatically.
+            bridge.set_show_in_screenshots(self.show_in_screenshots);
+        }
     }
 }
 
@@ -311,11 +329,30 @@ impl OverlayBackend for KdeWaylandOverlayBackend {
                 }
             }
         }
+        let monitors_changed = events.iter().any(|e| {
+            matches!(
+                e,
+                OverlayEvent::SurfaceReady(_)
+                    | OverlayEvent::SurfaceResized { .. }
+                    | OverlayEvent::SurfaceRemoved { .. }
+            )
+        });
+        if monitors_changed {
+            let monitors: Vec<MonitorInfo> = self
+                .state
+                .surfaces
+                .values()
+                .filter(|entry| entry.configured)
+                .map(|entry| entry.monitor.clone())
+                .collect();
+            self.backdrop_capture.set_monitors(monitors);
+        }
         self.services.drain_events(&mut events);
         if let Some(bridge) = &self._kwin_bridge {
             self.backdrop_capture
                 .set_kwin_exclusion_confirmed(bridge.exclude_from_capture_supported());
         }
+        self.sync_kwin_capture_privacy();
         let (wp_init, has_wp) = self.services.wallpaper_state();
         self.backdrop_capture.set_wallpaper_state(wp_init, has_wp);
         self.backdrop_capture.drain_events(&mut events);
@@ -323,6 +360,7 @@ impl OverlayBackend for KdeWaylandOverlayBackend {
     }
 
     fn sync_tray_state(&self, paused: bool, preset: PresetKind) {
+        self.backdrop_capture.set_paused(paused);
         self.services.sync_tray(paused, preset);
     }
 
@@ -339,20 +377,20 @@ impl OverlayBackend for KdeWaylandOverlayBackend {
     }
 
     fn set_show_in_screenshots(&mut self, show: bool) {
-        if let Some(bridge) = &self._kwin_bridge {
-            bridge.set_show_in_screenshots(show);
-        }
+        self.show_in_screenshots = show;
         self.backdrop_capture.set_show_in_screenshots(show);
+        self.sync_kwin_capture_privacy();
     }
 
     fn set_live_capture(&mut self, enabled: bool, fps: u32, show_in_screenshots: bool) {
+        self.show_in_screenshots = show_in_screenshots;
         if let Some(bridge) = &self._kwin_bridge {
-            bridge.set_show_in_screenshots(show_in_screenshots);
             self.backdrop_capture
                 .set_kwin_exclusion_confirmed(bridge.exclude_from_capture_supported());
         }
         self.backdrop_capture
             .set_live_capture(enabled, fps, show_in_screenshots);
+        self.sync_kwin_capture_privacy();
     }
 
     fn ack_surface_destroyed(&mut self, monitor_id: u64) {

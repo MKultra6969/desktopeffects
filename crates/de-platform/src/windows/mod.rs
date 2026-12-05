@@ -312,6 +312,15 @@ mod win32_impl {
             }
         }
 
+        fn apply_all_display_affinities(&mut self) {
+            let show = self.show_in_screenshots;
+            for win in self.windows.values_mut() {
+                let ok = unsafe { apply_display_affinity(win.hwnd, show) };
+                win.excluded_from_capture = !show && ok;
+            }
+            self.sync_backdrop_exclusion();
+        }
+
         fn sync_backdrop_exclusion(&mut self) {
             let all_excluded = !self.windows.is_empty()
                 && self.windows.values().all(|w| w.excluded_from_capture);
@@ -555,11 +564,7 @@ mod win32_impl {
 
         fn set_show_in_screenshots(&mut self, show: bool) {
             self.show_in_screenshots = show;
-            for win in self.windows.values_mut() {
-                let ok = unsafe { apply_display_affinity(win.hwnd, show) };
-                win.excluded_from_capture = !show && ok;
-            }
-            self.sync_backdrop_exclusion();
+            self.apply_all_display_affinities();
         }
 
         fn set_live_capture(&mut self, enabled: bool, fps: u32, show_in_screenshots: bool) {

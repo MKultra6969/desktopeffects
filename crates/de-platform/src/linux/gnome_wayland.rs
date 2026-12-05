@@ -254,10 +254,17 @@ impl GnomeWaylandOverlayBackend {
         );
 
         let services = LinuxServices::start(initial_preset, language)?;
-        let backdrop_capture = LinuxBackdropCapture::new(
+        let mut backdrop_capture = LinuxBackdropCapture::new(
             LinuxCaptureCapability::GnomeWayland,
             Some(services.runtime().clone()),
         );
+        let initial_monitors: Vec<MonitorInfo> = state
+            .windows
+            .values()
+            .filter(|entry| entry.configured)
+            .map(|entry| entry.monitor.clone())
+            .collect();
+        backdrop_capture.set_monitors(initial_monitors);
         let (gnome_tx, gnome_rx) = mpsc::channel();
         let gnome_bridge = match GnomeBridgeHandle::start(services.runtime(), gnome_tx, language) {
             Ok(bridge) => Some(bridge),
@@ -324,6 +331,24 @@ impl OverlayBackend for GnomeWaylandOverlayBackend {
                 }
             }
         }
+        let monitors_changed = events.iter().any(|e| {
+            matches!(
+                e,
+                OverlayEvent::SurfaceReady(_)
+                    | OverlayEvent::SurfaceResized { .. }
+                    | OverlayEvent::SurfaceRemoved { .. }
+            )
+        });
+        if monitors_changed {
+            let monitors: Vec<MonitorInfo> = self
+                .state
+                .windows
+                .values()
+                .filter(|entry| entry.configured)
+                .map(|entry| entry.monitor.clone())
+                .collect();
+            self.backdrop_capture.set_monitors(monitors);
+        }
         self.services.drain_events(&mut events);
         let (wp_init, has_wp) = self.services.wallpaper_state();
         self.backdrop_capture.set_wallpaper_state(wp_init, has_wp);
@@ -332,6 +357,7 @@ impl OverlayBackend for GnomeWaylandOverlayBackend {
     }
 
     fn sync_tray_state(&self, paused: bool, preset: PresetKind) {
+        self.backdrop_capture.set_paused(paused);
         self.services.sync_tray(paused, preset);
     }
 

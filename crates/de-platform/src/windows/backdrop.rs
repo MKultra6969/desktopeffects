@@ -66,6 +66,7 @@ mod win32_backdrop {
     pub struct WindowsBackdropCapture {
         stop_flag: Arc<AtomicBool>,
         paused_flag: Arc<AtomicBool>,
+        includes_overlay: Arc<AtomicBool>,
         fps_atomic: Arc<AtomicU32>,
         monitors: Arc<Mutex<Vec<MonitorInfo>>>,
         worker: Option<JoinHandle<()>>,
@@ -74,11 +75,16 @@ mod win32_backdrop {
     }
 
     impl WindowsBackdropCapture {
-        pub fn new(monitors: Vec<MonitorInfo>, paused_flag: Arc<AtomicBool>) -> Self {
+        pub fn new(
+            monitors: Vec<MonitorInfo>,
+            paused_flag: Arc<AtomicBool>,
+            includes_overlay: Arc<AtomicBool>,
+        ) -> Self {
             let (tx, rx) = mpsc::channel();
             Self {
                 stop_flag: Arc::new(AtomicBool::new(false)),
                 paused_flag,
+                includes_overlay,
                 fps_atomic: Arc::new(AtomicU32::new(20)),
                 monitors: Arc::new(Mutex::new(monitors)),
                 worker: None,
@@ -103,6 +109,7 @@ mod win32_backdrop {
             self.stop_flag.store(false, Ordering::SeqCst);
             let stop_flag = Arc::clone(&self.stop_flag);
             let paused_flag = Arc::clone(&self.paused_flag);
+            let includes_overlay = Arc::clone(&self.includes_overlay);
             let fps_atomic = Arc::clone(&self.fps_atomic);
             let monitors = Arc::clone(&self.monitors);
             let tx = self.tx.clone();
@@ -137,6 +144,7 @@ mod win32_backdrop {
                                     rgba8: Arc::from(rgba8),
                                     revision,
                                     is_live: true,
+                                    includes_overlay: includes_overlay.load(Ordering::Relaxed),
                                 };
                                 if tx
                                     .send(CaptureMsg::Frame {
@@ -273,6 +281,7 @@ mod win32_backdrop {
         wallpaper_rx: mpsc::Receiver<WallpaperMsg>,
         live_capture: WindowsBackdropCapture,
         paused_flag: Arc<AtomicBool>,
+        includes_overlay: Arc<AtomicBool>,
         requested_live: bool,
         live_fps: u32,
         show_in_screenshots: bool,
@@ -290,13 +299,19 @@ mod win32_backdrop {
             spawn_windows_wallpaper_watcher(Arc::clone(&wallpaper_stop), wp_tx);
 
             let paused_flag = Arc::new(AtomicBool::new(false));
-            let live_capture = WindowsBackdropCapture::new(monitors, Arc::clone(&paused_flag));
+            let includes_overlay = Arc::new(AtomicBool::new(!exclusion_supported));
+            let live_capture = WindowsBackdropCapture::new(
+                monitors,
+                Arc::clone(&paused_flag),
+                Arc::clone(&includes_overlay),
+            );
 
             Self {
                 wallpaper_stop,
                 wallpaper_rx,
                 live_capture,
                 paused_flag,
+                includes_overlay,
                 requested_live: false,
                 live_fps: 20,
                 show_in_screenshots: false,
@@ -361,12 +376,16 @@ mod win32_backdrop {
         }
 
         fn reconcile_policy(&mut self) {
+            self.includes_overlay.store(
+                !self.exclusion_supported || self.show_in_screenshots,
+                Ordering::Relaxed,
+            );
             let decision = evaluate_live_capture_policy(
                 self.requested_live,
                 self.show_in_screenshots,
-                self.exclusion_supported,
+                true,
                 self.has_wallpaper,
-                "Windows SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed",
+                "Windows live screen capture unavailable",
             );
 
             if decision.can_run_live_capture {

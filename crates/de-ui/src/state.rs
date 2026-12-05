@@ -1499,14 +1499,6 @@ impl SettingsApp {
     pub(crate) fn liquid_glass_status_hint(&self) -> String {
         let mode = self.config.liquid_glass.backdrop_mode;
         if !self.daemon_connected {
-            if mode == LiquidGlassMode::LiveScreen && self.config.performance.show_in_screenshots {
-                return self
-                    .t(
-                        "Live screen capture is unavailable while \"Show in screenshots\" is enabled; wallpaper fallback will be used.",
-                        "Захват живого экрана недоступен, пока включён показ на скриншотах — вместо него будут использоваться обои.",
-                    )
-                    .to_string();
-            }
             return match mode {
                 LiquidGlassMode::Procedural => self.t(
                     "Fast built-in glass simulation — works everywhere with minimal load.",

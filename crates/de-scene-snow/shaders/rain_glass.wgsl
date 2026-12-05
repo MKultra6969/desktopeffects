@@ -472,18 +472,9 @@ fn fs_glass(in: FullVsOut) -> @location(0) vec4<f32> {
     // dual specular highlights that read convincingly on both light and dark windows.
     let refract_gain = clamp(u.refraction_strength, 0.0, 1.5);
     let wp = clamp(u.wallpaper_tint, vec3<f32>(0.08), vec3<f32>(0.96));
-
-    // Soft spherical environment reflection: when a wallpaper backdrop exists, average two wide
-    // refracted/reflected taps so droplets over windows catch living ambient hues on their
-    // Fresnel rim & caustic arc without revealing sharp wallpaper details through windows.
-    var env_ambient = wp;
-    if (u.has_backdrop != 0u) {
-        let refl_uv_a = clamp(in.uv + refract_vec.xy * 0.16, vec2<f32>(0.01), vec2<f32>(0.99));
-        let refl_uv_b = clamp(in.uv - refract_vec.xy * 0.12 + vec2<f32>(0.0, -0.08), vec2<f32>(0.01), vec2<f32>(0.99));
-        let tap_a = textureSampleLevel(backdrop_sharp_tex, field_sampler, refl_uv_a, 0.0).rgb;
-        let tap_b = textureSampleLevel(backdrop_sharp_tex, field_sampler, refl_uv_b, 0.0).rgb;
-        env_ambient = mix(wp, 0.5 * (tap_a + tap_b), 0.55);
-    }
+    // Keep over-window synthetic reflections neutral glass so wallpaper colors never bleed
+    // onto open windows when LiveScreen capture is not active.
+    let env_ambient = mix(vec3<f32>(0.78, 0.88, 0.98), wp, 0.15);
 
     let sky_ibl = clamp(
         mix(vec3<f32>(0.84, 0.93, 1.0), env_ambient * 0.62 + vec3<f32>(0.46), 0.42) * tod,

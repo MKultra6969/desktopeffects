@@ -233,6 +233,7 @@ mod macos_backdrop {
                 rgba8: Arc::from(rgba),
                 revision,
                 is_live: false,
+                includes_overlay: false,
             },
             shadow_tint,
         })
@@ -519,21 +520,21 @@ mod tests {
             BackdropStatus::FallbackToProcedural(MACOS_LIVE_CAPTURE_UNSUPPORTED_REASON.to_string())
         );
 
-        // Live requested, shown in screenshots, wallpaper available -> screenshot anti-feedback-loop takes priority
+        // Live requested, shown in screenshots, wallpaper available -> still reports macOS Milestone 2 reason
         let live_ss_wp = evaluate_macos_live_capture_policy(true, true, true);
         assert!(!live_ss_wp.can_run_live_capture);
-        assert!(matches!(
+        assert_eq!(
             live_ss_wp.status,
-            BackdropStatus::FallbackToWallpaper(ref msg) if msg.contains("screenshots")
-        ));
+            BackdropStatus::FallbackToWallpaper(MACOS_LIVE_CAPTURE_UNSUPPORTED_REASON.to_string())
+        );
 
-        // Live requested, shown in screenshots, no wallpaper -> fallback to procedural with screenshot reason
+        // Live requested, shown in screenshots, no wallpaper -> reports macOS Milestone 2 reason
         let live_ss_no_wp = evaluate_macos_live_capture_policy(true, true, false);
         assert!(!live_ss_no_wp.can_run_live_capture);
-        assert!(matches!(
+        assert_eq!(
             live_ss_no_wp.status,
-            BackdropStatus::FallbackToProcedural(ref msg) if msg.contains("screenshots")
-        ));
+            BackdropStatus::FallbackToProcedural(MACOS_LIVE_CAPTURE_UNSUPPORTED_REASON.to_string())
+        );
 
         // Live not requested, wallpaper available -> WallpaperActive
         let wp_only = evaluate_macos_live_capture_policy(false, false, true);

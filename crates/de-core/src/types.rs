@@ -227,6 +227,10 @@ pub struct BackdropImage {
     pub rgba8: Arc<[u8]>,
     pub revision: u64,
     pub is_live: bool,
+    /// `true` when the live capture stream includes our own overlay (e.g. compositors without
+    /// per-window capture exclusion such as KDE Plasma < 6.6 or GNOME Wayland, or when the user
+    /// keeps the overlay visible in screenshots). Triggers the GPU anti-feedback filter pass.
+    pub includes_overlay: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

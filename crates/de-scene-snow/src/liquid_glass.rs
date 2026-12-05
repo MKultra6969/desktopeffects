@@ -21,11 +21,36 @@ use wgpu::{
 /// Embedded WGSL source for the Dual-Kawase downsample/upsample shader.
 pub const KAWASE_BLUR_WGSL: &str = include_str!("../shaders/kawase_blur.wgsl");
 
+/// Embedded WGSL source for the anti-feedback clean-backdrop filter shader.
+pub const CLEAN_BACKDROP_WGSL: &str = include_str!("../shaders/clean_backdrop.wgsl");
+
 /// Embedded WGSL source for the two-pass Liquid Glass droplet shader.
 pub const RAIN_GLASS_WGSL: &str = include_str!("../shaders/rain_glass.wgsl");
 
 /// Maximum Dual-Kawase pyramid depth (`1/2`, `1/4`, `1/8`, `1/16`).
 pub const MAX_BLUR_LEVELS: u32 = 4;
+
+/// Uniform buffer for `clean_backdrop.wgsl` (32 bytes, 16-byte aligned).
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable, Debug, Default, PartialEq)]
+pub struct CleanUniforms {
+    pub texel_size: [f32; 2],
+    pub dt_decay: f32,
+    pub has_rain_field: u32,
+    pub has_condensation: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+
+/// Optional previous-frame overlay mask views used to strip own droplets/condensation from
+/// live screen captures that include the overlay (`BackdropImage::includes_overlay == true`).
+#[derive(Default, Clone, Copy)]
+pub struct OverlayMaskViews<'a> {
+    pub rain_field: Option<&'a TextureView>,
+    pub condensation: Option<&'a TextureView>,
+    pub dt_secs: f32,
+}
 
 /// Uniform buffer for `kawase_blur.wgsl` (16 bytes).
 #[repr(C)]
@@ -72,10 +97,21 @@ pub struct BackdropViews<'a> {
 }
 
 struct MipTarget {
-    _tex: Texture,
+    tex: Texture,
     view: TextureView,
     width: u32,
     height: u32,
+}
+
+struct CleanBackdropState {
+    size: (u32, u32),
+    raw_live_tex: Texture,
+    raw_live_view: TextureView,
+    hold_targets: [MipTarget; 2],
+    clean_targets: [MipTarget; 2],
+    hold_ping: usize,
+    clean_ping: usize,
+    initialized: bool,
 }
 
 /// Manages a cached RGBA8 backdrop texture and a 1..4 level Dual-Kawase blur pyramid.
@@ -86,6 +122,10 @@ pub struct BackdropPyramid {
     kawase_bgl: BindGroupLayout,
     down_pipeline: RenderPipeline,
     up_pipeline: RenderPipeline,
+    clean_bgl: BindGroupLayout,
+    hold_pipeline: RenderPipeline,
+    clean_pipeline: RenderPipeline,
+    clean_uniform_buf: Buffer,
     linear_sampler: Sampler,
     _dummy_tex: Texture,
     dummy_view: TextureView,
@@ -93,6 +133,7 @@ pub struct BackdropPyramid {
     src_tex: Option<Texture>,
     src_view: Option<TextureView>,
     src_size: (u32, u32),
+    clean_state: Option<CleanBackdropState>,
 
     down_mips: Vec<MipTarget>,
     up_mips: Vec<MipTarget>,
@@ -186,6 +227,95 @@ impl BackdropPyramid {
         let down_pipeline = make_pipeline("kawase-down-pipeline", "fs_kawase_down");
         let up_pipeline = make_pipeline("kawase-up-pipeline", "fs_kawase_up");
 
+        let clean_shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("clean-backdrop-wgsl"),
+            source: ShaderSource::Wgsl(CLEAN_BACKDROP_WGSL.into()),
+        });
+        let tex_entry = |binding: u32| BindGroupLayoutEntry {
+            binding,
+            visibility: ShaderStages::FRAGMENT,
+            ty: BindingType::Texture {
+                sample_type: TextureSampleType::Float { filterable: true },
+                view_dimension: TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let clean_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("clean-backdrop-bgl"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(
+                            std::mem::size_of::<CleanUniforms>() as u64
+                        ),
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                    count: None,
+                },
+                tex_entry(2),
+                tex_entry(3),
+                tex_entry(4),
+            ],
+        });
+        let clean_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("clean-backdrop-pipeline-layout"),
+            bind_group_layouts: &[Some(&clean_bgl)],
+            immediate_size: 0,
+        });
+        let make_clean_pipeline = |label: &str, fs_entry: &str, format: TextureFormat| {
+            device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&clean_pipeline_layout),
+                vertex: VertexState {
+                    module: &clean_shader,
+                    entry_point: Some("vs_clean"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(FragmentState {
+                    module: &clean_shader,
+                    entry_point: Some(fs_entry),
+                    targets: &[Some(ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let hold_pipeline = make_clean_pipeline(
+            "clean-backdrop-hold-pipeline",
+            "fs_overlay_hold",
+            TextureFormat::R8Unorm,
+        );
+        let clean_pipeline = make_clean_pipeline(
+            "clean-backdrop-filter-pipeline",
+            "fs_clean_backdrop",
+            TextureFormat::Rgba8Unorm,
+        );
+        let clean_uniform_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("clean-backdrop-ubuf"),
+            size: std::mem::size_of::<CleanUniforms>() as u64,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let linear_sampler = device.create_sampler(&SamplerDescriptor {
             label: Some("kawase-linear-sampler"),
             address_mode_u: AddressMode::ClampToEdge,
@@ -252,12 +382,17 @@ impl BackdropPyramid {
             kawase_bgl,
             down_pipeline,
             up_pipeline,
+            clean_bgl,
+            hold_pipeline,
+            clean_pipeline,
+            clean_uniform_buf,
             linear_sampler,
             _dummy_tex: dummy_tex,
             dummy_view,
             src_tex: None,
             src_view: None,
             src_size: (0, 0),
+            clean_state: None,
             down_mips: Vec::new(),
             up_mips: Vec::new(),
             down_uniform_bufs,
@@ -324,6 +459,30 @@ impl BackdropPyramid {
         levels: u32,
         blur_strength: f32,
     ) -> BackdropViews<'_> {
+        self.sync_and_blur_with_overlay_mask(
+            device,
+            queue,
+            encoder,
+            image,
+            levels,
+            blur_strength,
+            OverlayMaskViews::default(),
+        )
+    }
+
+    /// Synchronizes `image` into GPU textures, optionally strips our own overlay when
+    /// `image.includes_overlay == true`, and encodes Dual-Kawase blur passes if dirty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_and_blur_with_overlay_mask(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        encoder: &mut CommandEncoder,
+        image: Option<&BackdropImage>,
+        levels: u32,
+        blur_strength: f32,
+        overlay_mask: OverlayMaskViews<'_>,
+    ) -> BackdropViews<'_> {
         let Some(img) = image else {
             if self.has_valid_backdrop {
                 self.has_valid_backdrop = false;
@@ -371,6 +530,14 @@ impl BackdropPyramid {
         let strength_same = (blur_strength - self.last_blur_strength).abs() < 1e-3;
         let revision_same = self.last_revision == img.revision && self.last_is_live == img.is_live;
 
+        let use_anti_feedback = img.is_live && img.includes_overlay;
+        if use_anti_feedback {
+            self.ensure_clean_state(device, img.width, img.height);
+            self.run_overlay_hold_pass(device, queue, encoder, img.width, img.height, overlay_mask);
+        } else {
+            self.clean_state = None;
+        }
+
         if self.has_valid_backdrop
             && self.src_tex.is_some()
             && !self.up_mips.is_empty()
@@ -378,6 +545,7 @@ impl BackdropPyramid {
             && levels_same
             && revision_same
             && strength_same
+            && (!use_anti_feedback || self.clean_state.as_ref().is_some_and(|c| c.initialized))
         {
             return BackdropViews {
                 sharp: self.src_view.as_ref().unwrap(),
@@ -400,25 +568,49 @@ impl BackdropPyramid {
         }
 
         if need_rebuild || !revision_same || !self.has_valid_backdrop {
-            queue.write_texture(
-                TexelCopyTextureInfo {
-                    texture: self.src_tex.as_ref().unwrap(),
-                    mip_level: 0,
-                    origin: Origin3d::ZERO,
-                    aspect: TextureAspect::All,
-                },
-                &img.rgba8[..expected_bytes],
-                TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(img.width * 4),
-                    rows_per_image: Some(img.height),
-                },
-                Extent3d {
-                    width: img.width,
-                    height: img.height,
-                    depth_or_array_layers: 1,
-                },
-            );
+            if use_anti_feedback {
+                let raw_tex = &self.clean_state.as_ref().unwrap().raw_live_tex;
+                queue.write_texture(
+                    TexelCopyTextureInfo {
+                        texture: raw_tex,
+                        mip_level: 0,
+                        origin: Origin3d::ZERO,
+                        aspect: TextureAspect::All,
+                    },
+                    &img.rgba8[..expected_bytes],
+                    TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(img.width * 4),
+                        rows_per_image: Some(img.height),
+                    },
+                    Extent3d {
+                        width: img.width,
+                        height: img.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.run_clean_backdrop_pass(device, encoder, img.width, img.height);
+            } else {
+                queue.write_texture(
+                    TexelCopyTextureInfo {
+                        texture: self.src_tex.as_ref().unwrap(),
+                        mip_level: 0,
+                        origin: Origin3d::ZERO,
+                        aspect: TextureAspect::All,
+                    },
+                    &img.rgba8[..expected_bytes],
+                    TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(img.width * 4),
+                        rows_per_image: Some(img.height),
+                    },
+                    Extent3d {
+                        width: img.width,
+                        height: img.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
         }
 
         let offset = (0.75 + blur_strength * 1.25).clamp(0.25, 2.5);
@@ -515,6 +707,249 @@ impl BackdropPyramid {
             revision: img.revision,
             did_blur_pass: true,
         }
+    }
+
+    fn ensure_clean_state(&mut self, device: &Device, width: u32, height: u32) {
+        if self
+            .clean_state
+            .as_ref()
+            .is_some_and(|st| st.size == (width, height))
+        {
+            return;
+        }
+        let raw_live_tex = device.create_texture(&TextureDescriptor {
+            label: Some("backdrop-raw-live-tex"),
+            size: Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let raw_live_view = raw_live_tex.create_view(&TextureViewDescriptor::default());
+
+        let make_r8 = |label: &str| {
+            let tex = device.create_texture(&TextureDescriptor {
+                label: Some(label),
+                size: Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::R8Unorm,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&TextureViewDescriptor::default());
+            MipTarget {
+                tex,
+                view,
+                width,
+                height,
+            }
+        };
+        let make_clean = |label: &str| {
+            let tex = device.create_texture(&TextureDescriptor {
+                label: Some(label),
+                size: Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::RENDER_ATTACHMENT
+                    | TextureUsages::TEXTURE_BINDING
+                    | TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&TextureViewDescriptor::default());
+            MipTarget {
+                tex,
+                view,
+                width,
+                height,
+            }
+        };
+
+        self.clean_state = Some(CleanBackdropState {
+            size: (width, height),
+            raw_live_tex,
+            raw_live_view,
+            hold_targets: [make_r8("backdrop-hold-0"), make_r8("backdrop-hold-1")],
+            clean_targets: [make_clean("backdrop-clean-0"), make_clean("backdrop-clean-1")],
+            hold_ping: 0,
+            clean_ping: 0,
+            initialized: false,
+        });
+    }
+
+    fn run_overlay_hold_pass(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        encoder: &mut CommandEncoder,
+        width: u32,
+        height: u32,
+        overlay_mask: OverlayMaskViews<'_>,
+    ) {
+        let Some(st) = self.clean_state.as_mut() else {
+            return;
+        };
+        let uniforms = CleanUniforms {
+            texel_size: [1.0 / width.max(1) as f32, 1.0 / height.max(1) as f32],
+            dt_decay: (overlay_mask.dt_secs.clamp(0.0, 0.25) * 3.2),
+            has_rain_field: u32::from(overlay_mask.rain_field.is_some()),
+            has_condensation: u32::from(overlay_mask.condensation.is_some()),
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        queue.write_buffer(&self.clean_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        let read_idx = st.hold_ping;
+        let write_idx = read_idx ^ 1;
+        let bg = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("clean-backdrop-hold-bg"),
+            layout: &self.clean_bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: self.clean_uniform_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(&self.linear_sampler),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::TextureView(&st.hold_targets[read_idx].view),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::TextureView(
+                        overlay_mask.rain_field.unwrap_or(&self.dummy_view),
+                    ),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::TextureView(
+                        overlay_mask.condensation.unwrap_or(&self.dummy_view),
+                    ),
+                },
+            ],
+        });
+
+        {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("clean-backdrop-hold-pass"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &st.hold_targets[write_idx].view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(Color::TRANSPARENT),
+                        store: StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.hold_pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        st.hold_ping = write_idx;
+    }
+
+    fn run_clean_backdrop_pass(
+        &mut self,
+        device: &Device,
+        encoder: &mut CommandEncoder,
+        width: u32,
+        height: u32,
+    ) {
+        let Some(st) = self.clean_state.as_mut() else {
+            return;
+        };
+        let Some(src_tex) = self.src_tex.as_ref() else {
+            return;
+        };
+
+        let read_idx = st.clean_ping;
+        let write_idx = read_idx ^ 1;
+        let bg = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("clean-backdrop-filter-bg"),
+            layout: &self.clean_bgl,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: self.clean_uniform_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(&self.linear_sampler),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: BindingResource::TextureView(&st.raw_live_view),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::TextureView(&st.clean_targets[read_idx].view),
+                },
+                BindGroupEntry {
+                    binding: 4,
+                    resource: BindingResource::TextureView(&st.hold_targets[st.hold_ping].view),
+                },
+            ],
+        });
+
+        {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("clean-backdrop-filter-pass"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &st.clean_targets[write_idx].view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(Color::TRANSPARENT),
+                        store: StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.clean_pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        encoder.copy_texture_to_texture(
+            st.clean_targets[write_idx].tex.as_image_copy(),
+            src_tex.as_image_copy(),
+            Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        st.clean_ping = write_idx;
+        st.initialized = true;
     }
 
     fn rebuild_textures(&mut self, device: &Device, width: u32, height: u32, levels: u32) {
@@ -644,7 +1079,7 @@ fn create_mip_target(device: &Device, label: &str, width: u32, height: u32) -> M
     });
     let view = tex.create_view(&TextureViewDescriptor::default());
     MipTarget {
-        _tex: tex,
+        tex,
         view,
         width,
         height,
@@ -806,6 +1241,7 @@ mod tests {
             rgba8: Arc::from(rgba.clone()),
             revision: 1,
             is_live: false,
+            includes_overlay: false,
         };
 
         // 2. levels == 0 -> disabled, 0 passes.
@@ -847,6 +1283,7 @@ mod tests {
             rgba8: Arc::from(rgba.clone()),
             revision: 2,
             is_live: true,
+            includes_overlay: false,
         };
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
@@ -886,12 +1323,43 @@ mod tests {
             rgba8: Arc::from(vec![0u8; 16]),
             revision: 3,
             is_live: false,
+            includes_overlay: false,
         };
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let v = pyramid.sync_and_blur(&device, &queue, &mut enc, Some(&bad_img), 4, 0.65);
             assert!(!v.has_backdrop);
             assert!(!v.did_blur_pass);
+        }
+        queue.submit(Some(enc.finish()));
+
+        // 5e. Anti-feedback clean-backdrop filter path (`includes_overlay = true`) runs cleanly.
+        let img_rev4 = BackdropImage {
+            width: w,
+            height: h,
+            rgba8: Arc::from(rgba.clone()),
+            revision: 4,
+            is_live: true,
+            includes_overlay: true,
+        };
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let v = pyramid.sync_and_blur_with_overlay_mask(
+                &device,
+                &queue,
+                &mut enc,
+                Some(&img_rev4),
+                4,
+                0.65,
+                OverlayMaskViews {
+                    rain_field: None,
+                    condensation: None,
+                    dt_secs: 0.016,
+                },
+            );
+            assert!(v.has_backdrop);
+            assert!(v.is_live);
+            assert!(v.did_blur_pass);
         }
         queue.submit(Some(enc.finish()));
 
