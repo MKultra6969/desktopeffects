@@ -31,6 +31,19 @@
 
 <img src="assets/desktopeffects-preview.webp" alt="Оверлей desktopeffects в KDE Wayland" width="100%" />
 
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/desktopeffects-snow.webp" alt="Снег, гирлянда и сосульки" width="100%" /><br />
+      <sub><b>Снег</b> — объёмный снегопад, гирлянда и сосульки</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/desktopeffects-rain.webp" alt="Дождь и капли жидкого стекла" width="100%" /><br />
+      <sub><b>Дождь и Liquid Glass</b> — струи дождя и преломляющие капли на стекле</sub>
+    </td>
+  </tr>
+</table>
+
 </div>
 
 ---

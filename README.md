@@ -31,6 +31,19 @@
 
 <img src="assets/desktopeffects-preview.webp" alt="desktopeffects overlay running on KDE Wayland" width="100%" />
 
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/desktopeffects-snow.webp" alt="Snow, garland, and icicles" width="100%" /><br />
+      <sub><b>Snow</b> — layered snowfall, warm garland &amp; icicles</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/desktopeffects-rain.webp" alt="Rain and Liquid Glass droplets" width="100%" /><br />
+      <sub><b>Rain &amp; Liquid Glass</b> — rain streaks &amp; refractive glass droplets</sub>
+    </td>
+  </tr>
+</table>
+
 </div>
 
 ---
