@@ -171,8 +171,8 @@ impl SettingsApp {
                         ),
                         hint_enabled(
                             self.t(
-                                "Works on left click in X11 and Windows. On KDE Wayland press Meta+Shift+F; on GNOME use the top bar menu.",
-                                "Срабатывает по ЛКМ в X11 и Windows. В KDE Wayland — Meta+Shift+F; в GNOME — через меню на панели.",
+                                "Works on left click in X11, Windows, and macOS (requires Accessibility permission on macOS). On KDE Wayland press Meta+Shift+F; on GNOME use the top bar menu.",
+                                "Срабатывает по ЛКМ в X11, Windows и macOS (на macOS требуется разрешение «Универсальный доступ»). В KDE Wayland — Meta+Shift+F; в GNOME — через меню на панели.",
                             ),
                             click.enabled,
                         ),

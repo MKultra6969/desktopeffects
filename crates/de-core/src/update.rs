@@ -224,6 +224,24 @@ fn select_asset_for_target(
                         && is_https_url(&a.browser_download_url)
                 })
             }),
+        "macos" => assets
+            .iter()
+            .find(|a| {
+                let lower = a.name.to_ascii_lowercase();
+                lower.contains("macos")
+                    && lower.contains("universal")
+                    && (lower.ends_with(".zip") || lower.ends_with(".tar.gz"))
+                    && is_https_url(&a.browser_download_url)
+            })
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    let lower = a.name.to_ascii_lowercase();
+                    lower.contains("macos")
+                        && matches_arch(&lower)
+                        && (lower.ends_with(".zip") || lower.ends_with(".tar.gz"))
+                        && is_https_url(&a.browser_download_url)
+                })
+            }),
         _ => None,
     };
 
@@ -273,8 +291,35 @@ pub fn can_self_update() -> Result<PathBuf, UpdateError> {
     can_self_update_path(&resolved)
 }
 
+/// Detects whether `exe_path` resides inside a macOS `.app` bundle
+/// (`<parent>/<Name>.app/Contents/MacOS/<binary>`) and returns `<parent>/<Name>.app`.
+pub fn detect_macos_app_bundle(exe_path: &Path) -> Option<PathBuf> {
+    let _binary = exe_path.file_name()?;
+    let macos_dir = exe_path.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let app_dir = contents_dir.parent()?;
+    let app_name = app_dir.file_name().and_then(|n| n.to_str())?;
+    if app_name.len() > 4 && app_name[app_name.len() - 4..].eq_ignore_ascii_case(".app") {
+        Some(app_dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
 fn can_self_update_path(exe_path: &Path) -> Result<PathBuf, UpdateError> {
     let display = exe_path.to_string_lossy();
+    if display.contains("/AppTranslocation/") || display.starts_with("/Volumes/") {
+        return Err(UpdateError::NotWritable(
+            "running from read-only disk image or App Translocation; move DesktopEffects.app to /Applications"
+                .to_string(),
+        ));
+    }
     for immutable in ["/nix/store/", "/snap/", "/app/"] {
         if display.starts_with(immutable) {
             return Err(UpdateError::NotWritable(format!(
@@ -283,9 +328,15 @@ fn can_self_update_path(exe_path: &Path) -> Result<PathBuf, UpdateError> {
         }
     }
 
-    let parent = exe_path.parent().ok_or_else(|| {
-        UpdateError::NotWritable("executable has no parent directory".to_string())
-    })?;
+    let parent = if let Some(app_dir) = detect_macos_app_bundle(exe_path) {
+        app_dir.parent().map(Path::to_path_buf).ok_or_else(|| {
+            UpdateError::NotWritable("application bundle has no parent directory".to_string())
+        })?
+    } else {
+        exe_path.parent().map(Path::to_path_buf).ok_or_else(|| {
+            UpdateError::NotWritable("executable has no parent directory".to_string())
+        })?
+    };
     let probe = parent.join(format!(
         ".desktopeffects-update-probe-{}",
         std::process::id()
@@ -303,14 +354,30 @@ fn can_self_update_path(exe_path: &Path) -> Result<PathBuf, UpdateError> {
     }
 }
 
-/// Removes any leftover `.old` backup executable left behind after a Windows self-update.
+/// Removes any leftover `.old` backup executable or `.app.old` bundle left behind after a self-update.
 pub fn cleanup_stale_update_backup() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let backup = backup_path_for(&exe);
-    if backup.exists() {
-        let _ = fs::remove_file(backup);
+    let resolved = fs::canonicalize(&exe).unwrap_or(exe);
+    cleanup_stale_update_backup_for(&resolved);
+}
+
+fn cleanup_stale_update_backup_for(exe_path: &Path) {
+    remove_backup_if_exists(&backup_path_for(exe_path));
+    if let Some(app_bundle) = detect_macos_app_bundle(exe_path) {
+        remove_backup_if_exists(&backup_path_for(&app_bundle));
+    }
+}
+
+fn remove_backup_if_exists(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.is_dir() {
+        let _ = fs::remove_dir_all(path);
+    } else {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -440,36 +507,73 @@ fn install_downloaded_asset(
     let extract_dir = staging_root.join("extracted");
     fs::create_dir_all(&extract_dir)?;
 
-    let (new_binary, bundle_root) = if lower.ends_with(".tar.gz") {
-        extract_tar_gz(archive_path, &extract_dir)?;
-        let root = locate_bundle_root(&extract_dir)?;
-        let bin = select_linux_binary(&root)?;
-        (bin, Some(root))
-    } else if lower.ends_with(".zip") {
-        extract_zip(archive_path, &extract_dir)?;
-        let root = locate_bundle_root(&extract_dir)?;
-        let bin = select_windows_binary(&root)?;
-        (bin, Some(root))
-    } else if lower.ends_with(".exe") {
-        (archive_path.to_path_buf(), None)
-    } else {
-        return Err(UpdateError::UnsupportedPlatform(asset_name.to_string()));
-    };
+    #[cfg(target_os = "macos")]
+    {
+        if lower.ends_with(".zip") {
+            extract_zip(archive_path, &extract_dir)?;
+        } else if lower.ends_with(".tar.gz") {
+            extract_tar_gz(archive_path, &extract_dir)?;
+        } else {
+            return Err(UpdateError::UnsupportedPlatform(asset_name.to_string()));
+        }
 
-    #[cfg(unix)]
-    set_executable(&new_binary)?;
+        if let (Some(new_app), Some(target_app)) = (
+            locate_macos_app_bundle(&extract_dir)?,
+            detect_macos_app_bundle(target_exe),
+        ) {
+            let new_binary = new_app.join("Contents/MacOS/desktopeffects");
+            if !new_binary.is_file() {
+                return Err(UpdateError::ExtractionFailed(format!(
+                    "macOS app bundle did not contain Contents/MacOS/desktopeffects in {}",
+                    new_app.display()
+                )));
+            }
+            set_executable(&new_binary)?;
+            verify_binary_runs(&new_binary)?;
+            replace_app_bundle_atomic(&new_app, &target_app)?;
+            return Ok(());
+        }
 
-    verify_binary_runs(&new_binary)?;
-    replace_executable_atomic(&new_binary, target_exe)?;
-
-    #[cfg(target_os = "linux")]
-    if let Some(root) = bundle_root {
-        let _ = refresh_linux_user_assets(&root, target_exe);
+        let new_binary = select_macos_standalone_binary(&extract_dir)?;
+        set_executable(&new_binary)?;
+        verify_binary_runs(&new_binary)?;
+        replace_executable_atomic(&new_binary, target_exe)?;
+        Ok(())
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = bundle_root;
 
-    Ok(())
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (new_binary, bundle_root) = if lower.ends_with(".tar.gz") {
+            extract_tar_gz(archive_path, &extract_dir)?;
+            let root = locate_bundle_root(&extract_dir)?;
+            let bin = select_linux_binary(&root)?;
+            (bin, Some(root))
+        } else if lower.ends_with(".zip") {
+            extract_zip(archive_path, &extract_dir)?;
+            let root = locate_bundle_root(&extract_dir)?;
+            let bin = select_windows_binary(&root)?;
+            (bin, Some(root))
+        } else if lower.ends_with(".exe") {
+            (archive_path.to_path_buf(), None)
+        } else {
+            return Err(UpdateError::UnsupportedPlatform(asset_name.to_string()));
+        };
+
+        #[cfg(unix)]
+        set_executable(&new_binary)?;
+
+        verify_binary_runs(&new_binary)?;
+        replace_executable_atomic(&new_binary, target_exe)?;
+
+        #[cfg(target_os = "linux")]
+        if let Some(root) = bundle_root {
+            let _ = refresh_linux_user_assets(&root, target_exe);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = bundle_root;
+
+        Ok(())
+    }
 }
 
 fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), UpdateError> {
@@ -492,6 +596,26 @@ fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), UpdateError> {
 }
 
 fn extract_zip(archive: &Path, dest: &Path) -> Result<(), UpdateError> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("ditto")
+            .arg("-xk")
+            .arg(archive)
+            .arg(dest)
+            .output()
+            .map_err(|err| {
+                UpdateError::ExtractionFailed(format!("failed to spawn ditto: {err}"))
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(UpdateError::ExtractionFailed(if stderr.is_empty() {
+                format!("ditto exited with {}", output.status)
+            } else {
+                stderr
+            }));
+        }
+        Ok(())
+    }
     #[cfg(windows)]
     {
         let output = Command::new("powershell")
@@ -517,11 +641,11 @@ fn extract_zip(archive: &Path, dest: &Path) -> Result<(), UpdateError> {
         }
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (archive, dest);
         Err(UpdateError::ExtractionFailed(
-            "zip extraction is only supported on Windows".into(),
+            "zip extraction is only supported on Windows and macOS".into(),
         ))
     }
 }
@@ -545,6 +669,7 @@ fn locate_bundle_root(extract_dir: &Path) -> Result<PathBuf, UpdateError> {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn select_linux_binary(bundle_root: &Path) -> Result<PathBuf, UpdateError> {
     let candidates: &[&str] = if cfg!(target_env = "musl") {
         &["desktopeffects-musl", "desktopeffects"]
@@ -563,6 +688,7 @@ fn select_linux_binary(bundle_root: &Path) -> Result<PathBuf, UpdateError> {
     )))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn select_windows_binary(bundle_root: &Path) -> Result<PathBuf, UpdateError> {
     let path = bundle_root.join("desktopeffects.exe");
     if path.is_file() {
@@ -572,6 +698,149 @@ fn select_windows_binary(bundle_root: &Path) -> Result<PathBuf, UpdateError> {
         "release archive did not contain desktopeffects.exe in {}",
         bundle_root.display()
     )))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_app_bundle_dir(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.len() > 4
+        && name[name.len() - 4..].eq_ignore_ascii_case(".app")
+        && path.join("Contents/MacOS").is_dir()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn locate_macos_app_bundle(extract_dir: &Path) -> Result<Option<PathBuf>, UpdateError> {
+    for entry in fs::read_dir(extract_dir)? {
+        let path = entry?.path();
+        if is_app_bundle_dir(&path) {
+            return Ok(Some(path));
+        }
+    }
+    let root = locate_bundle_root(extract_dir)?;
+    if root != extract_dir {
+        if is_app_bundle_dir(&root) {
+            return Ok(Some(root));
+        }
+        for entry in fs::read_dir(&root)? {
+            let path = entry?.path();
+            if is_app_bundle_dir(&path) {
+                return Ok(Some(path));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn select_macos_standalone_binary(extract_dir: &Path) -> Result<PathBuf, UpdateError> {
+    let root = locate_bundle_root(extract_dir)?;
+    let direct = root.join("desktopeffects");
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    if let Some(app_dir) = locate_macos_app_bundle(extract_dir)? {
+        let bundled = app_dir.join("Contents/MacOS/desktopeffects");
+        if bundled.is_file() {
+            return Ok(bundled);
+        }
+    }
+    Err(UpdateError::ExtractionFailed(format!(
+        "release archive did not contain a desktopeffects binary in {}",
+        extract_dir.display()
+    )))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn replace_app_bundle_atomic(new_app: &Path, target_app: &Path) -> Result<(), UpdateError> {
+    let parent = target_app.parent().ok_or_else(|| {
+        UpdateError::NotWritable("target app bundle has no parent directory".into())
+    })?;
+    let staged_app = parent.join(format!(
+        ".desktopeffects.app.update.{}.tmp",
+        std::process::id()
+    ));
+    remove_backup_if_exists(&staged_app);
+
+    if fs::rename(new_app, &staged_app).is_err() {
+        copy_bundle_dir(new_app, &staged_app)?;
+    }
+
+    let backup = backup_path_for(target_app);
+    remove_backup_if_exists(&backup);
+
+    if let Err(err) = fs::rename(target_app, &backup) {
+        let _ = fs::remove_dir_all(&staged_app);
+        return Err(UpdateError::Io(err));
+    }
+    if let Err(err) = fs::rename(&staged_app, target_app) {
+        let _ = fs::rename(&backup, target_app);
+        let _ = fs::remove_dir_all(&staged_app);
+        return Err(UpdateError::Io(err));
+    }
+
+    let _ = fs::remove_dir_all(&backup);
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn copy_bundle_dir(src: &Path, dst: &Path) -> Result<(), UpdateError> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("ditto")
+            .arg(src)
+            .arg(dst)
+            .output()
+            .map_err(|err| {
+                UpdateError::ExtractionFailed(format!("failed to spawn ditto: {err}"))
+            })?;
+        if !output.status.success() {
+            let _ = fs::remove_dir_all(dst);
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(UpdateError::ExtractionFailed(if stderr.is_empty() {
+                format!("ditto copy exited with {}", output.status)
+            } else {
+                stderr
+            }));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        copy_dir_recursive(src, dst).map_err(|err| {
+            let _ = fs::remove_dir_all(dst);
+            UpdateError::Io(err)
+        })
+    }
+}
+
+#[cfg(all(not(target_os = "macos"), test))]
+fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else if file_type.is_symlink() {
+            let link_target = fs::read_link(&src_path)?;
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(link_target, &dst_path)?;
+            #[cfg(not(unix))]
+            fs::copy(&src_path, &dst_path)?;
+        } else {
+            fs::copy(&src_path, &dst_path)?;
+            let perms = fs::metadata(&src_path)?.permissions();
+            fs::set_permissions(&dst_path, perms)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1062,6 +1331,178 @@ mod tests {
         assert!(can_self_update_path(Path::new("/nix/store/abc-desktopeffects/bin/desktopeffects")).is_err());
         assert!(can_self_update_path(Path::new("/snap/desktopeffects/current/bin/desktopeffects")).is_err());
         assert!(can_self_update_path(Path::new("/app/bin/desktopeffects")).is_err());
+    }
+
+    #[test]
+    fn macos_universal_and_arch_assets_are_selected_with_priority() {
+        let with_universal = r#"{
+            "tag_name": "v9.8.7",
+            "html_url": "https://github.com/MKUltra6969/desktopeffects/releases/tag/v9.8.7",
+            "assets": [
+                {
+                    "name": "desktopeffects-9.8.7-macos-arm64.zip",
+                    "browser_download_url": "https://github.com/MKUltra6969/desktopeffects/releases/download/v9.8.7/desktopeffects-9.8.7-macos-arm64.zip",
+                    "size": 1000
+                },
+                {
+                    "name": "desktopeffects-9.8.7-macos-universal.zip",
+                    "browser_download_url": "https://github.com/MKUltra6969/desktopeffects/releases/download/v9.8.7/desktopeffects-9.8.7-macos-universal.zip",
+                    "size": 2000
+                },
+                {
+                    "name": "desktopeffects-9.8.7-macos-universal.zip.sha256",
+                    "browser_download_url": "https://github.com/MKUltra6969/desktopeffects/releases/download/v9.8.7/desktopeffects-9.8.7-macos-universal.zip.sha256",
+                    "size": 100
+                }
+            ]
+        }"#;
+
+        for arch in ["aarch64", "x86_64"] {
+            let info = parse_release_json_for(with_universal, "macos", arch).unwrap();
+            assert_eq!(
+                info.asset.as_ref().map(|a| a.name.as_str()),
+                Some("desktopeffects-9.8.7-macos-universal.zip")
+            );
+            assert!(
+                info.sha256_url
+                    .as_deref()
+                    .is_some_and(|u| u.ends_with("macos-universal.zip.sha256"))
+            );
+        }
+
+        let arch_only = r#"{
+            "tag_name": "v9.8.7",
+            "html_url": "https://github.com/MKUltra6969/desktopeffects/releases/tag/v9.8.7",
+            "assets": [
+                {
+                    "name": "desktopeffects-9.8.7-macos-arm64.tar.gz",
+                    "browser_download_url": "https://github.com/MKUltra6969/desktopeffects/releases/download/v9.8.7/desktopeffects-9.8.7-macos-arm64.tar.gz",
+                    "size": 1100
+                },
+                {
+                    "name": "desktopeffects-9.8.7-macos-x86_64.zip",
+                    "browser_download_url": "https://github.com/MKUltra6969/desktopeffects/releases/download/v9.8.7/desktopeffects-9.8.7-macos-x86_64.zip",
+                    "size": 1200
+                }
+            ]
+        }"#;
+
+        let arm = parse_release_json_for(arch_only, "macos", "aarch64").unwrap();
+        assert_eq!(
+            arm.asset.as_ref().map(|a| a.name.as_str()),
+            Some("desktopeffects-9.8.7-macos-arm64.tar.gz")
+        );
+
+        let intel = parse_release_json_for(arch_only, "macos", "x86_64").unwrap();
+        assert_eq!(
+            intel.asset.as_ref().map(|a| a.name.as_str()),
+            Some("desktopeffects-9.8.7-macos-x86_64.zip")
+        );
+    }
+
+    #[test]
+    fn detect_macos_app_bundle_matches_expected_layouts() {
+        assert_eq!(
+            detect_macos_app_bundle(Path::new(
+                "/Applications/DesktopEffects.app/Contents/MacOS/desktopeffects"
+            )),
+            Some(PathBuf::from("/Applications/DesktopEffects.app"))
+        );
+        assert_eq!(
+            detect_macos_app_bundle(Path::new(
+                "/Users/alice/Apps/My Effects.app/Contents/MacOS/desktopeffects"
+            )),
+            Some(PathBuf::from("/Users/alice/Apps/My Effects.app"))
+        );
+        assert_eq!(
+            detect_macos_app_bundle(Path::new("/usr/local/bin/desktopeffects")),
+            None
+        );
+        assert_eq!(
+            detect_macos_app_bundle(Path::new(
+                "/Applications/DesktopEffects.app/Contents/Resources/desktopeffects"
+            )),
+            None
+        );
+        assert_eq!(
+            detect_macos_app_bundle(Path::new("/Applications/.app/Contents/MacOS/desktopeffects")),
+            None
+        );
+    }
+
+    #[test]
+    fn macos_dmg_and_app_translocation_paths_refuse_self_update() {
+        let dmg_err = can_self_update_path(Path::new(
+            "/Volumes/DesktopEffects/DesktopEffects.app/Contents/MacOS/desktopeffects",
+        ))
+        .unwrap_err();
+        let dmg_msg = dmg_err.to_string();
+        assert!(dmg_msg.contains("App Translocation") || dmg_msg.contains("disk image"));
+        assert!(dmg_msg.contains("/Applications"));
+
+        let trans_err = can_self_update_path(Path::new(
+            "/private/var/folders/ab/cd/T/AppTranslocation/1234-5678/d/DesktopEffects.app/Contents/MacOS/desktopeffects",
+        ))
+        .unwrap_err();
+        assert!(trans_err.to_string().contains("/Applications"));
+    }
+
+    #[test]
+    fn macos_app_bundle_self_update_probe_and_cleanup_work() {
+        let staging = StagingDir::new().unwrap();
+        let apps_dir = staging.path().join("Applications");
+        let app_bundle = apps_dir.join("DesktopEffects.app");
+        let exe_path = app_bundle.join("Contents/MacOS/desktopeffects");
+        fs::create_dir_all(exe_path.parent().unwrap()).unwrap();
+        fs::write(&exe_path, "v1").unwrap();
+
+        assert!(can_self_update_path(&exe_path).is_ok());
+
+        // Stale .old file alongside executable AND stale .app.old directory alongside bundle.
+        let exe_backup = backup_path_for(&exe_path);
+        fs::write(&exe_backup, "old-bin").unwrap();
+        let app_backup = backup_path_for(&app_bundle);
+        fs::create_dir_all(app_backup.join("Contents/MacOS")).unwrap();
+        fs::write(app_backup.join("Contents/MacOS/desktopeffects"), "v0").unwrap();
+
+        cleanup_stale_update_backup_for(&exe_path);
+        assert!(!exe_backup.exists());
+        assert!(!app_backup.exists());
+        assert!(exe_path.exists());
+    }
+
+    #[test]
+    fn macos_app_bundle_locate_and_atomic_replace_work() {
+        let staging = StagingDir::new().unwrap();
+        let target_apps = staging.path().join("target_apps");
+        let target_app = target_apps.join("DesktopEffects.app");
+        fs::create_dir_all(target_app.join("Contents/MacOS")).unwrap();
+        fs::write(target_app.join("Contents/MacOS/desktopeffects"), "old-v1").unwrap();
+        fs::write(target_app.join("Contents/Info.plist"), "old-plist").unwrap();
+
+        let extract_dir = staging.path().join("extracted");
+        let new_app = extract_dir.join("DesktopEffects.app");
+        fs::create_dir_all(new_app.join("Contents/MacOS")).unwrap();
+        fs::write(new_app.join("Contents/MacOS/desktopeffects"), "new-v2").unwrap();
+        fs::write(new_app.join("Contents/Info.plist"), "new-plist").unwrap();
+
+        let located = locate_macos_app_bundle(&extract_dir).unwrap();
+        assert_eq!(located.as_deref(), Some(new_app.as_path()));
+        assert_eq!(
+            select_macos_standalone_binary(&extract_dir).unwrap(),
+            new_app.join("Contents/MacOS/desktopeffects")
+        );
+
+        replace_app_bundle_atomic(&new_app, &target_app).unwrap();
+        assert_eq!(
+            fs::read_to_string(target_app.join("Contents/MacOS/desktopeffects")).unwrap(),
+            "new-v2"
+        );
+        assert_eq!(
+            fs::read_to_string(target_app.join("Contents/Info.plist")).unwrap(),
+            "new-plist"
+        );
+        assert!(!backup_path_for(&target_app).exists());
     }
 
     #[cfg(unix)]

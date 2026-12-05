@@ -1,12 +1,16 @@
 //! Platform abstraction layer for desktop overlays, window tracking, cursor tracking,
 //! power status, system tray, and desktop notifications.
 
+pub mod backdrop_common;
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod macos;
 pub mod windows;
 
 #[cfg(target_os = "linux")]
 pub use linux::autostart;
+#[cfg(target_os = "macos")]
+pub use macos::autostart;
 #[cfg(target_os = "windows")]
 pub use windows::autostart;
 
@@ -245,7 +249,31 @@ pub fn open_url(url: &str) {
     }
 }
 
-/// Instantiates the active OS overlay backend (`Linux` or `Windows`).
+/// Renders the procedural winter snowflake app icon at `size x size` pixels and writes it as a PNG.
+pub fn export_app_icon_png(path: &std::path::Path, size: u32) -> Result<(), PlatformError> {
+    let size = size.max(1);
+    let rgba = de_core::icon::generate_snowflake_rgba(size);
+    let img = image::RgbaImage::from_raw(size, size, rgba).ok_or_else(|| {
+        PlatformError::InitFailed(format!(
+            "failed to build {size}x{size} RGBA application icon buffer"
+        ))
+    })?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    img.save_with_format(path, image::ImageFormat::Png)
+        .map_err(|err| {
+            PlatformError::InitFailed(format!(
+                "failed to write icon PNG to {}: {err}",
+                path.display()
+            ))
+        })?;
+    Ok(())
+}
+
+/// Instantiates the active OS overlay backend (`Linux`, `Windows`, or `macOS`).
 pub fn create_platform_overlay_backend(
     override_backend: Option<SessionBackend>,
     initial_preset: PresetKind,
@@ -263,11 +291,43 @@ pub fn create_platform_overlay_backend(
             language,
         )?))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = override_backend;
+        Ok(Box::new(macos::MacOSOverlayBackend::connect(
+            initial_preset,
+            language,
+        )?))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         let _ = (override_backend, initial_preset, language);
         Err(PlatformError::UnsupportedSession(
             "current OS is not supported".to_string(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_app_icon_png_writes_valid_png() {
+        let dir = std::env::temp_dir().join(format!(
+            "de-platform-export-icon-test-{}",
+            std::process::id()
+        ));
+        let path = dir.join("nested").join("AppIcon.png");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        export_app_icon_png(&path, 64).expect("icon PNG export should succeed");
+        let decoded = image::open(&path)
+            .expect("exported PNG should decode cleanly")
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (64, 64));
+        assert!(decoded.get_pixel(32, 32)[3] > 200);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -47,6 +47,9 @@ use tracing_subscriber::EnvFilter;
 struct CliArgs {
     settings: bool,
     debug: bool,
+    diagnose: bool,
+    diagnose_out: Option<PathBuf>,
+    export_icon: Option<PathBuf>,
     backend_override: Option<SessionBackend>,
     preset_override: Option<PresetKind>,
 }
@@ -69,6 +72,9 @@ where
     let mut parsed = CliArgs {
         settings: false,
         debug: false,
+        diagnose: false,
+        diagnose_out: None,
+        export_icon: None,
         backend_override: None,
         preset_override: None,
     };
@@ -78,6 +84,19 @@ where
             parsed.settings = true;
         } else if arg == "--debug" {
             parsed.debug = true;
+        } else if arg == "--diagnose" {
+            parsed.diagnose = true;
+        } else if let Some(value) = arg.strip_prefix("--diagnose-out=") {
+            if value.trim().is_empty() {
+                anyhow::bail!("--diagnose-out requires a non-empty file path");
+            }
+            parsed.diagnose = true;
+            parsed.diagnose_out = Some(PathBuf::from(value));
+        } else if let Some(value) = arg.strip_prefix("--export-icon=") {
+            if value.trim().is_empty() {
+                anyhow::bail!("--export-icon requires a non-empty file path");
+            }
+            parsed.export_icon = Some(PathBuf::from(value));
         } else if let Some(value) = arg.strip_prefix("--backend=") {
             let backend = SessionBackend::from_str(value)
                 .map_err(anyhow::Error::msg)
@@ -87,7 +106,7 @@ where
             parsed.preset_override = Some(parse_preset_name(value)?);
         } else if arg == "--help" || arg == "-h" {
             println!(
-                "desktopeffects {}\n\nUSAGE:\n  desktopeffects [OPTIONS]\n\nOPTIONS:\n  --settings            Launch the native settings window\n  --backend=<BACKEND>   Force backend (auto|x11|kde-wayland|gnome-wayland|windows)\n  --preset=<PRESET>     Override graphics preset (pentium|low|mid|high|supermegaultra)\n  --debug               Enable verbose debug logging and translucent border\n  --version, -V         Print the current version\n  --check-update        Check GitHub Releases for a newer version\n  --update              Download and install the latest release if available\n  -h, --help            Print help",
+                "desktopeffects {}\n\nUSAGE:\n  desktopeffects [OPTIONS]\n\nOPTIONS:\n  --settings              Launch the native settings window\n  --backend=<BACKEND>     Force backend (auto|x11|kde-wayland|gnome-wayland|windows|macos)\n  --preset=<PRESET>       Override graphics preset (pentium|low|mid|high|supermegaultra)\n  --debug                 Enable verbose debug logging and translucent border\n  --diagnose              Print a platform diagnostic report and exit\n  --diagnose-out=<PATH>   Print and save the diagnostic report to a file\n  --export-icon=<PATH>    Export a 1024x1024 PNG application icon and exit\n  --version, -V           Print the current version\n  --check-update          Check GitHub Releases for a newer version\n  --update                Download and install the latest release if available\n  -h, --help              Print help",
                 current_version()
             );
             std::process::exit(0);
@@ -132,10 +151,67 @@ where
     Ok(parsed)
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_logs_dir() -> Option<PathBuf> {
+    de_platform::macos::diagnose::macos_logs_dir()
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn rotated_log_backup_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".1");
+    PathBuf::from(os)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn open_rotated_log_file(path: &Path, max_bytes: u64) -> Option<fs::File> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).ok()?;
+    }
+    if fs::metadata(path)
+        .map(|meta| meta.len() > max_bytes)
+        .unwrap_or(false)
+    {
+        let backup = rotated_log_backup_path(path);
+        let _ = fs::rename(path, backup);
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+}
+
 fn init_tracing(debug: bool) {
     let default_level = if debug { "debug" } else { "info" };
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::IsTerminal;
+        use tracing_subscriber::fmt::writer::MakeWriterExt;
+
+        let should_log_to_file = debug || !std::io::stderr().is_terminal();
+        if should_log_to_file
+            && let Some(log_path) = macos_logs_dir().map(|dir| dir.join("desktopeffects.log"))
+            && let Some(file) = open_rotated_log_file(&log_path, MACOS_LOG_ROTATE_BYTES)
+        {
+            let writer = std::io::stderr.and(std::sync::Mutex::new(file));
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(writer)
+                .init();
+            return;
+        }
+    }
+
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
@@ -1183,13 +1259,20 @@ fn run_daemon(cli: CliArgs) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn crash_log_path() -> Option<PathBuf> {
-    let dir = Config::default_config_path().ok()?.parent()?.to_path_buf();
-    Some(dir.join("crash.log"))
+    #[cfg(target_os = "macos")]
+    {
+        Some(macos_logs_dir()?.join("crash.log"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let dir = Config::default_config_path().ok()?.parent()?.to_path_buf();
+        Some(dir.join("crash.log"))
+    }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn append_crash_log(text: &str) {
     use std::io::Write;
     let Some(path) = crash_log_path() else {
@@ -1203,8 +1286,8 @@ fn append_crash_log(text: &str) {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn install_windows_panic_hook() {
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn install_crash_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let thread = std::thread::current();
@@ -1219,13 +1302,39 @@ fn install_windows_panic_hook() {
 
 fn main() -> Result<()> {
     #[cfg(target_os = "windows")]
-    {
-        de_platform::windows::attach_parent_console_if_needed();
-        install_windows_panic_hook();
-    }
+    de_platform::windows::attach_parent_console_if_needed();
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    install_crash_panic_hook();
 
     cleanup_stale_update_backup();
     let cli = parse_args(std::env::args().skip(1))?;
+
+    if let Some(icon_path) = cli.export_icon {
+        de_platform::export_app_icon_png(&icon_path, 1024)
+            .with_context(|| format!("failed to export icon PNG to {}", icon_path.display()))?;
+        return Ok(());
+    }
+
+    if cli.diagnose {
+        let gpu_info = de_render::diagnose_gpu_adapter();
+        let audio_devices = de_audio::output_device_names();
+        let report = de_platform::macos::diagnose::run_macos_diagnostics(&gpu_info, &audio_devices);
+        print!("{report}");
+        if let Some(out_path) = cli.diagnose_out {
+            if let Some(parent) = out_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create directory for {}", out_path.display())
+                })?;
+            }
+            fs::write(&out_path, &report).with_context(|| {
+                format!("failed to write diagnostic report to {}", out_path.display())
+            })?;
+        }
+        return Ok(());
+    }
+
     init_tracing(cli.debug);
 
     let result = if cli.settings {
@@ -1234,7 +1343,7 @@ fn main() -> Result<()> {
         run_daemon(cli)
     };
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     if let Err(ref err) = result {
         append_crash_log(&format!("=== FATAL ERROR ===\n{err:?}\n"));
     }
@@ -1256,10 +1365,67 @@ mod tests {
         .unwrap();
         assert!(!args.settings);
         assert!(args.debug);
+        assert!(!args.diagnose);
+        assert!(args.diagnose_out.is_none());
+        assert!(args.export_icon.is_none());
         assert_eq!(args.backend_override, Some(SessionBackend::KdeWayland));
         assert_eq!(args.preset_override, Some(PresetKind::High));
 
         let settings = parse_args(["--settings".to_string()]).unwrap();
         assert!(settings.settings);
+
+        let macos = parse_args(["--backend=macos".to_string()]).unwrap();
+        assert_eq!(macos.backend_override, Some(SessionBackend::MacOS));
+    }
+
+    #[test]
+    fn parses_diagnose_and_export_icon_flags() {
+        let diag = parse_args(["--diagnose".to_string()]).unwrap();
+        assert!(diag.diagnose);
+        assert!(diag.diagnose_out.is_none());
+
+        let diag_out = parse_args(["--diagnose-out=/tmp/de-report.txt".to_string()]).unwrap();
+        assert!(diag_out.diagnose);
+        assert_eq!(diag_out.diagnose_out, Some(PathBuf::from("/tmp/de-report.txt")));
+
+        let icon = parse_args(["--export-icon=/tmp/AppIcon.png".to_string()]).unwrap();
+        assert_eq!(icon.export_icon, Some(PathBuf::from("/tmp/AppIcon.png")));
+        assert!(!icon.diagnose);
+
+        assert!(parse_args(["--diagnose-out=".to_string()]).is_err());
+        assert!(parse_args(["--export-icon=   ".to_string()]).is_err());
+    }
+
+    #[test]
+    fn open_rotated_log_file_rotates_when_over_limit() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!(
+            "de-main-log-rotate-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let log_path = dir.join("desktopeffects.log");
+        let backup_path = rotated_log_backup_path(&log_path);
+        assert_eq!(backup_path, dir.join("desktopeffects.log.1"));
+
+        {
+            let mut file = open_rotated_log_file(&log_path, 16).expect("create log file");
+            writeln!(file, "01234567890123456789").unwrap();
+        }
+        assert!(!backup_path.exists());
+
+        {
+            let mut file = open_rotated_log_file(&log_path, 16).expect("rotate log file");
+            writeln!(file, "fresh").unwrap();
+        }
+        assert!(backup_path.is_file());
+        assert_eq!(
+            fs::read_to_string(&backup_path).unwrap().trim(),
+            "01234567890123456789"
+        );
+        assert_eq!(fs::read_to_string(&log_path).unwrap().trim(), "fresh");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

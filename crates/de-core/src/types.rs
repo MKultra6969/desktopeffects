@@ -291,6 +291,7 @@ pub enum SessionBackend {
     KdeWayland,
     GnomeWayland,
     Windows,
+    MacOS,
 }
 
 impl SessionBackend {
@@ -302,6 +303,7 @@ impl SessionBackend {
             Self::KdeWayland => "KDE Plasma (Wayland)",
             Self::GnomeWayland => "GNOME (Wayland)",
             Self::Windows => "Windows",
+            Self::MacOS => "macOS (Metal)",
         }
     }
 }
@@ -316,6 +318,7 @@ impl FromStr for SessionBackend {
             "kde-wayland" | "kde_wayland" | "kde" => Ok(Self::KdeWayland),
             "gnome-wayland" | "gnome_wayland" | "gnome" => Ok(Self::GnomeWayland),
             "windows" | "win32" => Ok(Self::Windows),
+            "macos" | "darwin" | "cocoa" | "metal" => Ok(Self::MacOS),
             other => Err(format!("unknown backend '{other}'")),
         }
     }
@@ -382,4 +385,17 @@ pub struct RuntimeStatus {
     pub update_available: bool,
     pub update_status: UpdateStatus,
     pub backdrop_status: BackdropStatus,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_backend_parses_macos_aliases_and_displays_metal() {
+        for alias in ["macos", "MacOS", "darwin", "cocoa", "metal"] {
+            assert_eq!(SessionBackend::from_str(alias), Ok(SessionBackend::MacOS));
+        }
+        assert_eq!(SessionBackend::MacOS.display_name(), "macOS (Metal)");
+    }
 }

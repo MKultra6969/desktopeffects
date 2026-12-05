@@ -222,6 +222,59 @@ jobs:
             dist-ci/*.zip.sha256
           if-no-files-found: error
 
+  build-macos:
+    name: Build & Test macOS Universal (arm64 + x86_64)
+    runs-on: macos-26
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests (including Metal GPU headless test)
+        run: cargo test --workspace --locked
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release binary (arm64)
+        run: cargo build --release --locked --target aarch64-apple-darwin
+
+      - name: Build release binary (x86_64)
+        run: cargo build --release --locked --target x86_64-apple-darwin
+
+      - name: Assemble and verify macOS Universal .app bundle
+        run: |
+          set -euo pipefail
+          VERSION="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
+          bash -n packaging/macos/build-app-bundle.sh packaging/macos/collect-logs.command
+          packaging/macos/build-app-bundle.sh \
+            --arm64 target/aarch64-apple-darwin/release/desktopeffects \
+            --x86_64 target/x86_64-apple-darwin/release/desktopeffects \
+            --version "$VERSION" \
+            --out-dir dist-ci
+
+      - name: Smoke-test packaged Universal .app
+        run: |
+          set -euo pipefail
+          dist-ci/DesktopEffects.app/Contents/MacOS/desktopeffects --help
+          dist-ci/DesktopEffects.app/Contents/MacOS/desktopeffects --version
+          dist-ci/DesktopEffects.app/Contents/MacOS/desktopeffects --diagnose
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktopeffects-macos-universal
+          path: |
+            dist-ci/*.zip
+            dist-ci/*.sha256
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
     needs: [package-linux-bundle, build-windows]

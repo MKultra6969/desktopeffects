@@ -155,7 +155,7 @@ impl SettingsApp {
                         "Подберите под скругление окон вашей темы.",
                     ),
                     format!("{:.0} px", s.corner_radius_px),
-                    0.0..=18.0,
+                    0.0..=28.0,
                     s.corner_radius_px,
                     1.0,
                     Message::CornerRadiusChanged,

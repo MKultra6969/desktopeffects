@@ -73,9 +73,45 @@ pub enum IpcResponse {
     Error(String),
 }
 
+/// Maximum Unix domain socket path length safe on macOS (`sizeof(sockaddr_un.sun_path) - 1`).
+pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
+
+/// Formats a Unix domain socket path for `socket_base` (e.g. `"desktopeffects"` or
+/// `"desktopeffects-settings"`) using `xdg_runtime_dir` if set and short enough, otherwise
+/// `/tmp/{socket_base}-{sanitized_user}.sock` truncated to stay within macOS's 104-byte `sun_path`.
+pub fn format_unix_socket_path(
+    socket_base: &str,
+    xdg_runtime_dir: Option<&str>,
+    user: Option<&str>,
+) -> String {
+    if let Some(runtime_dir) = xdg_runtime_dir
+        && !runtime_dir.is_empty()
+    {
+        let candidate = format!("{}/{socket_base}.sock", runtime_dir.trim_end_matches('/'));
+        if candidate.len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+            return candidate;
+        }
+    }
+    let sanitized: String = user
+        .unwrap_or("default")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    let user_part = if sanitized.is_empty() {
+        "default"
+    } else {
+        sanitized.as_str()
+    };
+    let prefix = format!("/tmp/{socket_base}-");
+    let suffix = ".sock";
+    let max_user = MAX_UNIX_SOCKET_PATH_BYTES.saturating_sub(prefix.len() + suffix.len());
+    let truncated_user = &user_part[..user_part.len().min(max_user)];
+    format!("{prefix}{truncated_user}{suffix}")
+}
+
 /// Resolves the platform-specific local IPC endpoint path.
 ///
-/// - Linux: `$XDG_RUNTIME_DIR/desktopeffects.sock`, or `/tmp/desktopeffects-<uid>.sock` fallback.
+/// - Linux/macOS: `$XDG_RUNTIME_DIR/desktopeffects.sock`, or `/tmp/desktopeffects-<user>.sock` fallback.
 /// - Windows: `\\.\pipe\desktopeffects`.
 pub fn ipc_endpoint_path() -> String {
     #[cfg(windows)]
@@ -84,13 +120,9 @@ pub fn ipc_endpoint_path() -> String {
     }
     #[cfg(not(windows))]
     {
-        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
-            && !runtime_dir.is_empty()
-        {
-            return format!("{}/desktopeffects.sock", runtime_dir.trim_end_matches('/'));
-        }
-        let user = std::env::var("USER").unwrap_or_else(|_| "default".to_string());
-        format!("/tmp/desktopeffects-{user}.sock")
+        let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
+        let user = std::env::var("USER").ok();
+        format_unix_socket_path("desktopeffects", runtime_dir.as_deref(), user.as_deref())
     }
 }
 
@@ -130,4 +162,26 @@ pub fn read_message<R: Read, T: for<'de> Deserialize<'de>>(
         return Err(IpcError::UnexpectedEof);
     }
     decode_message(line.trim_end_matches(&['\r', '\n'][..]).as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_socket_path_uses_user_suffix_in_tmp_and_respects_darwin_limit() {
+        assert_eq!(
+            format_unix_socket_path("desktopeffects", Some("/run/user/1000"), Some("alice")),
+            "/run/user/1000/desktopeffects.sock"
+        );
+        assert_eq!(
+            format_unix_socket_path("desktopeffects-settings", None, Some("alice")),
+            "/tmp/desktopeffects-settings-alice.sock"
+        );
+        let long_user = "a".repeat(120);
+        let path = format_unix_socket_path("desktopeffects-settings", None, Some(&long_user));
+        assert!(path.len() <= MAX_UNIX_SOCKET_PATH_BYTES);
+        assert!(path.starts_with("/tmp/desktopeffects-settings-"));
+        assert!(path.ends_with(".sock"));
+    }
 }

@@ -352,9 +352,9 @@ impl SettingsApp {
             config,
             status: RuntimeStatus::default(),
             daemon_connected: false,
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
             autostart: de_platform::autostart::is_enabled(),
-            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
             autostart: false,
             autostart_error: None,
             local_update_status: UpdateStatus::Idle,
@@ -664,6 +664,8 @@ impl SettingsApp {
 
                 let mut tasks = Vec::new();
                 if should_focus {
+                    #[cfg(target_os = "macos")]
+                    crate::macos::activate_settings_app();
                     tasks.push(iced::window::oldest().then(|maybe_id| {
                         if let Some(id) = maybe_id {
                             Task::batch([
@@ -723,7 +725,9 @@ impl SettingsApp {
             Message::WindowOpened(id) => {
                 #[cfg(target_os = "windows")]
                 return window::run(id, apply_dark_frame).discard();
-                #[cfg(not(target_os = "windows"))]
+                #[cfg(target_os = "macos")]
+                return window::run(id, crate::macos::apply_dark_titlebar).discard();
+                #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                 let _ = id;
             }
             Message::Noop => {}
@@ -1271,7 +1275,7 @@ impl SettingsApp {
                 self.push_live_config();
             }
             Message::AutostartToggled(v) => {
-                #[cfg(any(target_os = "linux", target_os = "windows"))]
+                #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
                 match de_platform::autostart::set_enabled(v) {
                     Ok(()) => {
                         self.autostart = v;
@@ -1287,7 +1291,7 @@ impl SettingsApp {
                         ));
                     }
                 }
-                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+                #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
                 let _ = v;
             }
             Message::FpsCapChanged(v) => {
@@ -1556,6 +1560,26 @@ impl SettingsApp {
                 "выключите «Показывать на скриншотах» на вкладке «Производительность», чтобы работал живой экран.",
             )
             .to_string()
+        } else if lower.contains("next milestone") {
+            self.t(
+                "live screen capture on macOS (ScreenCaptureKit) will be enabled in a future update.",
+                "захват живого экрана на macOS (ScreenCaptureKit) появится в ближайшем обновлении.",
+            )
+            .to_string()
+        } else if lower.contains("screen recording") || lower.contains("permission") {
+            self.t(
+                "grant Screen Recording permission in System Settings to use Live screen.",
+                "выдайте разрешение «Запись экрана» в Системных настройках, чтобы работал живой экран.",
+            )
+            .to_string()
+        } else if lower.contains("screencapturekit") {
+            format!(
+                "{} ({trimmed}).",
+                self.t(
+                    "live screen capture via ScreenCaptureKit is unavailable",
+                    "захват живого экрана через ScreenCaptureKit недоступен",
+                )
+            )
         } else if lower.contains("wayland") || lower.contains("pipewire") || lower.contains("portal") {
             format!(
                 "{} ({trimmed}).",
@@ -1829,5 +1853,79 @@ pub(crate) fn wind_slider_pos(deg: f32) -> f32 {
         0.0
     } else {
         180.0
+    }
+}
+
+#[cfg(test)]
+mod macos_fallback_tests {
+    use super::*;
+
+    fn test_app(language: Language) -> SettingsApp {
+        let (_tx, rx) = mpsc::channel();
+        let config = Config {
+            language,
+            ..Config::default()
+        };
+        SettingsApp {
+            tab: Tab::Rain,
+            config: config.clone(),
+            status: RuntimeStatus::default(),
+            daemon_connected: true,
+            autostart: false,
+            autostart_error: None,
+            local_update_status: UpdateStatus::Idle,
+            local_update_info: None,
+            status_banner: String::new(),
+            blacklist_input: String::new(),
+            whitelist_input: String::new(),
+            open_window_classes: vec![],
+            audio_devices: vec![],
+            audio_devices_loaded: true,
+            dirty_unsaved: false,
+            saved: config,
+            disk_mtime: None,
+            bar_dismissed: false,
+            close_armed: false,
+            close_after_save: false,
+            bar: Animation::new(false),
+            saved_at: None,
+            saved_flash: false,
+            switches: HashMap::new(),
+            now: Instant::now(),
+            focus_rx: Arc::new(Mutex::new(rx)),
+            poll_in_flight: false,
+            live_in_flight: false,
+            live_pending: false,
+            live_flush_scheduled: false,
+            live_last_sent: None,
+            derived: Derived::default(),
+        }
+    }
+
+    #[test]
+    fn macos_backdrop_fallback_reasons_are_localized_in_en_and_ru() {
+        let mut en = test_app(Language::Eng);
+        let mut ru = test_app(Language::Rus);
+
+        en.status.backdrop_status = BackdropStatus::FallbackToWallpaper(
+            "Live screen capture on macOS will be enabled in the next milestone (ScreenCaptureKit)"
+                .into(),
+        );
+        ru.status.backdrop_status = en.status.backdrop_status.clone();
+        assert!(en.liquid_glass_status_hint().contains("future update"));
+        assert!(ru.liquid_glass_status_hint().contains("ближайшем обновлении"));
+
+        en.status.backdrop_status = BackdropStatus::FallbackToWallpaper(
+            "Grant Screen Recording permission in System Settings to enable Live screen".into(),
+        );
+        ru.status.backdrop_status = en.status.backdrop_status.clone();
+        assert!(en.liquid_glass_status_hint().contains("Screen Recording permission"));
+        assert!(ru.liquid_glass_status_hint().contains("Запись экрана"));
+
+        en.status.backdrop_status =
+            BackdropStatus::FallbackToWallpaper("ScreenCaptureKit stream failed (-3801)".into());
+        ru.status.backdrop_status = en.status.backdrop_status.clone();
+        assert!(en.liquid_glass_status_hint().contains("ScreenCaptureKit"));
+        assert!(ru.liquid_glass_status_hint().contains("ScreenCaptureKit"));
     }
 }

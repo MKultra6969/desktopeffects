@@ -79,6 +79,60 @@ pub fn generate_snowflake_rgba(size: u32) -> Vec<u8> {
     out
 }
 
+/// Generates an anti-aliased monochrome white RGBA8 (`size x size`) snowflake template icon
+/// with a transparent background, suited for macOS Menu Bar template icons (`isTemplate = true`).
+pub fn generate_snowflake_template_rgba(size: u32) -> Vec<u8> {
+    let s = size.max(1);
+    let mut out = vec![0u8; (s * s * 4) as usize];
+    let center = (s as f32) * 0.5;
+    let half = center;
+
+    for y in 0..s {
+        for x in 0..s {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let dx = px - center;
+            let dy = py - center;
+
+            let nx = dx / half;
+            let ny = dy / half;
+            let dist_origin = nx.hypot(ny);
+            if dist_origin >= 0.88 {
+                continue;
+            }
+
+            let angle = ny.atan2(nx);
+            let sector = std::f32::consts::FRAC_PI_3;
+            let a = ((angle % sector) + sector) % sector - sector * 0.5;
+            let sx = dist_origin * a.cos();
+            let sy = dist_origin * a.sin().abs();
+
+            // Main radial arm extending to ~0.78 for strong legibility at 22pt @2x.
+            let arm_d = sy.max((sx - 0.76).max(0.0)).max((-sx).max(0.0));
+            // V-shaped crystal chevron branch along each arm.
+            let bx = sx - 0.40;
+            let branch_proj = (bx * 0.65 + sy * 0.76).clamp(0.0, 0.28);
+            let branch_d = (bx - branch_proj * 0.65).hypot(sy - branch_proj * 0.76);
+            let min_d = arm_d.min(branch_d).min((dist_origin - 0.11).max(0.0));
+
+            let thickness = 0.062;
+            let aa = (1.8 / s as f32).max(0.025);
+            let alpha = ((thickness - min_d) / aa).clamp(0.0, 1.0);
+            if alpha <= 0.001 {
+                continue;
+            }
+
+            let idx = ((y * s + x) * 4) as usize;
+            out[idx] = 255;
+            out[idx + 1] = 255;
+            out[idx + 2] = 255;
+            out[idx + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    out
+}
+
 /// Converts RGBA8 pixels into big-endian ARGB32 bytes required by D-Bus `StatusNotifierItem`.
 pub fn rgba_to_argb_pixmap(rgba: &[u8]) -> Vec<u8> {
     let mut argb = Vec::with_capacity(rgba.len());
@@ -105,5 +159,26 @@ mod tests {
         assert_eq!(argb.len(), rgba.len());
         assert_eq!(argb[center_idx], rgba[center_idx + 3]);
         assert_eq!(argb[center_idx + 1], rgba[center_idx]);
+    }
+
+    #[test]
+    fn snowflake_template_icon_is_white_with_transparent_corners() {
+        let size = 44u32;
+        let rgba = generate_snowflake_template_rgba(size);
+        assert_eq!(rgba.len(), (size * size * 4) as usize);
+        // Top-left corner must be completely transparent (no background badge).
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
+        // Center pixel must be opaque white.
+        let center_idx = ((size / 2) * size + (size / 2)) as usize * 4;
+        assert_eq!(rgba[center_idx], 255);
+        assert_eq!(rgba[center_idx + 1], 255);
+        assert_eq!(rgba[center_idx + 2], 255);
+        assert!(rgba[center_idx + 3] > 230);
+        // Every non-transparent pixel must be pure white (monochrome template).
+        for px in rgba.as_chunks::<4>().0 {
+            if px[3] > 0 {
+                assert_eq!(&px[0..3], &[255, 255, 255]);
+            }
+        }
     }
 }

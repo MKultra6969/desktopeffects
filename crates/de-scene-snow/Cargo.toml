@@ -16,5 +16,5 @@ wgpu.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-naga = "30"
+naga = { version = "30", features = ["wgsl-in", "msl-out"] }
 pollster.workspace = true

@@ -6,6 +6,8 @@
 mod format;
 mod icons;
 mod ipc;
+#[cfg(target_os = "macos")]
+mod macos;
 mod state;
 mod tabs;
 mod theme;
@@ -33,6 +35,9 @@ pub fn run_settings_ui() -> anyhow::Result<()> {
         tracing::info!("Existing settings window focused; exiting duplicate instance");
         return Ok(());
     }
+
+    #[cfg(target_os = "macos")]
+    macos::prepare_settings_app();
 
     let (focus_tx, focus_rx) = mpsc::channel();
     let _single_instance = SettingsSingleInstanceGuard::start(focus_tx);

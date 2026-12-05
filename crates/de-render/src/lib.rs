@@ -27,7 +27,7 @@ use wgpu::{
 /// Errors produced by the rendering subsystem.
 #[derive(Debug, Error)]
 pub enum RenderError {
-    #[error("no suitable Vulkan/GPU adapter found for surface")]
+    #[error("no suitable GPU adapter found for surface")]
     NoAdapter,
     #[error("failed to request GPU device: {0}")]
     DeviceRequest(#[from] wgpu::RequestDeviceError),
@@ -83,12 +83,14 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
-    /// Initializes the graphics backend with a composited swapchain on Windows.
+    /// Initializes the graphics backend (DX12 on Windows, Metal on macOS, Vulkan on Linux).
     pub fn new() -> Self {
         let mut desc = InstanceDescriptor::new_without_display_handle();
         if cfg!(target_os = "windows") {
             desc.backends = Backends::DX12;
             desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+        } else if cfg!(target_os = "macos") {
+            desc.backends = Backends::METAL;
         } else {
             desc.backends = Backends::VULKAN;
         }
@@ -192,7 +194,17 @@ impl GpuContext {
         }
 
         let format = select_surface_format(&caps.formats);
-        let alpha_mode = select_alpha_mode(&caps.alpha_modes);
+        let alpha_override = std::env::var("DE_MACOS_ALPHA_MODE").ok();
+        let alpha_mode =
+            select_alpha_mode_with_override(&caps.alpha_modes, alpha_override.as_deref());
+        if let Some(raw) = alpha_override.as_deref() {
+            tracing::info!(
+                requested = %raw,
+                selected = ?alpha_mode,
+                supported = ?caps.alpha_modes,
+                "Evaluated DE_MACOS_ALPHA_MODE override"
+            );
+        }
         let present_mode = select_present_mode(&caps.present_modes);
 
         let width = monitor.width.max(1);
@@ -920,6 +932,29 @@ pub fn paced_frame_interval(
 
 /// Selects the preferred composite alpha mode (`PreMultiplied` -> `PostMultiplied` -> `Inherit` -> `Opaque`).
 pub fn select_alpha_mode(supported: &[CompositeAlphaMode]) -> CompositeAlphaMode {
+    select_alpha_mode_with_override(supported, None)
+}
+
+/// Selects a composite alpha mode, honoring an optional `DE_MACOS_ALPHA_MODE` override
+/// (`premultiplied`, `postmultiplied`, `opaque`, `inherit`) when supported by the surface.
+pub fn select_alpha_mode_with_override(
+    supported: &[CompositeAlphaMode],
+    override_str: Option<&str>,
+) -> CompositeAlphaMode {
+    if let Some(raw) = override_str {
+        let requested = match raw.trim().to_ascii_lowercase().as_str() {
+            "premultiplied" | "pre" => Some(CompositeAlphaMode::PreMultiplied),
+            "postmultiplied" | "post" => Some(CompositeAlphaMode::PostMultiplied),
+            "opaque" => Some(CompositeAlphaMode::Opaque),
+            "inherit" => Some(CompositeAlphaMode::Inherit),
+            _ => None,
+        };
+        if let Some(mode) = requested
+            && supported.contains(&mode)
+        {
+            return mode;
+        }
+    }
     for preferred in [
         CompositeAlphaMode::PreMultiplied,
         CompositeAlphaMode::PostMultiplied,
@@ -934,6 +969,48 @@ pub fn select_alpha_mode(supported: &[CompositeAlphaMode]) -> CompositeAlphaMode
         .first()
         .copied()
         .unwrap_or(CompositeAlphaMode::Opaque)
+}
+
+/// Probes the default platform GPU adapter (Metal on macOS, DX12 on Windows, Vulkan on Linux)
+/// and returns a human-readable multi-line summary for `--diagnose`.
+pub fn diagnose_gpu_adapter() -> String {
+    let ctx = GpuContext::new();
+    let adapter = pollster::block_on(ctx.instance.request_adapter(&RequestAdapterOptions {
+        power_preference: PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    }))
+    .or_else(|_| {
+        pollster::block_on(ctx.instance.request_adapter(&RequestAdapterOptions {
+            power_preference: PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+    });
+
+    match adapter {
+        Ok(adapter) => {
+            let info = adapter.get_info();
+            let features = adapter.features();
+            let limits = adapter.limits();
+            format!(
+                "adapter: {} (backend={:?}, type={:?}, vendor=0x{:04x}, device=0x{:04x})\ndriver: {} ({})\nmax_texture_2d: {}, max_storage_buffer_binding_size: {}, features: {:?}",
+                info.name,
+                info.backend,
+                info.device_type,
+                info.vendor,
+                info.device,
+                info.driver,
+                info.driver_info,
+                limits.max_texture_dimension_2d,
+                limits.max_storage_buffer_binding_size,
+                features,
+            )
+        }
+        Err(err) => format!("no suitable GPU adapter found: {err}"),
+    }
 }
 
 /// Selects `Mailbox` when supported so mixed refresh-rate monitors never stall each other.
@@ -1080,6 +1157,31 @@ mod tests {
         assert_eq!(
             select_alpha_mode(&[CompositeAlphaMode::Opaque]),
             CompositeAlphaMode::Opaque
+        );
+    }
+
+    #[test]
+    fn alpha_mode_override_honors_supported_modes_and_falls_back() {
+        let supported = [
+            CompositeAlphaMode::Opaque,
+            CompositeAlphaMode::PostMultiplied,
+            CompositeAlphaMode::PreMultiplied,
+        ];
+        assert_eq!(
+            select_alpha_mode_with_override(&supported, Some("postmultiplied")),
+            CompositeAlphaMode::PostMultiplied
+        );
+        assert_eq!(
+            select_alpha_mode_with_override(&supported, Some("OPAQUE")),
+            CompositeAlphaMode::Opaque
+        );
+        assert_eq!(
+            select_alpha_mode_with_override(&supported, Some("inherit")),
+            CompositeAlphaMode::PreMultiplied
+        );
+        assert_eq!(
+            select_alpha_mode_with_override(&supported, Some("unknown")),
+            CompositeAlphaMode::PreMultiplied
         );
     }
 

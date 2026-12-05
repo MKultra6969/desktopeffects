@@ -234,8 +234,8 @@ impl SettingsApp {
                             "Показывать на скриншотах и записи экрана",
                         ),
                         self.t(
-                            "Supported on KWin (KDE) and Windows. Disables Live screen glass optics while on.",
-                            "Работает в KWin (KDE) и Windows. Пока включено, режим «Живой экран» в оптике стекла недоступен.",
+                            "Supported on KWin (KDE), Windows, and macOS. Disables Live screen glass optics while on.",
+                            "Работает в KWin (KDE), Windows и macOS. Пока включено, режим «Живой экран» в оптике стекла недоступен.",
                         ),
                         p.show_in_screenshots,
                         Message::ShowInScreenshotsToggled,

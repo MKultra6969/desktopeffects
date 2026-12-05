@@ -134,7 +134,13 @@ impl RuntimePolicyController {
 /// Returns true if `app_class` belongs to `desktopeffects`'s own overlay windows.
 pub fn is_own_overlay_class(app_class: &str) -> bool {
     let lower = app_class.trim().to_ascii_lowercase();
-    lower == "desktopeffects" || lower == "org.desktopeffects.overlay"
+    matches!(
+        lower.as_str(),
+        "desktopeffects"
+            | "org.desktopeffects.overlay"
+            | "org.desktopeffects.desktopeffects"
+            | "desktopeffects.app"
+    )
 }
 
 fn matches_rule_list(app_class: &str, list: &[String]) -> bool {

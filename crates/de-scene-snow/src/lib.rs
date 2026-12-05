@@ -288,7 +288,12 @@ fn click_deposit_impulse(
 }
 
 /// Converts global `WindowRect`s into sorted monitor-local physical `GpuWindowRect`s.
-pub fn build_monitor_windows(monitor: &MonitorInfo, windows: &[WindowRect]) -> Vec<GpuWindowRect> {
+pub fn build_monitor_windows(
+    monitor: &MonitorInfo,
+    windows: &[WindowRect],
+    rounded_corners: bool,
+    corner_radius_px: f32,
+) -> Vec<GpuWindowRect> {
     let scale = monitor.scale_factor.max(0.25);
     let mon_w = monitor.width.max(1) as f32;
     let mon_h = monitor.height.max(1) as f32;
@@ -340,10 +345,15 @@ pub fn build_monitor_windows(monitor: &MonitorInfo, windows: &[WindowRect]) -> V
             owner_id: window_owner_id(w.id),
             flags,
             slot_idx: (idx as u32).min(254),
-            corner_radius_px: if w.is_fullscreen || w.is_maximized || w.is_desktop_or_panel {
+            corner_radius_px: if !rounded_corners
+                || w.is_fullscreen
+                || w.is_maximized
+                || w.is_desktop_or_panel
+            {
                 0.0
             } else {
-                6.0 * scale
+                let max_r = (w.width as f32 * 0.25).min(w.height as f32 * 0.25);
+                corner_radius_px.clamp(0.0, max_r) * scale
             },
         });
 
@@ -3983,6 +3993,52 @@ mod tests {
     }
 
     #[test]
+    fn wgsl_shaders_compile_to_msl_cleanly() {
+        let msl_options = naga::back::msl::Options {
+            lang_version: (2, 4),
+            ..Default::default()
+        };
+        let pipeline_options = naga::back::msl::PipelineOptions::default();
+
+        for (name, src) in [
+            ("window_mask.wgsl", WINDOW_MASK_WGSL),
+            ("ledge_sim.wgsl", LEDGE_SIM_WGSL),
+            ("slab_sim.wgsl", SLAB_SIM_WGSL),
+            ("slab_render.wgsl", SLAB_RENDER_WGSL),
+            ("particles.wgsl", PARTICLES_WGSL),
+            ("composite.wgsl", COMPOSITE_WGSL),
+            ("rain_streaks.wgsl", RAIN_STREAKS_WGSL),
+            ("rain_glass.wgsl", RAIN_GLASS_WGSL),
+            ("snowball.wgsl", SNOWBALL_WGSL),
+            ("garland.wgsl", GARLAND_WGSL),
+            ("icicles_new.wgsl", ICICLES_NEW_WGSL),
+            ("corner_frost.wgsl", CORNER_FROST_WGSL),
+            ("click_particles.wgsl", CLICK_PARTICLES_WGSL),
+            ("desktop_ice.wgsl", DESKTOP_ICE_WGSL),
+            ("condensation.wgsl", CONDENSATION_WGSL),
+            ("kawase_blur.wgsl", KAWASE_BLUR_WGSL),
+        ] {
+            let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| {
+                panic!("WGSL parse failed for {name}:\n{}", e.emit_to_string(src))
+            });
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::back::msl::supported_capabilities(),
+            );
+            let info = validator
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("WGSL MSL capability validation failed for {name}: {e:?}"));
+            let (msl_source, _translation_info) =
+                naga::back::msl::write_string(&module, &info, &msl_options, &pipeline_options)
+                    .unwrap_or_else(|e| panic!("MSL translation failed for {name}: {e:?}"));
+            assert!(
+                !msl_source.is_empty(),
+                "MSL output unexpectedly empty for {name}"
+            );
+        }
+    }
+
+    #[test]
     fn click_deposits_target_window_tops_and_floor() {
         let monitor = MonitorInfo {
             id: 1,
@@ -4077,11 +4133,15 @@ mod tests {
             },
         ];
 
-        let gpu_wins = build_monitor_windows(&m2, &wins);
+        let gpu_wins = build_monitor_windows(&m2, &wins, true, 16.0);
         assert_eq!(gpu_wins.len(), 1);
         assert!((gpu_wins[0].min_x - 100.0).abs() < 1e-4);
         assert!((gpu_wins[0].min_y - 100.0).abs() < 1e-4);
         assert!((gpu_wins[0].max_x - 700.0).abs() < 1e-4);
+        assert!((gpu_wins[0].corner_radius_px - 16.0).abs() < 1e-4);
+
+        let sharp = build_monitor_windows(&m2, &wins, false, 16.0);
+        assert_eq!(sharp[0].corner_radius_px, 0.0);
     }
 
     #[test]

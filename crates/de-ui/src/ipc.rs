@@ -103,8 +103,13 @@ pub(crate) async fn request(_request: IpcRequest) -> Result<IpcResponse, String>
 
 #[cfg(unix)]
 pub(crate) fn settings_socket_path() -> PathBuf {
-    let base = PathBuf::from(ipc_endpoint_path());
-    base.with_file_name("desktopeffects-settings.sock")
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
+    let user = std::env::var("USER").ok();
+    PathBuf::from(de_core::ipc::format_unix_socket_path(
+        "desktopeffects-settings",
+        runtime_dir.as_deref(),
+        user.as_deref(),
+    ))
 }
 
 #[cfg(unix)]

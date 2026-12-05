@@ -99,7 +99,7 @@ impl Default for SnowConfig {
             cursor_force: 1.0,
             window_shake_sensitivity: 1.0,
             rounded_corners: true,
-            corner_radius_px: 6.0,
+            corner_radius_px: if cfg!(target_os = "macos") { 16.0 } else { 6.0 },
             drift_sparkles: true,
             wallpaper_shadow_tint: true,
         }
@@ -123,7 +123,7 @@ impl SnowConfig {
         self.cursor_radius_px = self.cursor_radius_px.clamp(0.0, 400.0);
         self.cursor_force = self.cursor_force.clamp(0.0, 4.0);
         self.window_shake_sensitivity = self.window_shake_sensitivity.clamp(0.0, 4.0);
-        self.corner_radius_px = self.corner_radius_px.clamp(0.0, 24.0);
+        self.corner_radius_px = self.corner_radius_px.clamp(0.0, 28.0);
     }
 }
 

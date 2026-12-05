@@ -58,11 +58,15 @@ impl SettingsApp {
             )));
         }
 
-        let autostart_supported = cfg!(any(target_os = "linux", target_os = "windows"));
+        let autostart_supported = cfg!(any(
+            target_os = "linux",
+            target_os = "windows",
+            target_os = "macos"
+        ));
         let autostart_hint = if !autostart_supported {
             self.t(
-                "Currently available on Linux and Windows only.",
-                "Пока доступно только в Linux и Windows.",
+                "Currently available on Linux, Windows, and macOS only.",
+                "Пока доступно только в Linux, Windows и macOS.",
             )
             .to_string()
         } else {
