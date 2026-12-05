@@ -829,11 +829,15 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
         if file_type.is_dir() {
             copy_dir_recursive(&src_path, &dst_path)?;
         } else if file_type.is_symlink() {
-            let link_target = fs::read_link(&src_path)?;
             #[cfg(unix)]
-            std::os::unix::fs::symlink(link_target, &dst_path)?;
+            {
+                let link_target = fs::read_link(&src_path)?;
+                std::os::unix::fs::symlink(link_target, &dst_path)?;
+            }
             #[cfg(not(unix))]
-            fs::copy(&src_path, &dst_path)?;
+            {
+                fs::copy(&src_path, &dst_path)?;
+            }
         } else {
             fs::copy(&src_path, &dst_path)?;
             let perms = fs::metadata(&src_path)?.permissions();
