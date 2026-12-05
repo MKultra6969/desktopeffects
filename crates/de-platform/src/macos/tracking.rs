@@ -77,7 +77,11 @@ impl InputStateMachine {
     }
 }
 
-/// Checks whether a macOS window owner name belongs to system shell chrome or DesktopEffects itself.
+/// Checks whether a macOS window owner name belongs to system shell chrome.
+///
+/// DesktopEffects' own overlay panels live in `current_pid` at `layer != 0` (`window_level = 23`),
+/// while the separate-process Settings UI (`desktopeffects --settings`) is a normal `layer == 0`
+/// window that SHOULD be tracked so desktop ice masks around it and clicks inside it are suppressed.
 pub fn is_macos_shell_owner(owner: &str) -> bool {
     let lower = owner.trim().to_ascii_lowercase();
     matches!(
@@ -94,9 +98,11 @@ pub fn is_macos_shell_owner(owner: &str) -> bool {
             | "spotlight"
             | "loginwindow"
             | "screensaverengine"
-            | "desktopeffects"
-            | "org.desktopeffects.desktopeffects"
     )
+}
+
+fn is_desktopeffects_owner(owner: &str) -> bool {
+    is_own_overlay_class(owner)
 }
 
 /// Resolves the canonical `app_class` for a macOS window with fallback priority:
@@ -144,13 +150,13 @@ pub fn should_track_macos_window(
         raw.resolved_app_name.as_deref(),
         raw.owner_pid,
     );
-    if is_macos_shell_owner(&app_class) || is_own_overlay_class(&app_class) {
+    if is_macos_shell_owner(&app_class) {
         return false;
     }
     if raw
         .resolved_app_name
         .as_deref()
-        .is_some_and(|name| is_macos_shell_owner(name) || is_own_overlay_class(name))
+        .is_some_and(is_macos_shell_owner)
     {
         return false;
     }
@@ -173,9 +179,13 @@ fn covers_bounds_with_tolerance(win: [i32; 4], target: [i32; 4], tol: i32) -> bo
 
 /// Returns whether a macOS window is truly fullscreen on its monitor (`mon_bounds`).
 ///
-/// Requires covering `mon_bounds` within `<= 2` pt tolerance on every side. When the Menu Bar
-/// or Dock reserves space (`work_bounds` strictly smaller than `mon_bounds`), a window covering
-/// only `work_bounds` is treated as maximized rather than fullscreen.
+/// Matches two macOS fullscreen geometries within `<= 2` pt tolerance:
+/// 1. Edge-to-edge coverage of `mon_bounds` (standard/external displays or apps spanning into the
+///    camera housing), provided it is not identical to a strictly smaller `work_bounds`.
+/// 2. Below-notch fullscreen on notched MacBooks, where macOS hides the Menu Bar inside the black
+///    camera bezel (`win_bounds[1] <= work_bounds[1] + tol`) while the fullscreen window covers
+///    the full width and bottom edge over any visible Dock (`mon_bounds[0..2]` & `mon_bounds[3]`),
+///    or extends above `work_bounds[1]` when the Dock is auto-hidden.
 pub fn is_macos_fullscreen(
     win_bounds: [i32; 4],
     mon_bounds: [i32; 4],
@@ -191,7 +201,26 @@ pub fn is_macos_fullscreen(
     if work_reserves_space && win_bounds == work_bounds {
         return false;
     }
-    covers_bounds_with_tolerance(win_bounds, mon_bounds, FULLSCREEN_TOLERANCE_PT)
+    if covers_bounds_with_tolerance(win_bounds, mon_bounds, FULLSCREEN_TOLERANCE_PT) {
+        return true;
+    }
+
+    let work_reserves_top = work_bounds[1] > mon_bounds[1];
+    let work_reserves_dock = work_bounds[0] > mon_bounds[0]
+        || work_bounds[2] < mon_bounds[2]
+        || work_bounds[3] < mon_bounds[3];
+    if work_reserves_top && work_reserves_dock {
+        let below_notch_bounds = [mon_bounds[0], work_bounds[1], mon_bounds[2], mon_bounds[3]];
+        if covers_bounds_with_tolerance(win_bounds, below_notch_bounds, FULLSCREEN_TOLERANCE_PT) {
+            return true;
+        }
+    }
+
+    work_reserves_top
+        && i64::from(win_bounds[1]) < i64::from(work_bounds[1]) - i64::from(FULLSCREEN_TOLERANCE_PT)
+        && i64::from(win_bounds[0]) <= i64::from(mon_bounds[0]) + i64::from(FULLSCREEN_TOLERANCE_PT)
+        && i64::from(win_bounds[2]) >= i64::from(mon_bounds[2]) - i64::from(FULLSCREEN_TOLERANCE_PT)
+        && i64::from(win_bounds[3]) >= i64::from(mon_bounds[3]) - i64::from(FULLSCREEN_TOLERANCE_PT)
 }
 
 /// Returns whether a macOS window fills its monitor's usable work area (`work_bounds`)
@@ -240,11 +269,25 @@ pub fn build_window_rects(
             continue;
         }
 
-        let app_class = resolve_macos_app_class(
+        let raw_app_class = resolve_macos_app_class(
             raw.owner_name.as_deref(),
             raw.resolved_app_name.as_deref(),
             raw.owner_pid,
         );
+        // Separate-process `layer == 0` windows owned by DesktopEffects belong to the Settings UI.
+        // Normalize `app_class` so `de_core::policy::is_own_overlay_class` does not treat it as a
+        // transparent overlay (allowing desktop-ice masking & window-top ledges) while
+        // `is_settings_window_at` still recognizes it to suppress click effects.
+        let is_settings_window = is_desktopeffects_owner(&raw_app_class)
+            || raw
+                .resolved_app_name
+                .as_deref()
+                .is_some_and(is_desktopeffects_owner);
+        let app_class = if is_settings_window {
+            "desktopeffects-settings".to_string()
+        } else {
+            raw_app_class
+        };
 
         let (is_fullscreen, is_maximized) =
             if let Some(mon) = best_monitor_for_bounds(raw.bounds, monitors) {
@@ -689,13 +732,12 @@ mod tests {
             "Spotlight",
             "loginwindow",
             "ScreenSaverEngine",
-            "DesktopEffects",
-            "org.desktopeffects.desktopeffects",
         ] {
             assert!(is_macos_shell_owner(owner), "expected shell owner: {owner}");
         }
         assert!(!is_macos_shell_owner("Safari"));
         assert!(!is_macos_shell_owner("Finder"));
+        assert!(!is_macos_shell_owner("DesktopEffects"));
     }
 
     #[test]
@@ -755,20 +797,25 @@ mod tests {
         let tiny_h = raw_window(9, 100, Some("Safari"), [100, 100, 400, 131]);
         assert!(!should_track_macos_window(&tiny_h, current_pid, &monitors));
 
-        // Shell owner & own overlay class
+        // Shell owner
         let dock = raw_window(10, 50, Some("Dock"), [0, 912, 1512, 982]);
         assert!(!should_track_macos_window(&dock, current_pid, &monitors));
 
-        let own_bundle = raw_window(
-            11,
-            8888,
-            None,
-            [200, 200, 800, 600],
-        );
-        let mut own_bundle = own_bundle;
-        own_bundle.resolved_app_name = Some("org.desktopeffects.desktopeffects".to_string());
+        // Separate-PID layer-0 DesktopEffects window (Settings UI) IS tracked so desktop ice
+        // masks around it and clicks inside it suppress click effects, whereas layer != 0 overlay
+        // panels (even from another PID) are excluded.
+        let mut settings_win = raw_window(11, 8888, None, [200, 200, 800, 600]);
+        settings_win.resolved_app_name = Some("org.desktopeffects.desktopeffects".to_string());
+        assert!(should_track_macos_window(
+            &settings_win,
+            current_pid,
+            &monitors
+        ));
+
+        let mut other_overlay = raw_window(12, 8888, Some("DesktopEffects"), [0, 0, 1512, 982]);
+        other_overlay.layer = 23;
         assert!(!should_track_macos_window(
-            &own_bundle,
+            &other_overlay,
             current_pid,
             &monitors
         ));
@@ -879,6 +926,34 @@ mod tests {
         // Auto-hide both Menu Bar and Dock -> full monitor coverage counts as fullscreen
         assert!(is_macos_fullscreen(mon, mon, work_autohide_all));
         assert!(is_macos_maximized(mon, work_autohide_all));
+
+        // Notched MacBook native/HTML5 fullscreen below the top bezel (`[0, 38..40, W, H]`):
+        // covers the full width and bottom edge over the visible Dock -> MUST count as fullscreen.
+        let notch_mon = [0, 0, 1800, 1169];
+        let notch_work = [0, 40, 1800, 1104];
+        assert!(!is_macos_fullscreen([0, 40, 1800, 1104], notch_mon, notch_work));
+        assert!(is_macos_fullscreen([0, 40, 1800, 1169], notch_mon, notch_work));
+        assert!(is_macos_fullscreen([0, 38, 1800, 1169], notch_mon, notch_work));
+        assert!(is_macos_fullscreen([0, 37, 1800, 1169], notch_mon, notch_work));
+        // Side Dock + notched fullscreen below top bezel
+        let left_dock_work = [70, 40, 1800, 1169];
+        assert!(!is_macos_fullscreen([70, 40, 1800, 1169], notch_mon, left_dock_work));
+        assert!(is_macos_fullscreen([0, 40, 1800, 1169], notch_mon, left_dock_work));
+        // Auto-hidden Dock + fullscreen extending above menu-bar work top (`32 < 38 - 2`)
+        assert!(is_macos_fullscreen([0, 32, 1512, 982], mon, work_autohide_dock));
+    }
+
+    #[test]
+    fn settings_window_is_tracked_with_normalized_class_for_masking_and_click_suppression() {
+        let monitors = vec![sample_macbook_monitor()];
+        let current_pid = 9999;
+        let settings_raw = raw_window(200, 8888, Some("DesktopEffects"), [240, 120, 1200, 800]);
+        let rects = build_window_rects(&[settings_raw], current_pid, &monitors);
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].app_class, "desktopeffects-settings");
+        assert!(!is_own_overlay_class(&rects[0].app_class));
+        assert!(is_settings_window_at(500.0, 400.0, &rects, None));
+        assert!(!is_settings_window_at(50.0, 50.0, &rects, None));
     }
 
     #[test]

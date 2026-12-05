@@ -167,10 +167,12 @@ impl GpuContext {
                 "Selected GPU adapter"
             );
 
+            let adapter_limits = adapter.limits();
+            let required_limits = select_device_limits(&adapter_limits);
             let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
                 label: Some("desktopeffects-device"),
                 required_features: Features::empty(),
-                required_limits: Limits::default(),
+                required_limits,
                 memory_hints: Default::default(),
                 trace: Default::default(),
                 experimental_features: Default::default(),
@@ -239,7 +241,7 @@ impl GpuContext {
             Some(create_debug_border_pipeline(
                 &device,
                 format,
-                alpha_mode == CompositeAlphaMode::PreMultiplied,
+                cfg!(target_os = "macos") || alpha_mode == CompositeAlphaMode::PreMultiplied,
             ))
         } else {
             None
@@ -971,6 +973,27 @@ pub fn select_alpha_mode_with_override(
         .unwrap_or(CompositeAlphaMode::Opaque)
 }
 
+/// Builds `wgpu::Limits` starting from `Limits::default()` and raising storage/buffer ceilings up
+/// to 512 MiB when supported by the adapter so high-DPI (Retina/5K) full-screen mask grids do not
+/// hit the 128 MiB WebGPU baseline binding cap.
+fn select_device_limits(adapter_limits: &Limits) -> Limits {
+    const PREFERRED_MAX_BINDING_BYTES: u64 = 512 * 1024 * 1024;
+    const PREFERRED_MAX_BUFFER_BYTES: u64 = 512 * 1024 * 1024;
+
+    let mut limits = Limits::default();
+    if adapter_limits.max_storage_buffer_binding_size > limits.max_storage_buffer_binding_size {
+        limits.max_storage_buffer_binding_size = adapter_limits
+            .max_storage_buffer_binding_size
+            .min(PREFERRED_MAX_BINDING_BYTES);
+    }
+    if adapter_limits.max_buffer_size > limits.max_buffer_size {
+        limits.max_buffer_size = adapter_limits
+            .max_buffer_size
+            .min(PREFERRED_MAX_BUFFER_BYTES);
+    }
+    limits
+}
+
 /// Probes the default platform GPU adapter (Metal on macOS, DX12 on Windows, Vulkan on Linux)
 /// and returns a human-readable multi-line summary for `--diagnose`.
 pub fn diagnose_gpu_adapter() -> String {
@@ -1238,5 +1261,25 @@ mod tests {
         assert!(interactive_144 < Duration::from_millis(8));
         let fixed_144 = paced_frame_interval(&m144, 0, PaceMode::Fixed, PaceHint::Calm);
         assert_eq!(fixed_144, interactive_144);
+    }
+
+    #[test]
+    fn device_limits_raise_storage_binding_ceiling_when_adapter_supports_it() {
+        let high_end = Limits {
+            max_storage_buffer_binding_size: u64::from(u32::MAX - 3),
+            max_buffer_size: 4 * 1024 * 1024 * 1024,
+            ..Limits::default()
+        };
+        let selected = select_device_limits(&high_end);
+        assert_eq!(selected.max_storage_buffer_binding_size, 512 * 1024 * 1024);
+        assert_eq!(selected.max_buffer_size, 512 * 1024 * 1024);
+
+        let baseline = Limits::default();
+        let selected_base = select_device_limits(&baseline);
+        assert_eq!(
+            selected_base.max_storage_buffer_binding_size,
+            baseline.max_storage_buffer_binding_size
+        );
+        assert_eq!(selected_base.max_buffer_size, baseline.max_buffer_size);
     }
 }

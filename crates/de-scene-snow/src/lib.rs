@@ -1222,7 +1222,12 @@ impl SnowMonitorScene {
     ) {
         let screen_w = width.max(1);
         let screen_h = height.max(1);
-        let cell_px = cell_px.clamp(1, 16);
+        let requested_cell_px = cell_px.clamp(1, 16);
+        let limits = device.limits();
+        let max_binding_bytes =
+            limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+        let cell_px =
+            effective_mask_cell_px(screen_w, screen_h, requested_cell_px, max_binding_bytes);
         let grid_w = screen_w.div_ceil(cell_px).max(1);
         let grid_h = screen_h.div_ceil(cell_px).max(1);
         let target_cap = needed_particles.max(1024);
@@ -1295,6 +1300,16 @@ impl SnowMonitorScene {
         }
 
         let grid_cells = (grid_w as usize) * (grid_h as usize);
+        if cell_px != requested_cell_px {
+            tracing::warn!(
+                screen_w,
+                screen_h,
+                requested_cell_px,
+                effective_cell_px = cell_px,
+                max_binding_bytes,
+                "Increased snow mask grid cell size to fit within GPU storage buffer binding limit"
+            );
+        }
         let ledge_cells = MAX_LEDGE_SLOTS * MAX_LEDGE_COLS;
         let particle_cap = self
             .resources
@@ -3881,6 +3896,31 @@ fn make_rain_glass_bg(
     })
 }
 
+/// Returns the smallest mask grid cell size `>= requested_cell_px` whose total `MaskCell` storage
+/// buffer fits inside `max_binding_bytes`, preventing wgpu `create_bind_group` validation panics
+/// on Retina/5K/8K displays with `grid_cell_size_px = 1`.
+fn effective_mask_cell_px(
+    screen_w: u32,
+    screen_h: u32,
+    requested_cell_px: u32,
+    max_binding_bytes: u64,
+) -> u32 {
+    let mut cell = requested_cell_px.clamp(1, 16);
+    let elem_bytes = std::mem::size_of::<MaskCell>() as u64;
+    if max_binding_bytes < elem_bytes {
+        return cell;
+    }
+    while cell < 64 {
+        let gw = u64::from(screen_w.div_ceil(cell).max(1));
+        let gh = u64::from(screen_h.div_ceil(cell).max(1));
+        if gw.saturating_mul(gh).saturating_mul(elem_bytes) <= max_binding_bytes {
+            break;
+        }
+        cell += 1;
+    }
+    cell
+}
+
 #[cfg(test)]
 pub(crate) static HEADLESS_WGPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -3888,6 +3928,29 @@ pub(crate) static HEADLESS_WGPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::n
 mod tests {
     use super::*;
     use crate::liquid_glass::{KAWASE_BLUR_WGSL, KawaseUniforms};
+
+    #[test]
+    fn effective_mask_cell_px_clamps_high_dpi_grids_to_binding_limit() {
+        const LIMIT_128_MIB: u64 = 128 * 1024 * 1024;
+        // 3600x2338 @ cell=1 needs 134,668,800 B (> 128 MiB) -> steps up to cell=2.
+        assert_eq!(effective_mask_cell_px(3600, 2338, 1, LIMIT_128_MIB), 2);
+        // With 512 MiB limit, cell=1 fits natively.
+        assert_eq!(
+            effective_mask_cell_px(3600, 2338, 1, 512 * 1024 * 1024),
+            1
+        );
+        // 1920x1080 @ cell=1 needs ~33 MiB -> fits in 128 MiB unchanged.
+        assert_eq!(effective_mask_cell_px(1920, 1080, 1, LIMIT_128_MIB), 1);
+        // 8K (7680x4320) @ cell=1 needs ~506 MiB (> 128 MiB); cell=2 needs 132.7 MiB (<= 128 MiB).
+        let cell_8k = effective_mask_cell_px(7680, 4320, 1, LIMIT_128_MIB);
+        let bytes_8k = u64::from(7680u32.div_ceil(cell_8k))
+            * u64::from(4320u32.div_ceil(cell_8k))
+            * std::mem::size_of::<MaskCell>() as u64;
+        assert!(bytes_8k <= LIMIT_128_MIB);
+        assert_eq!(cell_8k, 2);
+        // 10K (10240x5760) @ cell=2 needs 235.9 MiB (> 128 MiB) -> steps up to cell=3.
+        assert_eq!(effective_mask_cell_px(10240, 5760, 1, LIMIT_128_MIB), 3);
+    }
 
     #[test]
     fn gpu_struct_sizes_match_wgsl_layouts() {
