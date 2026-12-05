@@ -611,6 +611,14 @@ fn update_scene_for_ipc(
 }
 
 fn run_daemon(cli: CliArgs) -> Result<()> {
+    // If a background daemon is already alive, launching the app again (e.g. double-clicking
+    // DesktopEffects.app or invoking it from Spotlight when the Menu Bar is full) opens or
+    // focuses the Settings window instead of failing with an IPC conflict.
+    if de_ui::send_daemon_request(IpcRequest::FocusSettingsWindow).is_ok() {
+        tracing::info!("Existing daemon is already running; opened Settings window");
+        return Ok(());
+    }
+
     let mut config = Config::load_or_default().context("failed to load configuration")?;
     if let Some(preset) = cli.preset_override {
         config.apply_preset(preset);

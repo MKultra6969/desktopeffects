@@ -22,7 +22,7 @@ pub use diagnose::{
 pub use monitors::{
     MacMonitorLayoutDiff, MacMonitorMapping, MacMonitorSpec, cocoa_point_to_quartz,
     cocoa_rect_to_quartz, diff_macos_monitors, layout_macos_monitors, quartz_rect_to_cocoa,
-    resolve_refresh_hz,
+    resolve_macos_render_scale, resolve_refresh_hz,
 };
 pub use permissions::{MacPermissionsStatus, check_permissions};
 pub use session::{MacSessionEvent, power_source_type_to_on_battery};
@@ -70,15 +70,18 @@ mod appkit_impl {
 
     use de_core::config::SceneConfig;
     use de_core::presets::PresetKind;
-    use de_core::types::{Language, MonitorInfo, SessionBackend, WindowRect};
+    use de_core::types::{CursorState, Language, MonitorInfo, SessionBackend, WindowRect};
     use objc2::rc::{Retained, autoreleasepool};
-    use objc2::{MainThreadMarker, MainThreadOnly};
+    use objc2::runtime::ProtocolObject;
+    use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSEventMask,
-        NSPanel, NSView, NSWindowCollectionBehavior, NSWindowLevel, NSWindowSharingType,
-        NSWindowStyleMask,
+        NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType,
+        NSColor, NSEventMask, NSPanel, NSView, NSWindowCollectionBehavior, NSWindowLevel,
+        NSWindowSharingType, NSWindowStyleMask,
     };
-    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize};
+    use objc2_foundation::{
+        NSDate, NSDefaultRunLoopMode, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
+    };
     use objc2_quartz_core::{CALayer, CAMetalLayer};
     use raw_window_handle::{
         AppKitDisplayHandle, AppKitWindowHandle, RawDisplayHandle, RawWindowHandle,
@@ -96,10 +99,43 @@ mod appkit_impl {
 
     const BUNDLE_IDENTIFIER: &str = "org.desktopeffects.desktopeffects";
     const DISPLAY_RECONCILE_DEBOUNCE: Duration = Duration::from_millis(150);
-    const WINDOW_POLL_INTERVAL: Duration = Duration::from_millis(33);
+    const WINDOW_POLL_INTERVAL: Duration = Duration::from_millis(80);
     const BATTERY_POLL_INTERVAL: Duration = Duration::from_secs(2);
     const WALLPAPER_POLL_INTERVAL: Duration = Duration::from_secs(15);
     const MAX_COCOA_EVENTS_PER_TICK: usize = 256;
+
+    define_class!(
+        /// Minimal `NSApplicationDelegate` handling Finder/Spotlight reopen events so
+        /// double-clicking `DesktopEffects.app` while already running opens the Settings window
+        /// (essential on notched MacBooks where crowded Menu Bars can hide status items).
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "DesktopEffectsAppDelegate"]
+        #[ivars = Arc<AtomicBool>]
+        struct DesktopEffectsAppDelegate;
+
+        unsafe impl NSObjectProtocol for DesktopEffectsAppDelegate {}
+
+        unsafe impl NSApplicationDelegate for DesktopEffectsAppDelegate {
+            #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+            fn application_should_handle_reopen(
+                &self,
+                _sender: &NSApplication,
+                _has_visible_windows: bool,
+            ) -> bool {
+                self.ivars().store(true, Ordering::Release);
+                true
+            }
+        }
+    );
+
+    impl DesktopEffectsAppDelegate {
+        fn new(mtm: MainThreadMarker, reopen_flag: Arc<AtomicBool>) -> Retained<Self> {
+            let this = mtm.alloc::<Self>().set_ivars(reopen_flag);
+            // SAFETY: Superclass `NSObject::init` is always safe to call on an allocated instance.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
 
     fn ns_window_sharing_type(show_in_screenshots: bool) -> NSWindowSharingType {
         if sharing_type_for_screenshots(show_in_screenshots) != 0 {
@@ -171,9 +207,10 @@ mod appkit_impl {
         let metal_layer = CAMetalLayer::new();
         metal_layer.setOpaque(false);
         metal_layer.setContentsScale(f64::from(mapping.monitor.scale_factor));
-        content_view.setWantsLayer(true);
+        // AppKit layer-hosting contract: `setLayer:` MUST be called BEFORE `setWantsLayer(true)`.
         let ca_layer: &CALayer = &metal_layer;
         content_view.setLayer(Some(ca_layer));
+        content_view.setWantsLayer(true);
 
         panel.orderFrontRegardless();
 
@@ -189,6 +226,8 @@ mod appkit_impl {
     pub struct MacOSOverlayBackend {
         mtm: MainThreadMarker,
         app: Retained<NSApplication>,
+        reopen_requested: Arc<AtomicBool>,
+        _app_delegate: Retained<DesktopEffectsAppDelegate>,
         window_level: i64,
         show_in_screenshots: bool,
         primary_height: f64,
@@ -200,6 +239,7 @@ mod appkit_impl {
         pending_display_reconcile: Option<Instant>,
         session_observer: MacSessionObserver,
         input: MacInputTracker,
+        last_emitted_cursor: Option<CursorState>,
         last_cursor_time: Instant,
         current_pid: i32,
         pid_cache: HashMap<i32, Option<String>>,
@@ -226,6 +266,10 @@ mod appkit_impl {
             autoreleasepool(|_| {
                 let app = NSApplication::sharedApplication(mtm);
                 let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+                let reopen_requested = Arc::new(AtomicBool::new(false));
+                let app_delegate =
+                    DesktopEffectsAppDelegate::new(mtm, Arc::clone(&reopen_requested));
+                app.setDelegate(Some(ProtocolObject::from_ref(&*app_delegate)));
                 app.finishLaunching();
 
                 // Best-effort bundle identifier registration for desktop notifications;
@@ -286,6 +330,8 @@ mod appkit_impl {
                 Ok(Self {
                     mtm,
                     app,
+                    reopen_requested,
+                    _app_delegate: app_delegate,
                     window_level,
                     show_in_screenshots,
                     primary_height,
@@ -297,6 +343,7 @@ mod appkit_impl {
                     pending_display_reconcile: None,
                     session_observer,
                     input,
+                    last_emitted_cursor: None,
                     last_cursor_time: now,
                     current_pid: std::process::id() as i32,
                     pid_cache: HashMap::new(),
@@ -441,6 +488,12 @@ mod appkit_impl {
                     self.app.sendEvent(&event);
                 }
 
+                // 1b. Handle Finder/Spotlight double-click reopen -> open Settings window.
+                if self.reopen_requested.swap(false, Ordering::AcqRel) {
+                    tracing::info!("macOS app reopen event received; opening Settings");
+                    events.push(OverlayEvent::TrayCommand(TrayCommand::OpenSettings));
+                }
+
                 // 2. Drain macOS session lifecycle events (lock/unlock, wake, power off).
                 let mut wallpaper_dirty = false;
                 for session_ev in self.session_observer.drain_events() {
@@ -478,7 +531,10 @@ mod appkit_impl {
                 let dt = now.duration_since(self.last_cursor_time).as_secs_f32();
                 self.last_cursor_time = now;
                 let (cursor, transitions) = self.input.poll(self.primary_height, dt);
-                events.push(OverlayEvent::CursorUpdated(cursor));
+                if self.last_emitted_cursor != Some(cursor) {
+                    self.last_emitted_cursor = Some(cursor);
+                    events.push(OverlayEvent::CursorUpdated(cursor));
+                }
                 if transitions.left_clicked
                     && !is_settings_window_at(cursor.x, cursor.y, &self.latest_windows, None)
                 {
@@ -584,6 +640,7 @@ mod appkit_impl {
     impl Drop for MacOSOverlayBackend {
         fn drop(&mut self) {
             autoreleasepool(|_| {
+                self.app.setDelegate(None);
                 for (_, win) in self.windows.drain().chain(self.pending_destroy.drain()) {
                     win.panel.orderOut(None);
                     win.panel.close();

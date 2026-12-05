@@ -229,6 +229,7 @@ pub enum Message {
     LocalUpdateCheckDone(Result<UpdateInfo, String>),
     LocalUpdateInstallDone(Result<String, String>),
     OpenReleasePage(String),
+    QuitDaemon,
 }
 
 /// Which request an `IpcReply` answers.
@@ -1178,6 +1179,14 @@ impl SettingsApp {
                 self.push_live_config();
             }
             Message::OpenReleasePage(url) => de_platform::open_url(&url),
+            Message::QuitDaemon => {
+                if self.daemon_connected {
+                    return Task::perform(ipc::request(IpcRequest::Shutdown), |_| {
+                        Message::CloseWithoutSaving
+                    });
+                }
+                return iced::exit();
+            }
             Message::AutoUpdateToggled(enabled) => {
                 self.config.updates.auto_update = enabled;
                 self.push_live_config();

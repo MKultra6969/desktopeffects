@@ -81,6 +81,31 @@ pub fn quartz_rect_to_cocoa(rect: [i32; 4], primary_height: f64) -> [f64; 4] {
     [x, y, w, h]
 }
 
+/// Resolves the effective overlay render scale on macOS.
+///
+/// On Retina displays (`backing_scale >= 1.5`), rendering a full-screen transparent overlay at
+/// native `2.0x` (e.g. `3024x1964` = ~6M pixels) multiplies fragment shader and WindowServer
+/// compositing bandwidth by 4x and can cause system-wide stutter on battery. Defaults to `1.0`
+/// logical resolution on Retina (hardware-scaled by Apple's display engine while keeping all
+/// logical window/cursor coordinates exact), overridable via `DE_MACOS_RENDER_SCALE`
+/// (`"native"` / `"retina"` or a float in `0.5..=backing_scale`).
+pub fn resolve_macos_render_scale(backing_scale: f32, env_override: Option<&str>) -> f32 {
+    let native = sanitize_scale_factor(backing_scale);
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if matches!(trimmed.as_str(), "native" | "retina" | "full") {
+            return native;
+        }
+        if let Ok(parsed) = trimmed.parse::<f32>()
+            && parsed.is_finite()
+            && parsed > 0.0
+        {
+            return parsed.clamp(0.5, native.max(1.0));
+        }
+    }
+    if native >= 1.5 { 1.0 } else { native }
+}
+
 /// Resolves display refresh rate prioritizing `NSScreen.maximumFramesPerSecond` over
 /// `CGDisplayModeGetRefreshRate` (which returns `0.0` on Apple Silicon ProMotion panels).
 pub fn resolve_refresh_hz(max_fps: isize, mode_hz: f64) -> f32 {
@@ -276,7 +301,10 @@ pub fn enumerate_monitors(mtm: objc2::MainThreadMarker) -> (f64, Vec<MacMonitorM
         let frame = screen.frame();
         let visible = screen.visibleFrame();
         let name = screen.localizedName().to_string();
-        let scale_factor = screen.backingScaleFactor() as f32;
+        let backing_scale = screen.backingScaleFactor() as f32;
+        let scale_override = std::env::var("DE_MACOS_RENDER_SCALE").ok();
+        let scale_factor =
+            resolve_macos_render_scale(backing_scale, scale_override.as_deref());
         let max_fps = screen.maximumFramesPerSecond();
 
         let mode_hz = if max_fps >= 1 || display_id == 0 {
@@ -732,5 +760,18 @@ mod tests {
         assert!((edge[1].monitor.scale_factor - 0.25).abs() < 1e-4);
         assert_eq!((edge[1].monitor.width, edge[1].monitor.height), (200, 150));
         assert!((edge[1].monitor.refresh_hz - 60.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn resolve_macos_render_scale_defaults_to_1x_on_retina_and_honors_overrides() {
+        // Retina 2x defaults to 1.0x logical resolution (4x fewer pixels for smooth WindowServer).
+        assert!((resolve_macos_render_scale(2.0, None) - 1.0).abs() < 1e-4);
+        assert!((resolve_macos_render_scale(1.0, None) - 1.0).abs() < 1e-4);
+        // Explicit env overrides for testing/high-DPI preference.
+        assert!((resolve_macos_render_scale(2.0, Some("native")) - 2.0).abs() < 1e-4);
+        assert!((resolve_macos_render_scale(2.0, Some("RETINA")) - 2.0).abs() < 1e-4);
+        assert!((resolve_macos_render_scale(2.0, Some("1.5")) - 1.5).abs() < 1e-4);
+        assert!((resolve_macos_render_scale(2.0, Some("4.0")) - 2.0).abs() < 1e-4);
+        assert!((resolve_macos_render_scale(2.0, Some("invalid")) - 1.0).abs() < 1e-4);
     }
 }

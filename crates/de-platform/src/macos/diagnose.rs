@@ -86,6 +86,7 @@ pub fn run_macos_diagnostics(gpu_info: &str, audio_devices: &[String]) -> String
     for var in [
         "DE_MACOS_WINDOW_LEVEL",
         "DE_MACOS_ALPHA_MODE",
+        "DE_MACOS_RENDER_SCALE",
         "DE_MACOS_NO_CLICK_MONITOR",
     ] {
         if let Ok(val) = std::env::var(var) {

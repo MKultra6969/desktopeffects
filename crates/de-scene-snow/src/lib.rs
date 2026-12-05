@@ -2443,9 +2443,9 @@ impl OverlaySceneRenderer for SnowMonitorScene {
         if ice_out.touched {
             self.interactive_hold_secs = self.interactive_hold_secs.max(0.35);
         }
-        if ice_out.active_refreeze || ice_out.active_growth {
-            self.lively_hold_secs = self.lively_hold_secs.max(0.25);
-        }
+        // Slow background wallpaper ice growth/refreeze stays smooth at Calm (30 FPS);
+        // only interactive cursor scratching escalates frame pacing.
+        let _ = (ice_out.active_refreeze, ice_out.active_growth);
         let mut ice_scratch_sound: Option<SoundEvent> = None;
         for ev in &ice_out.scratch_events {
             self.icicles_sim

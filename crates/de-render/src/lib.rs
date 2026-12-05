@@ -217,7 +217,7 @@ impl GpuContext {
             width,
             height,
             present_mode,
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: if cfg!(target_os = "macos") { 1 } else { 2 },
             alpha_mode,
             view_formats: vec![],
         };

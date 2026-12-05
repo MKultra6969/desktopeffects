@@ -48,8 +48,9 @@ mod macos_tray {
     use super::{format_tray_tooltip, scene_label};
     use crate::{OverlayEvent, PlatformError, TrayCommand};
 
-    /// 44x44 px = 22x22 pt @2x Retina template icon for the macOS Menu Bar.
-    const TEMPLATE_ICON_SIZE_PX: u32 = 44;
+    /// 36x36 px = 18x18 pt @2x Retina template icon (Apple HIG Menu Bar size).
+    const TEMPLATE_ICON_SIZE_PX: u32 = 36;
+    const STATUS_ITEM_AUTOSAVE_NAME: &str = "org.desktopeffects.statusitem";
 
     fn scene_selection_index(scene: &SceneConfig) -> usize {
         if scene.mix_enabled {
@@ -216,7 +217,8 @@ mod macos_tray {
             let mut builder = TrayIconBuilder::new()
                 .with_tooltip(tooltip)
                 .with_menu(Box::new(built.menu))
-                .with_menu_on_left_click(true);
+                .with_menu_on_left_click(true)
+                .with_autosave_name(STATUS_ITEM_AUTOSAVE_NAME);
 
             let rgba = generate_snowflake_template_rgba(TEMPLATE_ICON_SIZE_PX);
             match Icon::from_rgba(rgba, TEMPLATE_ICON_SIZE_PX, TEMPLATE_ICON_SIZE_PX) {

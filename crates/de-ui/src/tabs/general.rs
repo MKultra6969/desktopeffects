@@ -353,6 +353,19 @@ impl SettingsApp {
                 .clone()
                 .unwrap_or_else(|| self.t("None", "Нет").to_string()),
         ));
+        rows.push(control_row(
+            self.t("Background app", "Фоновое приложение"),
+            self.t(
+                "Stop snow effects and quit DesktopEffects completely.",
+                "Остановить эффекты и полностью закрыть DesktopEffects.",
+            ),
+            btn(
+                self.t("Quit DesktopEffects", "Закрыть DesktopEffects"),
+                Kind::Secondary,
+                Some(Message::QuitDaemon),
+            ),
+            true,
+        ));
         rows
     }
 
