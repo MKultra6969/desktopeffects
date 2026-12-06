@@ -12,7 +12,8 @@
 [![License: WTFPL](https://img.shields.io/badge/License-WTFPL-brightgreen.svg?style=for-the-badge)](LICENSE)
 
 ![Linux](https://img.shields.io/badge/Linux-X11%20%7C%20KDE%20Wayland%20%7C%20GNOME%20Wayland-FCC624?style=flat-square&logo=linux&logoColor=black)
-![Windows](https://img.shields.io/badge/Windows-Experimental%20Win32-0078D6?style=flat-square&logo=windows&logoColor=white)
+![Windows](https://img.shields.io/badge/Windows-Win32%20%28UNSTABLE%29-0078D6?style=flat-square&logo=windows&logoColor=white)
+![macOS](https://img.shields.io/badge/macOS-Metal%20%28UNSTABLE%29-555555?style=flat-square&logo=apple&logoColor=white)
 
 
 <br />
@@ -72,10 +73,11 @@
 | **Linux X11** | `x11rb` ARGB32 + XFixes/Shape для кликов насквозь | `_NET_CLIENT_LIST_STACKING`, RandR, `XIQueryPointer` | `StatusNotifierItem` (`ksni`) |
 | **Linux KDE Wayland** | `wlr-layer-shell` | Временный рантайм-скрипт KWin через D-Bus (выгружается при выходе) | `StatusNotifierItem` (`ksni`) |
 | **Linux GNOME Wayland** | `xdg-shell` + расширение GNOME Shell 45–50 | Встроенное D-Bus-расширение `GnomeBridge` (`desktopeffects@desktopeffects.org`) | Кнопка-снежинка в верхней панели (или AppIndicator) |
-| **Windows 10 / 11 (экспериментально)** | Win32 клики насквозь + Direct3D 12 / DirectComposition | `EnumDisplayMonitors`, `EnumWindows`, `GetCursorPos` | Нативный системный трей + статус питания |
+| **Windows 10 / 11 (`UNSTABLE`)** | Win32 клики насквозь + Direct3D 12 / DirectComposition | `EnumDisplayMonitors`, `EnumWindows`, `GetCursorPos` | Нативный системный трей + статус питания |
+| **macOS 13+ (`UNSTABLE`)** | Клики-сквозной `NSPanel` + `CAMetalLayer` (Metal) | `NSScreen`, `CGWindowListCopyWindowInfo`, `NSEvent` | Строка меню (`NSStatusItem` / `tray-icon`) + статус питания `IOKit` |
 
 > [!WARNING]
-> Поддержка Windows экспериментальная. Основная платформа — Linux; готовых `.exe`-релизов пока нет.
+> Сборки для **Windows** и **macOS** имеют статус **UNSTABLE**. Основная платформа — Linux; готовые архивы для Windows (`x86_64`) и macOS (Universal `arm64` + `x86_64`) публикуются в GitHub Releases для тестирования, но могут содержать шероховатости и платформенные баги.
 
 ---
 
@@ -93,9 +95,13 @@
 
 ## Установка
 
-### 1. Готовый архив релиза (Linux x86_64: glibc и musl)
+### 1. Готовые архивы релиза
 
-Скачайте последний архив из [**GitHub Releases**](https://github.com/MKultra6969/desktopeffects/releases). Каждый архив содержит бинарник **glibc (`>= 2.30`)** и **динамический musl** (для Alpine / Void musl / Chimera, так как Vulkan/Wayland/X11/xkbcommon загружаются через `dlopen`), а также расширение GNOME Shell и `.desktop`-файлы:
+Скачайте последний архив для вашей платформы из [**GitHub Releases**](https://github.com/MKultra6969/desktopeffects/releases):
+
+#### Linux (`x86_64`: glibc и musl)
+
+Каждый архив содержит бинарник **glibc (`>= 2.30`)** и **динамический musl** (для Alpine / Void musl / Chimera, так как Vulkan/Wayland/X11/xkbcommon загружаются через `dlopen`), а также расширение GNOME Shell и `.desktop`-файлы:
 
 ```bash
 tar -xzf desktopeffects-*-linux-x86_64.tar.gz
@@ -109,6 +115,20 @@ cd desktopeffects-*-linux-x86_64
 > ```bash
 > gnome-extensions enable desktopeffects@desktopeffects.org
 > ```
+
+#### Windows (`x86_64`) — `UNSTABLE`
+
+Скачайте `desktopeffects-*-windows-x86_64.zip`, распакуйте в любую папку и запустите `desktopeffects.exe` (или `desktopeffects.exe --settings`, чтобы открыть настройки).
+
+#### macOS (Universal `arm64` + `x86_64`, macOS 13+) — `UNSTABLE`
+
+Скачайте `desktopeffects-*-macos-universal.zip`, распакуйте и перенесите `DesktopEffects.app` в `/Applications`. Поскольку приложение пока подписано локальной (ad-hoc) подписью, перед первым запуском снимите атрибут карантина macOS:
+
+```bash
+xattr -cr /Applications/DesktopEffects.app
+```
+
+Затем откройте **DesktopEffects** из `/Applications` (значок снежинки появится в верхней строке меню; повторный запуск `DesktopEffects.app` открывает окно настроек).
 
 ### 2. Сборка из исходников
 
@@ -149,11 +169,13 @@ desktopeffects --settings
 | Флаг | Описание |
 | :--- | :--- |
 | `--settings` | Открыть нативное окно настроек на `iced` (фокусирует уже открытый экземпляр через IPC). |
-| `--backend=<BACKEND>` | Принудительный бэкенд: `auto`, `x11`, `kde-wayland` (`kde`), `gnome-wayland` (`gnome`) или `windows` (`win32`). |
+| `--backend=<BACKEND>` | Принудительный бэкенд: `auto`, `x11`, `kde-wayland` (`kde`), `gnome-wayland` (`gnome`), `windows` (`win32`) или `macos` (`darwin`, `cocoa`, `metal`). |
 | `--preset=<PRESET>` | Переопределить стартовый пресет: `pentium`, `low`, `mid`, `high` или `supermegaultra` (`ultra`). |
 | `--debug` | Включить подробное `debug`-логирование и полупрозрачную диагностическую рамку. |
+| `--diagnose` | Вывести диагностический отчёт о платформе и завершиться (`--diagnose-out=<PATH>` также сохранит его в файл). |
 | `--version`, `-V` | Показать текущую версию. |
 | `--check-update` | Проверить последний GitHub Release и сообщить о доступном обновлении. |
+| `--update` | Скачать, проверить (`SHA-256`) и установить последний GitHub Release при наличии обновления. |
 | `-h`, `--help` | Показать справку CLI. |
 
 Конфигурация хранится в `~/.config/desktopeffects/config.toml`, поддерживает горячую перезагрузку и обновления в реальном времени из `--settings`.
@@ -201,7 +223,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 ## Участники
 
 - [@rydsu](https://github.com/rydsu) — UI/UX настроек: минималистичный редизайн, плавающая панель сохранения, IPC/обновления, анимации и `DESIGN.md`.
-- [@kexol](https://github.com/kexol) — исправления Windows-оверлея, live-настройки и DirectComposition.
+- [@kexol](https://github.com/kexol) — исправления Windows-оверлея, live-настройки, паритет трея, hotplug мониторов и DirectComposition.
+- [@kiwrwby](https://github.com/kiwrwby) — исправление гостинга льда на macOS (рендер desktop ice ниже окон).
 - [@MKultra6969](https://github.com/MKultra6969) — архитектура проекта, GPU-симуляция, рендеринг, платформенные бэкенды и релизы.
 
 ---

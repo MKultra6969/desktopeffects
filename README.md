@@ -12,7 +12,8 @@
 [![License: WTFPL](https://img.shields.io/badge/License-WTFPL-brightgreen.svg?style=for-the-badge)](LICENSE)
 
 ![Linux](https://img.shields.io/badge/Linux-X11%20%7C%20KDE%20Wayland%20%7C%20GNOME%20Wayland-FCC624?style=flat-square&logo=linux&logoColor=black)
-![Windows](https://img.shields.io/badge/Windows-Experimental%20Win32-0078D6?style=flat-square&logo=windows&logoColor=white)
+![Windows](https://img.shields.io/badge/Windows-Win32%20%28UNSTABLE%29-0078D6?style=flat-square&logo=windows&logoColor=white)
+![macOS](https://img.shields.io/badge/macOS-Metal%20%28UNSTABLE%29-555555?style=flat-square&logo=apple&logoColor=white)
 
 
 <br />
@@ -72,10 +73,11 @@
 | **Linux X11** | `x11rb` ARGB32 + XFixes/Shape click-through | `_NET_CLIENT_LIST_STACKING`, RandR, `XIQueryPointer` | `StatusNotifierItem` (`ksni`) |
 | **Linux KDE Wayland** | `wlr-layer-shell` | Temporary runtime KWin D-Bus script (unloaded on exit) | `StatusNotifierItem` (`ksni`) |
 | **Linux GNOME Wayland** | `xdg-shell` + GNOME Shell 45–50 extension | Bundled `GnomeBridge` D-Bus extension (`desktopeffects@desktopeffects.org`) | Top-panel snowflake button (or AppIndicator) |
-| **Windows 10 / 11 (experimental)** | Win32 click-through + Direct3D 12 / DirectComposition | `EnumDisplayMonitors`, `EnumWindows`, `GetCursorPos` | Native system tray + power status |
+| **Windows 10 / 11 (`UNSTABLE`)** | Win32 click-through + Direct3D 12 / DirectComposition | `EnumDisplayMonitors`, `EnumWindows`, `GetCursorPos` | Native system tray + power status |
+| **macOS 13+ (`UNSTABLE`)** | Click-through `NSPanel` + `CAMetalLayer` (Metal) | `NSScreen`, `CGWindowListCopyWindowInfo`, `NSEvent` | Menu Bar (`NSStatusItem` / `tray-icon`) + `IOKit` power status |
 
 > [!WARNING]
-> Windows support is experimental. Linux is the primary platform; Windows prebuilt `.exe` releases are not published yet.
+> **Windows** and **macOS** builds are labeled **UNSTABLE**. Linux is the primary platform; prebuilt archives for Windows (`x86_64`) and macOS (Universal `arm64` + `x86_64`) are included in GitHub Releases for testing, but may still have rough edges or platform-specific issues.
 
 ---
 
@@ -93,9 +95,13 @@
 
 ## Installation
 
-### 1. Prebuilt Release Bundle (Linux x86_64: glibc & musl)
+### 1. Prebuilt Release Bundles
 
-Download the latest archive from [**GitHub Releases**](https://github.com/MKultra6969/desktopeffects/releases). Each bundle ships both a **glibc (`>= 2.30`)** binary and a **dynamic musl** binary (for Alpine / Void musl / Chimera, since Vulkan/Wayland/X11/xkbcommon are loaded via `dlopen`), along with the GNOME Shell extension and `.desktop` entries:
+Download the latest archive for your platform from [**GitHub Releases**](https://github.com/MKultra6969/desktopeffects/releases):
+
+#### Linux (`x86_64`: glibc & musl)
+
+Each bundle ships both a **glibc (`>= 2.30`)** binary and a **dynamic musl** binary (for Alpine / Void musl / Chimera, since Vulkan/Wayland/X11/xkbcommon are loaded via `dlopen`), along with the GNOME Shell extension and `.desktop` entries:
 
 ```bash
 tar -xzf desktopeffects-*-linux-x86_64.tar.gz
@@ -109,6 +115,20 @@ cd desktopeffects-*-linux-x86_64
 > ```bash
 > gnome-extensions enable desktopeffects@desktopeffects.org
 > ```
+
+#### Windows (`x86_64`) — `UNSTABLE`
+
+Download `desktopeffects-*-windows-x86_64.zip`, extract it to any folder, and run `desktopeffects.exe` (or `desktopeffects.exe --settings` to open settings).
+
+#### macOS (Universal `arm64` + `x86_64`, macOS 13+) — `UNSTABLE`
+
+Download `desktopeffects-*-macos-universal.zip`, extract it, and move `DesktopEffects.app` to `/Applications`. Because the app bundle is currently ad-hoc signed, clear the macOS quarantine attribute once before launching:
+
+```bash
+xattr -cr /Applications/DesktopEffects.app
+```
+
+Then open **DesktopEffects** from `/Applications` (the icon appears in the Menu Bar; double-clicking `DesktopEffects.app` again opens Settings).
 
 ### 2. Building from Source
 
@@ -149,11 +169,13 @@ desktopeffects --settings
 | Flag | Description |
 | :--- | :--- |
 | `--settings` | Launch the native `iced` settings window (focuses an already open instance over IPC). |
-| `--backend=<BACKEND>` | Force backend: `auto`, `x11`, `kde-wayland` (`kde`), `gnome-wayland` (`gnome`), or `windows` (`win32`). |
+| `--backend=<BACKEND>` | Force backend: `auto`, `x11`, `kde-wayland` (`kde`), `gnome-wayland` (`gnome`), `windows` (`win32`), or `macos` (`darwin`, `cocoa`, `metal`). |
 | `--preset=<PRESET>` | Override startup preset: `pentium`, `low`, `mid`, `high`, or `supermegaultra` (`ultra`). |
 | `--debug` | Enable verbose `debug` logging and translucent diagnostic overlay border. |
+| `--diagnose` | Print a platform diagnostic report and exit (`--diagnose-out=<PATH>` also saves it to a file). |
 | `--version`, `-V` | Print the current version. |
 | `--check-update` | Check the latest GitHub Release and print whether an update is available. |
+| `--update` | Download, verify (`SHA-256`), and install the latest GitHub Release if available. |
 | `-h`, `--help` | Print CLI usage. |
 
 Configuration is stored at `~/.config/desktopeffects/config.toml` and supports live hot-reload as well as real-time updates from `--settings`.
@@ -201,7 +223,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 ## Contributors
 
 - [@rydsu](https://github.com/rydsu) — settings UI/UX: restrained minimal redesign, floating save bar, IPC/update flow, animations and `DESIGN.md`.
-- [@kexol](https://github.com/kexol) — Windows overlay fixes, live settings and DirectComposition support.
+- [@kexol](https://github.com/kexol) — Windows overlay fixes, live settings, tray parity, monitor hotplug and DirectComposition support.
+- [@kiwrwby](https://github.com/kiwrwby) — macOS desktop ice ghosting fix (rendering desktop ice below windows).
 - [@MKultra6969](https://github.com/MKultra6969) — project architecture, GPU simulation, rendering, platform backends and release engineering.
 
 ---
