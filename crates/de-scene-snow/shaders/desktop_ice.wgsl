@@ -60,6 +60,7 @@ struct BulbInstance {
 @group(0) @binding(4) var backdrop_sharp_tex: texture_2d<f32>;
 @group(0) @binding(5) var backdrop_blur_tex: texture_2d<f32>;
 @group(0) @binding(6) var<storage, read> garland_bulbs: array<BulbInstance>;
+@group(1) @binding(0) var ice_material: texture_2d_array<f32>;
 
 struct IceVsOut {
     @builtin(position) pos: vec4<f32>,
@@ -286,6 +287,46 @@ fn format_output_raw(rgb_straight: vec3<f32>, alpha: f32) -> vec4<f32> {
     return vec4<f32>(rgb_straight, a);
 }
 
+struct IceMaterial {
+    @location(0) grain: vec4<f32>,
+    @location(1) edges: vec4<f32>,
+    @location(2) facets: vec4<f32>,
+};
+
+@fragment
+fn fs_ice_material(in: IceVsOut) -> IceMaterial {
+    let lp = in.px / max(u.dpi, 0.25);
+    let seed_off = vec2<f32>(u.monitor_seed * 17.3 + 4.1, u.monitor_seed * 9.7 - 2.3);
+
+    let warp = vec2<f32>(
+        fbm3(lp * 0.009 + seed_off) - 0.5,
+        fbm3(lp * 0.009 + seed_off + vec2<f32>(21.7, 11.3)) - 0.5,
+    );
+
+    let broad = fbm3(lp * 0.0055 + warp * 0.65 + seed_off * 0.4);
+    let frost_grain = fbm3(lp * 0.085 + warp * 1.15 + seed_off * 1.9);
+    let fine_grain = value_noise(lp * 0.26 + seed_off * 3.1);
+
+    let veins = ridged_frost_fbm(lp * 0.015 + warp * 1.35 + seed_off * 0.8);
+    let fine_veins = ridged_frost_fbm(lp * 0.044 + warp * 1.75 + seed_off * 1.4);
+
+    let vor1 = voronoi_ice_crystal(lp * 0.020 + warp * 0.90 + seed_off * 0.5);
+    let vor2 = voronoi_ice_crystal(lp * 0.052 + warp * 1.25 + seed_off * 1.1);
+
+    let facet_plate = (0.35 + 0.65 * vor1.y) * (0.55 + 0.45 * vor2.y);
+    let facet_grad = normalize(vor1.zw * 0.68 + vor2.zw * 0.32 + vec2<f32>(1e-4, 0.0));
+
+    // Directional facet specular highlight from cool top-left sky light.
+    let light_dir = normalize(vec2<f32>(-0.62, -0.78));
+    let facet_spec = pow(max(dot(facet_grad, light_dir), 0.0), 5.0) * (0.35 + 0.65 * vor1.y);
+
+    return IceMaterial(
+        vec4<f32>(broad, frost_grain, fine_grain, veins),
+        vec4<f32>(fine_veins, vor1.x, vor2.x, facet_plate),
+        vec4<f32>(facet_grad, facet_spec, 0.0),
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Fragment Shader
 // ---------------------------------------------------------------------------
@@ -313,31 +354,18 @@ fn fs_ice(in: IceVsOut) -> @location(0) vec4<f32> {
     let win_aa = smoothstep(0.0, 1.5 * dpi, min_win_dist);
     let win_halo = select(0.0, exp(-min_win_dist / (28.0 * dpi)) * win_aa, win_count > 0u);
 
-    // 2. Logical coordinates & procedural ice crystal fields.
     let lp = in.px / dpi;
-    let seed_off = vec2<f32>(u.monitor_seed * 17.3 + 4.1, u.monitor_seed * 9.7 - 2.3);
-
-    let warp = vec2<f32>(
-        fbm3(lp * 0.009 + seed_off) - 0.5,
-        fbm3(lp * 0.009 + seed_off + vec2<f32>(21.7, 11.3)) - 0.5,
-    );
-
-    let broad = fbm3(lp * 0.0055 + warp * 0.65 + seed_off * 0.4);
-    let frost_grain = fbm3(lp * 0.085 + warp * 1.15 + seed_off * 1.9);
-    let fine_grain = value_noise(lp * 0.26 + seed_off * 3.1);
-
-    let veins = ridged_frost_fbm(lp * 0.015 + warp * 1.35 + seed_off * 0.8);
-    let fine_veins = ridged_frost_fbm(lp * 0.044 + warp * 1.75 + seed_off * 1.4);
-
-    let vor1 = voronoi_ice_crystal(lp * 0.020 + warp * 0.90 + seed_off * 0.5);
-    let vor2 = voronoi_ice_crystal(lp * 0.052 + warp * 1.25 + seed_off * 1.1);
-
-    let facet_plate = (0.35 + 0.65 * vor1.y) * (0.55 + 0.45 * vor2.y);
-    let facet_grad = normalize(vor1.zw * 0.68 + vor2.zw * 0.32 + vec2<f32>(1e-4, 0.0));
-
-    // Directional facet specular highlight from cool top-left sky light.
-    let light_dir = normalize(vec2<f32>(-0.62, -0.78));
-    let facet_spec = pow(max(dot(facet_grad, light_dir), 0.0), 5.0) * (0.35 + 0.65 * vor1.y);
+    let grain = textureSampleLevel(ice_material, linear_sampler, in.uv, 0, 0.0);
+    let edges = textureSampleLevel(ice_material, linear_sampler, in.uv, 1, 0.0);
+    let facets = textureSampleLevel(ice_material, linear_sampler, in.uv, 2, 0.0);
+    let broad = grain.x;
+    let frost_grain = grain.y;
+    let fine_grain = grain.z;
+    let veins = grain.w;
+    let fine_veins = edges.x;
+    let facet_plate = edges.w;
+    let facet_grad = facets.xy;
+    let facet_spec = facets.z;
 
     // 3. Smooth edge-to-center freeze growth progression.
     let norm_pos = in.uv * 2.0 - vec2<f32>(1.0);
@@ -399,7 +427,7 @@ fn fs_ice(in: IceVsOut) -> @location(0) vec4<f32> {
             0.0,
             1.0,
         );
-        crack_highlight = exp(-vor2.x * 7.0) * 0.10 + fine_veins * 0.14;
+        crack_highlight = exp(-edges.z * 7.0) * 0.10 + fine_veins * 0.14;
         specular_boost = facet_spec * 0.12;
         style_blur_weight = 0.92;
         style_refract_px = 6.5;
@@ -408,10 +436,10 @@ fn fs_ice(in: IceVsOut) -> @location(0) vec4<f32> {
         ice_bright_col = vec3<f32>(0.98, 0.995, 1.0);
     } else if (u.style == 2u) {
         // Cracked: sharp Voronoi fracture ridges with internal refraction and crisp highlights.
-        let primary_crack = exp(-vor1.x * 16.0);
-        let secondary_crack = exp(-vor2.x * 18.0) * 0.62;
+        let primary_crack = exp(-edges.y * 16.0);
+        let secondary_crack = exp(-edges.z * 18.0) * 0.62;
         let cracks = clamp(primary_crack + secondary_crack, 0.0, 1.0);
-        let inner_glint = exp(-vor1.x * 32.0) * 0.85 + exp(-vor2.x * 30.0) * 0.45;
+        let inner_glint = exp(-edges.y * 32.0) * 0.85 + exp(-edges.z * 30.0) * 0.45;
         frost_density = clamp(
             0.16 + facet_plate * 0.22 + broad * 0.14 + cracks * 0.54 + screen_edge * 0.14 + win_halo * 0.15,
             0.0,
@@ -426,7 +454,7 @@ fn fs_ice(in: IceVsOut) -> @location(0) vec4<f32> {
         ice_bright_col = vec3<f32>(0.95, 0.99, 1.0);
     } else {
         // Crystalline (default): 2-octave Voronoi facets + domain-warped ridged frost FBM.
-        let crystal_ridge = exp(-vor1.x * 6.5) * 0.62 + exp(-vor2.x * 7.5) * 0.38;
+        let crystal_ridge = exp(-edges.y * 6.5) * 0.62 + exp(-edges.z * 7.5) * 0.38;
         frost_density = clamp(
             0.22
                 + veins * 0.30

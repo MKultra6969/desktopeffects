@@ -50,6 +50,8 @@ pub struct OverlayTarget {
     pub monitor: MonitorInfo,
     pub display_handle: RawDisplayHandle,
     pub window_handle: RawWindowHandle,
+    #[cfg(target_os = "macos")]
+    pub wallpaper_window_handle: Option<RawWindowHandle>,
 }
 
 /// User action triggered from the system tray or GNOME Shell fallback panel button.

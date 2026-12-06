@@ -46,7 +46,9 @@ use condensation::{
     CondensationWipeTrail, zone_mode_u32,
 };
 use corner_frost::{CornerFrostCursor, CornerFrostParams, CornerFrostSim, GpuCornerFrostUniforms};
-use desktop_ice::{DesktopIceCursor, DesktopIceSim, DesktopIceUniforms, desktop_ice_style_id};
+use desktop_ice::{
+    DesktopIceCursor, DesktopIceMaterial, DesktopIceSim, DesktopIceUniforms, desktop_ice_style_id,
+};
 use garland::{GarlandSim, GarlandUniforms, GpuBulbInstance, GpuWireVertex};
 use icicles::{
     GpuDebrisInstance, GpuDropInstance, GpuIcicleInstance, IciclePassUniforms, IcicleState,
@@ -510,6 +512,11 @@ pub struct SnowMonitorScene {
     top_frost_pipeline: RenderPipeline,
     corner_frost_pipeline: RenderPipeline,
     desktop_ice_pipeline: RenderPipeline,
+    desktop_ice_bake_pipeline: RenderPipeline,
+    desktop_ice_material_bgl: BindGroupLayout,
+    desktop_ice_material: Option<DesktopIceMaterial>,
+    ice_below_windows: bool,
+    desktop_ice_visible: bool,
     condensation_pipeline: RenderPipeline,
     click_particles_pipeline: RenderPipeline,
     atmosphere_pipeline: RenderPipeline,
@@ -1082,15 +1089,42 @@ impl SnowMonitorScene {
             surface_format,
             BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
-        let desktop_ice_pipeline = create_render_pipeline(
+        let mut material_entry = texture_2d_entry(0, ShaderStages::FRAGMENT);
+        if let BindingType::Texture { view_dimension, .. } = &mut material_entry.ty {
+            *view_dimension = TextureViewDimension::D2Array;
+        }
+        let desktop_ice_material_bgl =
+            device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+                label: Some("desktop-ice-material-bgl"),
+                entries: &[material_entry],
+            });
+        let desktop_ice_pipeline = create_render_pipeline_with_targets(
             device,
             "desktop-ice-pipeline",
-            &desktop_ice_bgl,
+            &[Some(&desktop_ice_bgl), Some(&desktop_ice_material_bgl)],
             &desktop_ice_mod,
             "vs_ice",
             "fs_ice",
-            surface_format,
-            BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            &[Some(ColorTargetState {
+                format: surface_format,
+                blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: ColorWrites::ALL,
+            })],
+        );
+        let desktop_ice_bake_pipeline = create_render_pipeline_with_targets(
+            device,
+            "desktop-ice-bake-pipeline",
+            &[Some(&desktop_ice_bgl)],
+            &desktop_ice_mod,
+            "vs_ice",
+            "fs_ice_material",
+            &[const {
+                Some(ColorTargetState {
+                    format: DesktopIceMaterial::FORMAT,
+                    blend: None,
+                    write_mask: ColorWrites::ALL,
+                })
+            }; 3],
         );
         let condensation_pipeline = create_render_pipeline(
             device,
@@ -1147,6 +1181,11 @@ impl SnowMonitorScene {
             top_frost_pipeline,
             corner_frost_pipeline,
             desktop_ice_pipeline,
+            desktop_ice_bake_pipeline,
+            desktop_ice_material_bgl,
+            desktop_ice_material: None,
+            ice_below_windows: false,
+            desktop_ice_visible: false,
             condensation_pipeline,
             click_particles_pipeline,
             atmosphere_pipeline,
@@ -1204,6 +1243,21 @@ impl SnowMonitorScene {
             lively_hold_secs: 0.0,
             slab_active_hold_secs: 0.0,
             prev_has_snow: None,
+        }
+    }
+
+    pub fn set_ice_below_windows(&mut self) {
+        self.ice_below_windows = true;
+    }
+
+    fn draw_desktop_ice(&self, pass: &mut RenderPass<'_>) {
+        if self.desktop_ice_visible
+            && let (Some(res), Some(material)) = (&self.resources, &self.desktop_ice_material)
+        {
+            pass.set_pipeline(&self.desktop_ice_pipeline);
+            pass.set_bind_group(0, &res.desktop_ice_bg, &[]);
+            pass.set_bind_group(1, &material.bind_group, &[]);
+            pass.draw(0..3, 0..1);
         }
     }
 
@@ -2073,6 +2127,14 @@ impl OverlaySceneRenderer for SnowMonitorScene {
         }
     }
 
+    fn wallpaper_visible(&self) -> bool {
+        self.ice_below_windows && self.desktop_ice_visible
+    }
+
+    fn render_wallpaper(&self, pass: &mut RenderPass<'_>) {
+        self.draw_desktop_ice(pass);
+    }
+
     fn prepare_and_simulate(&mut self, ctx: &mut SceneRenderContext<'_>) {
         let cfg = &ctx.state.config;
         let has_snow = cfg.scene.has_snow();
@@ -2804,7 +2866,11 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             time_of_day_tint: tod_tint,
             time_of_day_hour: self.cached_hour,
             monitor_seed,
-            window_count: ledge_out.gpu_windows.len() as u32,
+            window_count: if self.ice_below_windows {
+                0
+            } else {
+                ledge_out.gpu_windows.len() as u32
+            },
             garland_enabled: garland_flag,
             bulb_count: self.garland_bulb_count,
             _pad: [0; 3],
@@ -2814,6 +2880,27 @@ impl OverlaySceneRenderer for SnowMonitorScene {
             0,
             bytemuck::bytes_of(&desktop_ice_uniforms),
         );
+        self.desktop_ice_visible =
+            desktop_ice_uniforms.growth > 0.002 && desktop_ice_uniforms.intensity > 0.002;
+        if self.desktop_ice_visible {
+            let key = DesktopIceMaterial::key(ctx.monitor);
+            if self
+                .desktop_ice_material
+                .as_ref()
+                .is_none_or(|material| material.key != key)
+            {
+                self.desktop_ice_material = Some(DesktopIceMaterial::bake(
+                    ctx.device,
+                    ctx.encoder,
+                    key,
+                    &self.desktop_ice_bake_pipeline,
+                    &res.desktop_ice_bg,
+                    &self.desktop_ice_material_bgl,
+                ));
+            }
+        } else if !desktop_ice_active {
+            self.desktop_ice_material = None;
+        }
 
         if cfg.condensation.enabled {
             let cond_uniforms = CondensationUniforms {
@@ -3311,18 +3398,12 @@ impl OverlaySceneRenderer for SnowMonitorScene {
         let frost_on = cfg.atmosphere.frost_enabled && cfg.quality.frost_enabled;
         let garland_on = cfg.garland.enabled;
         let click_on = cfg.click_effects.enabled;
-        let desktop_ice_on = self.desktop_ice_sim.is_ready()
-            && (self.desktop_ice_sim.growth() > 0.002
-                || (cfg.atmosphere.desktop_ice_enabled
-                    && (!cfg.atmosphere.desktop_ice_only_winter || has_snow)));
         let condensation_on = cfg.condensation.enabled && self.condensation_sim.is_ready();
         let bg = &res.composite_bg[self.ping_pong];
 
         // 1. Desktop ice (wallpaper only, AA window cutout + Frosted Backdrop)
-        if desktop_ice_on {
-            pass.set_pipeline(&self.desktop_ice_pipeline);
-            pass.set_bind_group(0, &res.desktop_ice_bg, &[]);
-            pass.draw(0..3, 0..1);
+        if !self.ice_below_windows {
+            self.draw_desktop_ice(pass);
         }
 
         // 2. Atmosphere (blizzard fog / rain mist)
@@ -3549,9 +3630,33 @@ fn create_render_pipeline(
     surface_format: TextureFormat,
     blend: BlendState,
 ) -> RenderPipeline {
+    create_render_pipeline_with_targets(
+        device,
+        label,
+        &[Some(bgl)],
+        module,
+        vs_entry,
+        fs_entry,
+        &[Some(ColorTargetState {
+            format: surface_format,
+            blend: Some(blend),
+            write_mask: ColorWrites::ALL,
+        })],
+    )
+}
+
+fn create_render_pipeline_with_targets(
+    device: &Device,
+    label: &str,
+    layouts: &[Option<&BindGroupLayout>],
+    module: &wgpu::ShaderModule,
+    vs_entry: &str,
+    fs_entry: &str,
+    targets: &[Option<ColorTargetState>],
+) -> RenderPipeline {
     let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
         label: Some(label),
-        bind_group_layouts: &[Some(bgl)],
+        bind_group_layouts: layouts,
         immediate_size: 0,
     });
     device.create_render_pipeline(&RenderPipelineDescriptor {
@@ -3566,11 +3671,7 @@ fn create_render_pipeline(
         fragment: Some(FragmentState {
             module,
             entry_point: Some(fs_entry),
-            targets: &[Some(ColorTargetState {
-                format: surface_format,
-                blend: Some(blend),
-                write_mask: ColorWrites::ALL,
-            })],
+            targets,
             compilation_options: Default::default(),
         }),
         primitive: PrimitiveState::default(),
@@ -4389,7 +4490,12 @@ mod tests {
             };
             state.revision += 1;
 
+            scene.ice_below_windows = false;
+            let mut baked_material = None;
             for frame in 0..16 {
+                if frame == 8 {
+                    scene.set_ice_below_windows();
+                }
                 if frame % 4 == 0 {
                     state.record_click(120.0 + frame as f32 * 4.0, 70.0);
                 }
@@ -4462,7 +4568,20 @@ mod tests {
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
-                    scene.render_into_pass(&mut pass, &monitor, &state);
+                    if frame < 8 {
+                        assert!(!scene.wallpaper_visible());
+                        scene.render_into_pass(&mut pass, &monitor, &state);
+                    } else {
+                        assert!(scene.wallpaper_visible());
+                        scene.render_wallpaper(&mut pass);
+                    }
+                }
+                if let Some(material) = &scene.desktop_ice_material {
+                    let cached = baked_material.get_or_insert_with(|| material.bind_group.clone());
+                    assert_eq!(
+                        *cached, material.bind_group,
+                        "window movement rebaked the ice material"
+                    );
                 }
                 queue.submit(Some(encoder.finish()));
             }
