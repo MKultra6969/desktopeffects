@@ -271,13 +271,19 @@ jobs:
         with:
           name: desktopeffects-macos-universal
           path: |
-            dist-ci/*.zip
-            dist-ci/*.sha256
+            dist-ci/*-macos-universal.zip
+            dist-ci/*-macos-universal.zip.sha256
           if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktopeffects-macos-testkit
+          path: dist-ci/*-macos-testkit.zip
+          if-no-files-found: ignore
 
   release:
     name: Publish GitHub Release
-    needs: [package-linux-bundle, build-windows]
+    needs: [package-linux-bundle, build-windows, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -295,6 +301,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: desktopeffects-windows-x86_64
+          path: release-assets
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktopeffects-macos-universal
           path: release-assets
 
       - name: Generate release notes

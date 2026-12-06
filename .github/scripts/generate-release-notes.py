@@ -146,6 +146,29 @@ def build_notes(
         if not placed:
             other_items.append(bullet)
 
+    bundle_name = f"desktopeffects-{version}-linux-x86_64"
+    win_bundle_name = f"desktopeffects-{version}-windows-x86_64"
+    macos_bundle_name = f"desktopeffects-{version}-macos-universal"
+    assets = collect_assets(assets_dir)
+    has_windows_asset = any(name.endswith(".zip") and "windows" in name.lower() for name, _, _ in assets)
+    has_macos_asset = any(name.endswith(".zip") and "macos" in name.lower() for name, _, _ in assets)
+
+    badges: list[str] = [
+        f"[![Release](https://img.shields.io/badge/Release-{tag}-025E5E?style=for-the-badge)](https://github.com/{repo}/releases/tag/{tag})",
+        f"[![Linux x86_64](https://img.shields.io/badge/Linux-x86__64%20%28glibc%20%2B%20musl%29-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/{repo}#installation)",
+    ]
+    if has_windows_asset:
+        badges.append(
+            f"[![Windows x86_64 UNSTABLE](https://img.shields.io/badge/Windows-x86__64%20%28UNSTABLE%29-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/{repo}#installation)"
+        )
+    if has_macos_asset:
+        badges.append(
+            f"[![macOS Universal UNSTABLE](https://img.shields.io/badge/macOS-Universal%20%28UNSTABLE%29-555555?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/{repo}#installation)"
+        )
+    badges.append(
+        f"[![License: WTFPL](https://img.shields.io/badge/License-WTFPL-2E9E76?style=for-the-badge)](https://github.com/{repo}/blob/main/LICENSE)"
+    )
+
     lines: list[str] = [
         '<div align="center">',
         "",
@@ -153,9 +176,7 @@ def build_notes(
         "",
         "**GPU-accelerated, click-through snow, rain, and atmospheric overlay for multi-monitor desktops.**",
         "",
-        f"[![Release](https://img.shields.io/badge/Release-{tag}-025E5E?style=for-the-badge)](https://github.com/{repo}/releases/tag/{tag})",
-        f"[![Linux x86_64](https://img.shields.io/badge/Linux-x86__64%20%28glibc%20%2B%20musl%29-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://github.com/{repo}#installation)",
-        f"[![License: WTFPL](https://img.shields.io/badge/License-WTFPL-2E9E76?style=for-the-badge)](https://github.com/{repo}/blob/main/LICENSE)",
+        *badges,
         "",
         "</div>",
         "",
@@ -192,10 +213,6 @@ def build_notes(
         lines.append("_Maintenance release._")
         lines.append("")
 
-    bundle_name = f"desktopeffects-{version}-linux-x86_64"
-    win_bundle_name = f"desktopeffects-{version}-windows-x86_64"
-    assets = collect_assets(assets_dir)
-    has_windows_asset = any(name.endswith(".zip") and "windows" in name.lower() for name, _, _ in assets)
     lines.extend(
         [
             "---",
@@ -203,7 +220,7 @@ def build_notes(
             "## 📦 Installation & Update",
             "",
             "### Automatic update",
-            "Existing user installs (`~/.local/bin` on Linux or portable folder on Windows) update automatically in the background (can be toggled off in **Settings → Overview → Updates**), or run manually:",
+            "Existing user installs (`~/.local/bin` on Linux, portable folder on Windows, or `/Applications/DesktopEffects.app` on macOS) update automatically in the background (can be toggled off in **Settings → Overview → Updates**), or run manually:",
             "```bash",
             "desktopeffects --update",
             "```",
@@ -231,8 +248,20 @@ def build_notes(
     if has_windows_asset:
         lines.extend(
             [
-                "### Windows `x86_64` portable archive",
+                "### Windows `x86_64` portable archive (`UNSTABLE`)",
                 f"Download `{win_bundle_name}.zip`, extract it, and run `desktopeffects.exe` (`desktopeffects.exe --settings` opens settings).",
+                "",
+            ]
+        )
+
+    if has_macos_asset:
+        lines.extend(
+            [
+                "### macOS Universal `.app` bundle (`arm64` + `x86_64`, macOS 13+) (`UNSTABLE`)",
+                f"Download `{macos_bundle_name}.zip`, extract and move `DesktopEffects.app` to `/Applications`, then clear quarantine once (ad-hoc signed):",
+                "```bash",
+                "xattr -cr /Applications/DesktopEffects.app",
+                "```",
                 "",
             ]
         )
@@ -251,7 +280,9 @@ def build_notes(
         for name, size, sha in assets:
             url = f"https://github.com/{repo}/releases/download/{tag}/{name}"
             sha_cell = f"`{sha}`" if sha else "—"
-            lines.append(f"| [`{name}`]({url}) | `{format_size(size)}` | {sha_cell} |")
+            lower_name = name.lower()
+            suffix = " *(UNSTABLE)*" if ("windows" in lower_name or "macos" in lower_name) else ""
+            lines.append(f"| [`{name}`]({url}){suffix} | `{format_size(size)}` | {sha_cell} |")
         lines.extend(
             [
                 "",
